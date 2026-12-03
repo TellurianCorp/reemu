@@ -44,10 +44,10 @@ Arquitetura, protocolos e plano completo em [`docs/ai-context/30-streaming-cast-
 
 ### Netplay (rollback entre dois ReEmus)
 
-Spec e decisões D198 a D221 no Drive do Edward. RFC: a ser aberta no repositório do Kluis antes do PR 1.
+Spec e decisões no documento de design do netplay, fora do repositório. RFC: a ser aberta no repositório do Kluis antes do PR 1.
 
 - [ ] `in-progress` — **Fase 1: Harness de determinismo, frame headless e lista de cores** — código pronto na branch `netplay/1-harness`, esperando as rodadas com cores reais.
-- [x] `done` — **Fase 2: Crate `crates/netplay`, o motor de rollback puro (sem I/O): `checksum`, `proto`, `input`, `ring`, `delay`, `drift`, `handshake` e `session`, com 49 testes unitários e 21 de simulação de rede** (2026-12-03). Nada chama a crate ainda.
+- [x] `done` — **Fase 2: Crate `crates/netplay`, o motor de rollback puro (sem I/O): `checksum`, `proto`, `input`, `ring`, `delay`, `drift`, `handshake` e `session`, com 56 testes unitários e 28 de simulação de rede** (2026-12-03). Nada chama a crate ainda.
 - [ ] `todo` — **Fase 3: Integração no processo filho e sinalização manual.**
 - [ ] `todo` — **Fase 4: Transporte QUIC, STUN e TURN.**
 - [ ] `todo` — **Fase 5: Processo pai, comandos Tauri, interface e i18n.**
