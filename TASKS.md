@@ -42,6 +42,18 @@ Arquitetura, protocolos e plano completo em [`docs/ai-context/30-streaming-cast-
 - [ ] `todo` — **Fase 3: Validação em Chromecast / Google TV real** — publicar Custom Web Receiver HTTPS com App ID oficial e adicionar transporte WebRTC ICE/DTLS 1080p60 sobre `/ws/signal`.
 - [ ] `todo` — **Fase 4: Multi-jogador remoto e QR Code** — mapeamento dinâmico de portas 1–4 entre controles PC + TV + Wi-Fi e QR Code nativo em Configurações › TV e Transmissão.
 
+### Netplay (rollback entre dois ReEmus)
+
+Spec e decisões no documento de design do netplay, fora do repositório. RFC: a ser aberta no repositório do Kluis antes do PR 1.
+
+- [ ] `in-progress` — **Fase 1: Harness de determinismo, frame headless e lista de cores** — código pronto na branch `netplay/1-harness`, esperando as rodadas com cores reais.
+- [x] `done` — **Fase 2: Crate `crates/netplay`, o motor de rollback puro (sem I/O): `checksum`, `proto`, `input`, `ring`, `delay`, `drift`, `handshake` e `session`, com 56 testes unitários e 28 de simulação de rede** (2026-12-03). Nada chama a crate ainda.
+- [ ] `todo` — **Fase 3: Integração no processo filho e sinalização manual.**
+- [ ] `todo` — **Fase 4: Transporte QUIC, STUN e TURN.**
+- [ ] `todo` — **Fase 5: Processo pai, comandos Tauri, interface e i18n.**
+- [ ] `todo` — **Fase 6: Docs e teste de campo.**
+- [ ] `todo` — **Fase 7: Oferta de ROM**, PR próprio, desligada por padrão.
+
 ### Depende do dono do projeto
 
 - [x] `decidido` — **Sem versão de teste** (dono do projeto, 2026-11-05): só a versão
