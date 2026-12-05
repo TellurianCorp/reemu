@@ -18,7 +18,9 @@
 //!   exemplo `turn:turn.cloudflare.com:3478,turn:turn.cloudflare.com:443`; a
 //!   credencial vem do painel da Cloudflare). O relay só entra com as três
 //!   definidas e não vazias. A senha nunca vai para log nem para evento.
-//! - `REEMU_NETPLAY_RELAY_ONLY=1`: só pelo relay, sem expor o IP.
+//! - `REEMU_NETPLAY_RELAY_ONLY=1`: só pelo relay, sem expor o IP. Sem as três
+//!   `REEMU_NETPLAY_TURN_*` definidas e não vazias, o preparo recusa na hora e
+//!   diz quais faltam (só os nomes, nunca os valores).
 //! - `REEMU_NETPLAY_NO_V6=1`: lida pelo filho, só para teste; descarta o
 //!   candidato IPv6.
 //!
@@ -26,23 +28,38 @@
 //!
 //! Firewall padrão do Windows. Os dois apps sobem com `REEMU_NETPLAY_DEV=1`,
 //! com o mesmo jogo aberto no mesmo core e o hardcore do RetroAchievements
-//! desligado. Por padrão, host e convidado vêm nesta ordem:
+//! desligado. Host e convidado seguem esta ordem:
 //!
 //! 1. Host, no console da janela:
 //!    `await __TAURI__.core.invoke('netplay_dev_host', { system: 'snes', buttons: 4095 })`
 //!    devolve `reemu-np1:...`. Mandar só o código pelo chat.
 //! 2. Convidado: cola o código do host e já começa a sondar:
 //!    `await __TAURI__.core.invoke('netplay_dev_join', { code: '<código do host>', system: 'snes', buttons: 4095 })`
-//!    devolve o código do convidado. Mandar pelo chat.
+//!    devolve o código do convidado. Mandar pelo chat. Daqui até o host colar
+//!    esse código e a conexão subir (ou até o `Error`), a imagem e o som do
+//!    jogo do convidado param: é o processo do jogo esperando no `connect`,
+//!    não um travamento.
 //! 3. Host: `netplay_dev_join` com o código do convidado (devolve `null`). O
 //!    host tem até 60 s para colar esse código; o convidado já está sondando
 //!    desde o passo 2, então a ordem importa e a demora do host é a que conta.
-//! 4. Nos dois: `await __TAURI__.core.invoke('netplay_dev_start')`.
+//!    O jogo do host também para por uns segundos, pelo mesmo motivo.
+//! 4. Nos dois: `await __TAURI__.core.invoke('netplay_dev_start')`. No
+//!    convidado, chamado antes do `Connected`, ele fica na fila até o
+//!    `connect` voltar: não é erro.
 //! 5. Nos dois, `netplay_dev_state` (os últimos 50 eventos) ou
 //!    `__TAURI__.event.listen('netplay-status', e => console.log(e.payload))`
 //!    deve mostrar `PathSelected` e `Stats`. `netplay_dev_leave` sai.
 //!
-//! Três cenários, cada um uma partida nova:
+//! Se o `PathSelected` ou o `Connected` não chegar, o `netplay_dev_state`
+//! mostra um `Error` uns 60 s depois do passo 2 no convidado e uns 70 s depois
+//! do passo 3 no host. Quem já colou o código do outro espera o próprio
+//! `Error`; aí os dois chamam `netplay_dev_leave` e refazem tudo a partir do
+//! passo 1, com códigos NOVOS: o socket e o certificado dos códigos velhos já
+//! se foram.
+//!
+//! Três cenários, cada um uma partida nova. Ordem recomendada: 2, 3 e 1,
+//! porque o 1 depende da rede das casas: sem IPv6 global, ou atrás de CGNAT,
+//! ele cai para `Direct4` ou falha, e `Direct4` no cenário 1 não é bug.
 //!
 //! 1. Os dois com IPv6, sem credencial: esperar `Direct6`.
 //! 2. `REEMU_NETPLAY_NO_V6=1` nos dois e sem credencial: esperar `Direct4`.
@@ -72,6 +89,9 @@ const MAX_CODE_BYTES: usize = 8192;
 /// Servidores STUN do padrão da spec: o da Cloudflare primeiro, o do Google de reserva.
 const DEFAULT_STUN: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
 const DISABLED: &str = "modo de desenvolvimento do netplay desligado (REEMU_NETPLAY_DEV=1)";
+const TURN_URLS: &str = "REEMU_NETPLAY_TURN_URLS";
+const TURN_USER: &str = "REEMU_NETPLAY_TURN_USER";
+const TURN_PASS: &str = "REEMU_NETPLAY_TURN_PASS";
 
 /// O que um lado cola no outro: a sessão, a impressão digital do certificado
 /// e os endereços onde ele ouve.
@@ -146,6 +166,37 @@ fn relay_from(
         username,
         credential,
     })
+}
+
+/// O relay do preparo ([`relay_from`]). Só pelo relay (`relay_only`) e sem as
+/// três variáveis do relay, recusa: o filho não teria candidato nenhum, e o
+/// erro apareceria só na máquina do outro jogador. A recusa nomeia as três
+/// variáveis e diz quais faltam, sem nenhum valor.
+fn relay_for(
+    relay_only: bool,
+    urls: Option<&str>,
+    user: Option<&str>,
+    pass: Option<&str>,
+) -> Result<Option<RelayCredentials>, String> {
+    let relay = relay_from(urls, user, pass);
+    if !relay_only || relay.is_some() {
+        return Ok(relay);
+    }
+    let filled = |value: Option<&str>| value.is_some_and(|v| !v.trim().is_empty());
+    let missing: Vec<&str> = [
+        (TURN_URLS, urls.is_some_and(|v| !parse_list(v).is_empty())),
+        (TURN_USER, filled(user)),
+        (TURN_PASS, filled(pass)),
+    ]
+    .into_iter()
+    .filter(|(_, set)| !set)
+    .map(|(name, _)| name)
+    .collect();
+    Err(format!(
+        "REEMU_NETPLAY_RELAY_ONLY pede o relay, que precisa de {TURN_URLS}, {TURN_USER} e \
+         {TURN_PASS} definidas e não vazias; faltando: {}",
+        missing.join(", ")
+    ))
 }
 
 fn env_text(key: &str) -> Option<String> {
@@ -272,19 +323,22 @@ async fn prepare(
     let core_id = session.loaded_core().ok_or("nenhum jogo carregado")?;
     let verified = core_catalog::netplay::netplay_verified(&core_id).map(|v| v.buttons);
     let (mask, warning) = resolve_buttons(verified, buttons);
+    let relay_only = crate::env_flag("REEMU_NETPLAY_RELAY_ONLY", false);
+    let relay = relay_for(
+        relay_only,
+        env_text(TURN_URLS).as_deref(),
+        env_text(TURN_USER).as_deref(),
+        env_text(TURN_PASS).as_deref(),
+    )?;
     let args = NetplayPrepareArgs {
         session_id: session_id.clone(),
         role,
         system,
         buttons: mask,
         stun_servers: stun_servers(env_text("REEMU_NETPLAY_STUN").as_deref()),
-        relay: relay_from(
-            env_text("REEMU_NETPLAY_TURN_URLS").as_deref(),
-            env_text("REEMU_NETPLAY_TURN_USER").as_deref(),
-            env_text("REEMU_NETPLAY_TURN_PASS").as_deref(),
-        ),
+        relay,
         rom_offer: false,
-        relay_only: crate::env_flag("REEMU_NETPLAY_RELAY_ONLY", false),
+        relay_only,
     };
     let (fingerprint, candidates) = blocking(session, move |s| s.netplay_prepare(args)).await?;
     let code = encode_code(&ConnectionCode {
@@ -454,6 +508,45 @@ mod tests {
         assert!(relay_from(Some(" , "), Some("u"), Some("p")).is_none());
         assert!(relay_from(Some("turn:a:1"), Some(" "), Some("p")).is_none());
         assert!(relay_from(Some("turn:a:1"), Some("u"), Some("")).is_none());
+    }
+
+    #[test]
+    fn relay_only_without_the_relay_names_the_missing_variables_and_no_value() {
+        let missing = |err: &str| err.split_once("faltando: ").unwrap().1.to_owned();
+        let urls = "turn:relay.exemplo.test:3478";
+        let user = "usuario-do-painel";
+        let pass = "senha-do-painel";
+
+        // Só a senha falta: a recusa nomeia as três e diz que falta a senha.
+        let err = relay_for(true, Some(urls), Some(user), None).unwrap_err();
+        for name in [TURN_URLS, TURN_USER, TURN_PASS] {
+            assert!(err.contains(name), "{err}");
+        }
+        assert_eq!(missing(&err), TURN_PASS);
+        assert!(!err.contains(urls) && !err.contains(user), "{err}");
+
+        // URLs sem nenhuma entrada e usuário só com espaço contam como faltando.
+        let err = relay_for(true, Some(" , "), Some("  "), Some(pass)).unwrap_err();
+        assert_eq!(missing(&err), format!("{TURN_URLS}, {TURN_USER}"));
+        assert!(!err.contains(pass), "{err}");
+
+        let err = relay_for(true, None, None, None).unwrap_err();
+        assert_eq!(
+            missing(&err),
+            format!("{TURN_URLS}, {TURN_USER}, {TURN_PASS}")
+        );
+    }
+
+    #[test]
+    fn relay_is_optional_unless_relay_only() {
+        assert!(relay_for(false, None, None, None).unwrap().is_none());
+        assert!(relay_for(false, Some("turn:a:1"), None, Some("p"))
+            .unwrap()
+            .is_none());
+        let relay = relay_for(true, Some("turn:a:1"), Some("u"), Some("p"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(relay.urls, vec!["turn:a:1"]);
     }
 
     #[test]

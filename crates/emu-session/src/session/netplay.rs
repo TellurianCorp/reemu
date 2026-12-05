@@ -42,8 +42,13 @@ impl EmuSession {
     }
 
     /// Entrega ao filho a impressão digital e os candidatos do outro jogador.
-    /// O resultado chega pelo sink: `Connected`, ou `Error` se nenhum
-    /// candidato serve (o preparo segue valendo para outra tentativa).
+    /// O resultado chega pelo sink: `Connected` ou `Error`. Só o `Error`
+    /// "nenhum candidato do outro jogador serve" deixa o preparo de pé para
+    /// outro `netplay_peer`. Qualquer outro `Error` (nenhum caminho depois dos
+    /// 60 s de sonda, o handshake QUIC que não termina em 10 s, a partida que
+    /// não sobe no filho) já gastou o socket e o certificado do preparo: a nova
+    /// tentativa pede um `netplay_prepare` novo nos dois lados, que publica
+    /// impressão digital e candidatos novos.
     pub fn netplay_peer(
         &self,
         fingerprint: String,
@@ -145,9 +150,11 @@ pub(super) struct NetplayState {
     /// anterior ainda na fila, tratado durante a espera, não o apaga. Só vale
     /// com o `netplay_active` ligado: um `Connected` sempre vem de um preparo,
     /// e o último é o dele. Esquecido no `Ended` e quando o filho acaba; um
-    /// `Error` não o apaga, porque depois de "nenhum candidato serve" (que
-    /// vem depois do `NetplayLocal`) o filho guarda o preparo para outro
-    /// `NetplayPeer`.
+    /// `Error` não o apaga. Depois de "nenhum candidato do outro jogador
+    /// serve" (que vem depois do `NetplayLocal`) o filho guarda o preparo para
+    /// outro `NetplayPeer`; depois de qualquer outro `Error` o preparo acabou,
+    /// e o próximo `Connected` só vem de um `netplay_prepare` novo, que grava
+    /// o papel de novo.
     pub(super) role: Option<Role>,
     /// Última lista de `set_cheats` dada ao filho atual. O filho zera os
     /// cheats no início da partida e não os devolve: o pai reenvia no `Ended`.

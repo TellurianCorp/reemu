@@ -46,6 +46,10 @@ fn no_v6_requested() -> bool {
 /// Resposta das trancas da partida.
 const MATCH_LOCK: &str = "indisponível durante a partida online";
 
+/// O preparo pelo transporte de verdade que não levantou nenhum candidato.
+const NO_LOCAL_CANDIDATE: &str =
+    "nenhum candidato local (sem rota, STUN mudo ou relay sem credencial)";
+
 /// O link do `NetplayPrepare`, à espera do `NetplayPeer`.
 pub(crate) enum PreparedLink {
     /// `REEMU_NETPLAY_LINK=loopback`: o socket do `LoopbackLink`.
@@ -65,7 +69,9 @@ pub(super) fn warn_netplay(channel: &Channel, what: &str) {
 /// `NetplayPrepare`. Sem jogo aberto, só o `NeedsLoad`, vazio (o fluxo do
 /// convidado sem o jogo é do plano 4). Com jogo, monta a config da partida,
 /// prepara o link ([`prepare_link`]) e manda ao pai a impressão digital e os
-/// candidatos em `NetplayLocal`.
+/// candidatos em `NetplayLocal`. Um preparo sem nenhum candidato local falha
+/// aqui, com o `Error`, em vez de ir ao pai como um código vazio que só daria
+/// erro na máquina do outro jogador.
 pub(super) fn netplay_prepare(
     channel: &Channel,
     core: Option<&DesktopCore>,
@@ -105,8 +111,9 @@ pub(super) fn netplay_prepare(
 
 /// O link pedido pelo ambiente ([`LINK_ENV`]), com a impressão digital e os
 /// candidatos que vão ao pai. O transporte de verdade usa os servidores STUN,
-/// o relay e o `relay_only` do pedido; o loopback publica um candidato `d4:`
-/// em 127.0.0.1 e nenhuma impressão.
+/// o relay e o `relay_only` do pedido, e sem nenhum candidato devolve
+/// [`NO_LOCAL_CANDIDATE`]; o loopback publica um candidato `d4:` em 127.0.0.1
+/// e nenhuma impressão.
 fn prepare_link(
     channel: &Channel,
     ask: &MatchRequest,
@@ -135,6 +142,9 @@ fn prepare_link(
     };
     let prepared =
         link::prepare(&ask.stun_servers, ask.relay.as_ref(), options).map_err(|e| e.to_string())?;
+    if prepared.candidates.is_empty() {
+        return Err(NO_LOCAL_CANDIDATE.into());
+    }
     let fingerprint = prepared.cert.fingerprint.clone();
     let candidates = prepared
         .candidates
@@ -193,8 +203,12 @@ fn core_options_now() -> Vec<(String, String)> {
 }
 
 /// `NetplayPeer`: conecta o link do `NetplayPrepare` ao outro jogador e sobe o
-/// anfitrião, que já começa o handshake. Sem candidato que sirva, o link
-/// preparado fica à espera de outro `NetplayPeer`.
+/// anfitrião, que já começa o handshake. Só quando nenhum candidato do outro
+/// jogador serve o link preparado fica à espera de outro `NetplayPeer`: é a
+/// única volta antes de o preparo sair de `prepared`. Qualquer outra falha
+/// (nenhum caminho em 60 s, `HandshakeTimeout`, `NetplayHost::new` com erro)
+/// já consumiu o socket e o certificado, e a nova tentativa pede outro
+/// `NetplayPrepare`.
 ///
 /// Pelo transporte de verdade, o pai vê `Probing` antes da conexão, que
 /// bloqueia o laço ([`link::connect`]), e `PathSelected` (com o RTT da sonda)
