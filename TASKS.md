@@ -51,7 +51,7 @@ Quatro PRs. Detalhe e medidas do primeiro: `docs/historico.md` › Notas de prog
 - [ ] `todo` — **PR 3: sessão e permissão**: rotas do Alvanista, POST e DELETE do WHIP, prazo até o `Connected`, reconexão e renovação nas mesmas portas, linha de diagnóstico.
 - [ ] `todo` — **PR 4: cartão, textos e documentação para o usuário.**
 - [x] `decidido` — **Jogos desenhados pela GPU (cores 3D)** ficam fora da primeira versão.
-- [ ] `todo` — **Não verificado do PR 1**: cliente atrás de roteador doméstico contra o servidor de produção; Linux fora do CI; comportamento de quem assiste quando um segundo publicador toma o caminho; se o `str0m` tenta primeiro um candidato remoto morto de prioridade maior no Linux; o `warn` do `str0m` que pode citar trecho de uma resposta malformada.
+- [ ] `todo` — **Não verificado do PR 1**: cliente atrás de roteador doméstico contra o servidor de produção; Linux fora do CI; comportamento de quem assiste quando um segundo publicador toma o caminho; se o `str0m` tenta primeiro um candidato remoto morto de prioridade maior no Linux; o provedor de criptografia usado fora do Windows (`rust-crypto`) contra um servidor de mídia real (a execução ponta a ponta foi só no Windows).
 
 ### Depende do dono do projeto
 

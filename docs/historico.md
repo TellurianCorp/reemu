@@ -582,10 +582,9 @@ Infra:
       mesmas portas e o codificador não percebe.
     - Não faz HTTP (o POST e o DELETE do WHIP, RFC 9725, que publica mídia
       por um POST HTTP trocando oferta e resposta WebRTC, são de quem chama),
-      não captura,
-      não codifica, não usa FFmpeg, Tauri nem interface. Nunca vê a URL do
-      recurso WHIP nem a credencial de envio. Nada no app a chama ainda:
-      este PR é só a crate.
+      não captura, não codifica, não usa FFmpeg, Tauri nem interface. Nunca
+      vê a URL do recurso WHIP nem a credencial de envio. Nada no app a chama
+      ainda: este PR é só a crate.
     - Estrutura: um núcleo sem E/S (`Session`, que recebe a hora e os
       datagramas como parâmetros) e uma casca fina de E/S (soquetes UDP, duas
       threads da biblioteca padrão, fila limitada de 2048 mensagens, canal de
@@ -603,7 +602,8 @@ Infra:
   - Peso da dependência: o `Cargo.lock` foi de 823 para 875 pacotes (+52). No
     alvo Windows, `cargo tree -i aws-lc-sys` não acha nada. A única
     dev-dependency (`tracing` com a feature `log`, usada só pelo teste que
-    confere que nenhum registro de log carrega SDP) não soma pacote: o `tracing` já estava no lock pelo `str0m`.
+    confere que nenhum registro de log carrega SDP) não soma pacote: o
+    `tracing` já estava no lock pelo `str0m`.
   - CI no primeiro push do branch (só o esqueleto da crate): os cinco jobs
     passaram no PR do fork. No Linux o `aws-lc-sys` 0.47.0 compilou e o teste
     da crate passou; no Windows o `str0m-wincrypto` 0.9.0 compilou e o
@@ -614,14 +614,15 @@ Infra:
       reescrita do tipo de payload, números de sequência na virada de 16
       bits, eventos, estatísticas e fechamento em todo estado).
     - A resposta real do MediaMTX 1.21.4 (servidor de mídia de código
-      aberto, usado aqui como servidor local de teste) está guardada como arquivo de teste
-      (`src/testdata/mediamtx-1.21.4-answer.sdp`). É o único arquivo do
-      repositório com SDP, de uma sessão local que já não existe.
+      aberto, usado aqui como servidor local de teste) está guardada como
+      arquivo de teste (`src/testdata/mediamtx-1.21.4-answer.sdp`). É o
+      único arquivo do repositório com SDP, de uma sessão local que já não
+      existe.
     - Casca: testes por soquete local (loopback) e threads reais: publicar,
       mídia já fluindo durante a conexão, candidato remoto morto, segundo
       publicador no mesmo par de portas, parar antes de conectar,
       estatísticas, e um teste que captura todo registro de log e confere que
-      nenhum carrega segredo do SDP. Total: 57 testes em `cargo test -p
+      nenhum carrega segredo do SDP. Total: 71 testes em `cargo test -p
       live-publish`.
     - Ponta a ponta, com um arnês fora do repositório (a crate não tem
       cliente HTTP, nem para teste): imagem de teste do FFmpeg em 1280x720 a
@@ -658,13 +659,22 @@ Infra:
       deve responder a cada pedido com um quadro-chave forçado.
     - Depois do `stop()` o servidor já derrubou a sessão (recebeu o nosso
       fechamento), então o DELETE do WHIP responde 404.
-    - Depois de aceita a resposta, a sessão só escuta datagramas dos
-      endereços IP que o servidor anunciou como candidatos (um datagrama
-      forjado de outro endereço poderia travar o aperto de mão sem evento
-      algum). Consequência: um servidor que respondesse de um endereço que
-      não anunciou nunca conectaria.
+    - Antes de aceita a resposta, nada da rede chega à biblioteca. Depois, um
+      datagrama só chega se ela o reconhece como desta sessão: STUN com as
+      credenciais da sessão; qualquer outro tráfego, só de um endereço que o
+      ICE já validou. O resto é ignorado, sem contar e sem log.
     - Pacotes que chegam às portas locais antes da conexão são descartados e
       contados (`dropped`).
+    - Um remetente só por porta em cada sessão: cada trilha trava na origem
+      (SSRC) do primeiro pacote enviado, e os de outra origem são descartados
+      e contados. Depois de reiniciar o codificador, abra uma sessão nova.
+    - Pacotes locais de mais de 1500 bytes são descartados e contados; nunca
+      chegam à biblioteca.
+    - Canal de eventos fechado quer dizer que a publicação acabou: trate como
+      um `Failed`.
+    - O app nunca deve ligar o TRACE dos alvos de log `str0m` e `is`: esses
+      registros levam as credenciais do ICE.
+    - Um pânico da biblioteca na thread do laço sai como `Failed(Engine)`.
   - Não verificado:
     - Cliente atrás de roteador doméstico contra o servidor de mídia de
       produção: tudo acima rodou numa máquina só, por loopback.
@@ -677,18 +687,17 @@ Infra:
     - Se o `str0m` tenta primeiro um candidato remoto morto de prioridade
       maior no Linux (no Windows tenta, e o leitor sobrevive ao erro de
       leitura resultante).
-    - O que o `str0m` registra em `warn` numa resposta malformada: há um
-      `warn!` na biblioteca que imprime um erro de parse e pode citar trecho
-      da resposta. Nunca disparou em execução alguma; o logger do app pode
-      precisar filtrar o alvo `str0m`.
+    - O provedor de criptografia usado fora do Windows (`rust-crypto`) nunca
+      falou com um servidor de mídia real: a execução ponta a ponta foi só no
+      Windows.
   - Documentação oficial usada: RTP, RFC 3550 seção 5.1 (cabeçalho) e 5.3.1
     (extensão); separação de RTP e RTCP pelo tipo de payload, RFC 5761 seção
     4; H.264 em RTP, RFC 6184 seção 8.1 (`profile-level-id`,
-    `packetization-mode`); Opus em RTP, RFC 7587; WHIP, RFC 9725; formato da
-    linha de candidato, RFC 8839 seção 5.1 (o filtro de origem lê o campo de
-    endereço de `a=candidate`); `str0m`,
-    <https://docs.rs/str0m/0.26.0/str0m/>; `UdpSocket::connect` não envia
-    pacote,
+    `packetization-mode`); Opus em RTP, RFC 7587; WHIP, RFC 9725; `str0m`,
+    <https://docs.rs/str0m/0.26.0/str0m/>; erro 10040 (WSAEMSGSIZE) do
+    Windows numa leitura UDP maior que o buffer,
+    <https://learn.microsoft.com/windows/win32/winsock/windows-sockets-error-codes-2>;
+    `UdpSocket::connect` não envia pacote,
     <https://doc.rust-lang.org/std/net/struct.UdpSocket.html#method.connect>;
     FFmpeg, protocolo `rtp` (a porta de RTCP é a de RTP mais 1 quando
     `rtcpport` não é dado),
