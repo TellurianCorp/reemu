@@ -2,7 +2,10 @@
 //!
 //! Este crate reúne o que leva o laço de rollback para fora do loopback: o STUN que descobre o
 //! endereço público do socket do jogador, o TURN que dá um relay quando o caminho direto não
-//! existe e, nas tarefas seguintes, o certificado por partida, o QUIC e o link.
+//! existe, o certificado por partida e o QUIC pinado na impressão digital dele e, nas tarefas
+//! seguintes, o link.
 
+pub mod cert;
+pub mod quic;
 pub mod stun;
 pub mod turn;
