@@ -1,17 +1,21 @@
 //! Testes do STUN contra os vetores da RFC 5769 (seções 2.2 e 2.3) e contra um servidor falso local.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use netplay_transport::stun::{
-    binding_request, parse_mapped_address, reflexive_address, StunError, TransactionId,
-    MAGIC_COOKIE,
+    binding_request, encode_xor_address, parse_mapped_address, reflexive_address, Class, Message,
+    MessageBuilder, StunError, TransactionId, ATTR_XOR_MAPPED_ADDRESS, BINDING, MAGIC_COOKIE,
 };
 use tokio::net::UdpSocket;
 
 const TXID: TransactionId = [
     0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
 ];
+
+/// Senha de curto prazo das seções 2.1 a 2.3 (a chave do MESSAGE-INTEGRITY é a própria senha).
+const SHORT_TERM_PASSWORD: &[u8] = b"VOkJxbRl1RmTxUk/WvJxBt";
 
 /// RFC 5769 seção 2.2: resposta IPv4, 192.0.2.1:32853.
 const IPV4_RESPONSE: [u8; 80] = [
@@ -32,19 +36,58 @@ const IPV6_RESPONSE: [u8; 92] = [
     0xbf, 0xe3, 0xed, 0x41, 0x80, 0x28, 0x00, 0x04, 0xc8, 0xfb, 0x0b, 0x4c,
 ];
 
+fn ipv4_address() -> SocketAddr {
+    "192.0.2.1:32853".parse().unwrap()
+}
+
+fn ipv6_address() -> SocketAddr {
+    "[2001:db8:1234:5678:11:2233:4455:6677]:32853"
+        .parse()
+        .unwrap()
+}
+
+/// A resposta IPv4 da RFC com o transaction id do pedido recebido.
+fn ipv4_answer_to(pedido: &[u8]) -> [u8; 80] {
+    let mut resposta = IPV4_RESPONSE;
+    resposta[8..20].copy_from_slice(&pedido[8..20]);
+    resposta
+}
+
+/// Roda o servidor falso numa task e o cliente no teste. A task é juntada antes de o teste olhar o
+/// resultado do cliente: um assert que falhe lá dentro aparece com a mensagem dele, e não como um
+/// `Timeout` do cliente. Um servidor que ainda espera algo que o cliente não mandou é abortado
+/// depois de 1 s, e o resultado do cliente conta o que houve.
+async fn with_fake_server<S, C>(
+    servidor: impl FnOnce(UdpSocket) -> S,
+    cliente: impl FnOnce(SocketAddr) -> C,
+) -> C::Output
+where
+    S: Future<Output = ()> + Send + 'static,
+    C: Future,
+{
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let endereco = socket.local_addr().unwrap();
+    let mut tarefa = tokio::spawn(servidor(socket));
+    let saida = cliente(endereco).await;
+    match tokio::time::timeout(Duration::from_secs(1), &mut tarefa).await {
+        Ok(Ok(())) => {}
+        Ok(Err(erro)) if erro.is_panic() => std::panic::resume_unwind(erro.into_panic()),
+        Ok(Err(erro)) => panic!("tarefa do servidor falso: {erro}"),
+        Err(_) => tarefa.abort(),
+    }
+    saida
+}
+
 #[test]
 fn rfc5769_ipv4_response_parses_to_the_documented_address() {
     let addr = parse_mapped_address(&IPV4_RESPONSE, TXID).unwrap();
-    assert_eq!(addr, "192.0.2.1:32853".parse::<SocketAddr>().unwrap());
+    assert_eq!(addr, ipv4_address());
 }
 
 #[test]
 fn rfc5769_ipv6_response_parses_to_the_documented_address() {
     let addr = parse_mapped_address(&IPV6_RESPONSE, TXID).unwrap();
-    let esperado: SocketAddr = "[2001:db8:1234:5678:11:2233:4455:6677]:32853"
-        .parse()
-        .unwrap();
-    assert_eq!(addr, esperado);
+    assert_eq!(addr, ipv6_address());
 }
 
 #[test]
@@ -82,27 +125,167 @@ fn short_or_cookieless_bytes_are_malformed() {
     );
 }
 
+#[test]
+fn declared_length_past_the_buffer_is_malformed() {
+    assert_eq!(
+        parse_mapped_address(&IPV4_RESPONSE[..79], TXID),
+        Err(StunError::Malformed)
+    );
+}
+
+#[test]
+fn truncated_attribute_is_malformed() {
+    // O XOR-MAPPED-ADDRESS passa a declarar 48 bytes, mas só sobram 32 no corpo.
+    let mut truncado = IPV4_RESPONSE;
+    truncado[38..40].copy_from_slice(&0x0030u16.to_be_bytes());
+    assert_eq!(
+        parse_mapped_address(&truncado, TXID),
+        Err(StunError::Malformed)
+    );
+}
+
+#[test]
+fn xor_mapped_address_with_a_bad_family_is_malformed() {
+    let mut familia = IPV4_RESPONSE;
+    familia[41] = 0x03;
+    assert_eq!(
+        parse_mapped_address(&familia, TXID),
+        Err(StunError::Malformed)
+    );
+}
+
+#[test]
+fn rfc5769_fingerprints_and_short_term_integrity_check_out() {
+    for vetor in [&IPV4_RESPONSE[..], &IPV6_RESPONSE[..]] {
+        let mensagem = Message::parse(vetor).unwrap();
+        assert_eq!(mensagem.method, BINDING);
+        assert_eq!(mensagem.class, Class::Success);
+        assert!(mensagem.fingerprint_matches());
+        assert!(mensagem.integrity_matches(SHORT_TERM_PASSWORD));
+        assert!(!mensagem.integrity_matches(b"outra senha"));
+    }
+    // Um bit trocado no SOFTWARE derruba os dois.
+    let mut adulterado = IPV4_RESPONSE;
+    adulterado[30] ^= 0x01;
+    let mensagem = Message::parse(&adulterado).unwrap();
+    assert!(!mensagem.fingerprint_matches());
+    assert!(!mensagem.integrity_matches(SHORT_TERM_PASSWORD));
+}
+
+#[test]
+fn xor_address_encoder_reproduces_the_rfc5769_values() {
+    assert_eq!(
+        encode_xor_address(ipv4_address(), TXID),
+        &IPV4_RESPONSE[40..48]
+    );
+    assert_eq!(
+        encode_xor_address(ipv6_address(), TXID),
+        &IPV6_RESPONSE[40..60]
+    );
+}
+
 #[tokio::test]
 async fn reflexive_address_reads_the_mapped_address_from_a_local_fake_server() {
-    let servidor = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let endereco_servidor = servidor.local_addr().unwrap();
-    let tarefa = tokio::spawn(async move {
-        let mut buf = [0u8; 64];
-        let (n, origem) = servidor.recv_from(&mut buf).await.unwrap();
-        assert_eq!(n, 20);
-        assert_eq!(&buf[0..2], &[0x00, 0x01]);
-        assert_eq!(&buf[4..8], &MAGIC_COOKIE.to_be_bytes());
-        let mut resposta = IPV4_RESPONSE;
-        resposta[8..20].copy_from_slice(&buf[8..20]);
-        servidor.send_to(&resposta, origem).await.unwrap();
-    });
+    let resultado = with_fake_server(
+        |servidor| async move {
+            let mut buf = [0u8; 64];
+            let (n, origem) = servidor.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, 20);
+            assert_eq!(&buf[0..2], &[0x00, 0x01]);
+            assert_eq!(&buf[4..8], &MAGIC_COOKIE.to_be_bytes());
+            let resposta = ipv4_answer_to(&buf[..n]);
+            servidor.send_to(&resposta, origem).await.unwrap();
+        },
+        |servidor| async move {
+            let cliente = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            reflexive_address(&cliente, servidor, Duration::from_secs(2)).await
+        },
+    )
+    .await;
+    assert_eq!(resultado, Ok(ipv4_address()));
+}
 
-    let cliente = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = reflexive_address(&cliente, endereco_servidor, Duration::from_secs(2))
-        .await
-        .unwrap();
-    assert_eq!(addr, "192.0.2.1:32853".parse::<SocketAddr>().unwrap());
-    tarefa.await.unwrap();
+#[tokio::test]
+async fn reflexive_address_resends_when_the_first_request_is_lost() {
+    let inicio = Instant::now();
+    let resultado = with_fake_server(
+        |servidor| async move {
+            let mut buf = [0u8; 64];
+            let (n, _) = servidor.recv_from(&mut buf).await.unwrap();
+            let primeiro = buf[..n].to_vec();
+            // O primeiro pedido "se perde": o servidor só responde o reenvio.
+            let (n, origem) = servidor.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &primeiro[..], "o reenvio repete o mesmo pedido");
+            let resposta = ipv4_answer_to(&buf[..n]);
+            servidor.send_to(&resposta, origem).await.unwrap();
+        },
+        |servidor| async move {
+            let cliente = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            reflexive_address(&cliente, servidor, Duration::from_secs(2)).await
+        },
+    )
+    .await;
+    assert_eq!(resultado, Ok(ipv4_address()));
+    assert!(inicio.elapsed() >= Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn reflexive_address_ignores_a_reply_from_another_transaction() {
+    let estranho: SocketAddr = "198.51.100.7:4000".parse().unwrap();
+    let inicio = Instant::now();
+    let resultado = with_fake_server(
+        move |servidor| async move {
+            let mut buf = [0u8; 64];
+            let (n, origem) = servidor.recv_from(&mut buf).await.unwrap();
+            let mut outro: TransactionId = buf[8..20].try_into().unwrap();
+            outro[0] ^= 0xff;
+            let alheia = MessageBuilder::new(BINDING, Class::Success, outro)
+                .attribute(
+                    ATTR_XOR_MAPPED_ADDRESS,
+                    &encode_xor_address(estranho, outro),
+                )
+                .build()
+                .unwrap();
+            servidor.send_to(&alheia, origem).await.unwrap();
+            let resposta = ipv4_answer_to(&buf[..n]);
+            servidor.send_to(&resposta, origem).await.unwrap();
+        },
+        |servidor| async move {
+            let cliente = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            reflexive_address(&cliente, servidor, Duration::from_secs(2)).await
+        },
+    )
+    .await;
+    assert_eq!(resultado, Ok(ipv4_address()));
+    assert!(
+        inicio.elapsed() < Duration::from_millis(500),
+        "sem precisar de reenvio"
+    );
+}
+
+#[tokio::test]
+async fn reflexive_address_survives_a_stale_port_unreachable() {
+    let resultado = with_fake_server(
+        |servidor| async move {
+            let mut buf = [0u8; 64];
+            let (n, origem) = servidor.recv_from(&mut buf).await.unwrap();
+            let resposta = ipv4_answer_to(&buf[..n]);
+            servidor.send_to(&resposta, origem).await.unwrap();
+        },
+        |servidor| async move {
+            let cliente = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            // Um envio a uma porta fechada deixa um ICMP pendente; no Windows o próximo recv_from
+            // devolve ConnectionReset (10054), que não pode encerrar a espera.
+            let porta_morta = std::net::UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            cliente.send_to(b"ninguem", porta_morta).await.unwrap();
+            reflexive_address(&cliente, servidor, Duration::from_secs(2)).await
+        },
+    )
+    .await;
+    assert_eq!(resultado, Ok(ipv4_address()));
 }
 
 #[tokio::test]
@@ -117,5 +300,6 @@ async fn reflexive_address_times_out_without_an_answer() {
     )
     .await;
     assert_eq!(resultado, Err(StunError::Timeout));
+    assert!(inicio.elapsed() >= Duration::from_millis(300));
     assert!(inicio.elapsed() < Duration::from_secs(2));
 }
