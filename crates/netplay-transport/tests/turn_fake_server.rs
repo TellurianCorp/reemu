@@ -143,9 +143,14 @@ async fn channel_bind_then_channel_data_round_trips() {
             TurnClient::allocate(Arc::clone(&socket), servidor, USERNAME, PASSWORD, DEADLINE)
                 .await?;
         cliente.create_permission(permitido).await?;
+        let antes = cliente.channel();
         let canal = cliente.channel_bind(endereco_par).await?;
         let mut quadro = Vec::new();
         cliente.frame_channel_data(b"sonda", &mut quadro);
+        let mut pelo_numero = vec![0xEE; 3];
+        TurnClient::frame_channel_data_for(canal, b"sonda", &mut pelo_numero);
+        assert_eq!(pelo_numero, quadro, "o mesmo quadro pelo número do canal");
+        assert_eq!((antes, cliente.channel()), (None, Some(canal)));
         socket.send_to(&quadro, servidor).await.unwrap();
 
         // A carga sai crua do socket de relay para o par ligado ao canal.
@@ -197,6 +202,21 @@ async fn channel_bind_then_channel_data_round_trips() {
     assert_eq!(relatorio.channels, vec![(0x4000, endereco_par)]);
     assert_eq!(relatorio.relayed_out, 1);
     assert_eq!(relatorio.relayed_in, 1);
+}
+
+/// O enquadramento pelo número do canal, sem cliente: `out` é limpo antes, e uma carga que não
+/// cabe no campo de tamanho de 16 bits deixa `out` vazio.
+#[test]
+fn channel_data_by_number_pads_and_refuses_oversize() {
+    let mut quadro = vec![0xEE; 7];
+    TurnClient::frame_channel_data_for(0x4001, &[1, 2, 3, 4, 5, 6], &mut quadro);
+    assert_eq!(quadro, [0x40, 0x01, 0x00, 0x06, 1, 2, 3, 4, 5, 6, 0, 0]);
+    TurnClient::frame_channel_data_for(0x4001, &[], &mut quadro);
+    assert_eq!(quadro, [0x40, 0x01, 0x00, 0x00]);
+    TurnClient::frame_channel_data_for(0x4001, &[0u8; 65_535], &mut quadro);
+    assert_eq!(quadro.len(), 4 + 65_535 + 1);
+    TurnClient::frame_channel_data_for(0x4001, &[0u8; 65_536], &mut quadro);
+    assert!(quadro.is_empty(), "carga acima de 65535 bytes não sai");
 }
 
 #[tokio::test]

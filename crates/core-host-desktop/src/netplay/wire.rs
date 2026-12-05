@@ -1,6 +1,7 @@
 //! Ajudantes do anfitrião de netplay que não tocam o core nem o link: o que
-//! cruza o fio (o `Hello`, o manifesto, o estado empacotado, os candidatos) e
-//! as contas puras da partida. Saíram de `netplay.rs`.
+//! cruza o fio (o `Hello`, o manifesto, o estado empacotado) e as contas puras
+//! da partida. Saíram de `netplay.rs`. Os candidatos de rede são do
+//! `netplay-transport` (`candidates::parse_candidates`).
 
 use super::NetplayConfig;
 use core_ipc::NetplayEvent;
@@ -13,11 +14,7 @@ use netplay::proto::Control;
 use netplay::{Frame, Notice, Role, State, PROTOCOL_VERSION};
 use netplay_link::MAX_CONTROL_BYTES;
 use std::io::{self, Read, Write};
-use std::net::SocketAddr;
 use std::path::Path;
-
-/// Candidatos aceitos do outro jogador.
-const MAX_CANDIDATES: usize = 16;
 
 /// Período de frame usado quando o fps da config não serve (60 fps).
 const FALLBACK_FRAME_US: u32 = 16_667;
@@ -226,21 +223,6 @@ pub fn mask_input(mask: u16, buttons: u16) -> u32 {
     u32::from(mask & buttons)
 }
 
-/// Candidatos do outro jogador, na ordem: ignora o que não parseia como
-/// `SocketAddr`, endereço multicast, não especificado e porta 0, e fica com
-/// no máximo 16. Um IPv4 escrito como IPv6 (`[::ffff:224.0.0.1]`) é julgado
-/// como o IPv4 que é.
-pub fn parse_candidates(raw: &[String]) -> Vec<SocketAddr> {
-    raw.iter()
-        .filter_map(|s| s.parse::<SocketAddr>().ok())
-        .filter(|addr| {
-            let ip = addr.ip().to_canonical();
-            addr.port() != 0 && !ip.is_unspecified() && !ip.is_multicast()
-        })
-        .take(MAX_CANDIDATES)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,43 +288,6 @@ mod tests {
         assert_eq!(hello.app_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(hello.os, std::env::consts::OS);
         assert_eq!(hello.arch, std::env::consts::ARCH);
-    }
-
-    #[test]
-    fn candidates_parse_ignores_garbage_and_caps_at_16() {
-        let valid: Vec<String> = (0..30)
-            .map(|i| {
-                if i % 2 == 0 {
-                    format!("192.0.2.{}:{}", i + 1, 40_000 + i)
-                } else {
-                    format!("[2001:db8::{:x}]:{}", i + 1, 40_000 + i)
-                }
-            })
-            .collect();
-        let bad = [
-            "x",
-            "224.0.0.1:5",
-            "0.0.0.0:7",
-            "10.0.0.1:0",
-            // IPv4 escrito como IPv6: o mesmo multicast e o mesmo não especificado.
-            "[::ffff:224.0.0.1]:5",
-            "[::ffff:0.0.0.0]:7",
-        ];
-        // Os ruins antes e no meio dos válidos, para o teto não escondê-los.
-        let mut raw: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
-        raw.extend(valid[..5].iter().cloned());
-        raw.extend(bad.iter().map(|s| s.to_string()));
-        raw.extend(valid[5..].iter().cloned());
-
-        let parsed = parse_candidates(&raw);
-        assert_eq!(parsed.len(), 16);
-        let expected: Vec<SocketAddr> = valid[..16].iter().map(|s| s.parse().unwrap()).collect();
-        assert_eq!(parsed, expected);
-        for addr in &parsed {
-            assert_ne!(addr.port(), 0);
-            assert!(!addr.ip().to_canonical().is_multicast());
-            assert!(!addr.ip().to_canonical().is_unspecified());
-        }
     }
 
     #[test]

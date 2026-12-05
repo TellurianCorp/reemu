@@ -104,7 +104,9 @@ fn tls_error(erro: rustls::Error) -> CertError {
     CertError::Tls(erro.to_string())
 }
 
-fn normalize_fingerprint(fingerprint: &str) -> Result<String, CertError> {
+/// A impressão do código de conexão sem espaço nas pontas e em minúsculas; [`CertError::Fingerprint`]
+/// quando não sobram 64 dígitos hexadecimais.
+pub(crate) fn normalize_fingerprint(fingerprint: &str) -> Result<String, CertError> {
     let fingerprint = fingerprint.trim().to_ascii_lowercase();
     if fingerprint.len() == FINGERPRINT_LEN && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(fingerprint)

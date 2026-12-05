@@ -15,18 +15,17 @@ mod netplay_loop;
 use crate::netplay::{NetplayConfig, NetplayHost};
 use crate::netplay_loop::{
     close_match, handle_during_match, netplay_connect, netplay_prepare, netplay_start,
-    run_netplay_frame, warn_netplay,
+    run_netplay_frame, warn_netplay, PreparedLink,
 };
 use ::netplay::Role;
 #[cfg(unix)]
 use core_ipc::HwPlaneMeta;
-use core_ipc::{Channel, FrameKind, PortInput, ToChild, ToParent};
+use core_ipc::{Channel, FrameKind, PortInput, RelayCredentials, ToChild, ToParent};
 use core_loader_desktop::{
     DesktopCore, DesktopCoreLoader, PaceStats, Pacer, RateMatch, RewindController,
 };
 use domain::core_loader::{CoreId, LoadedCore};
 use domain::frame_source::{FrameOrigin, FrameSource};
-use netplay_link::BoundLoopback;
 #[cfg(unix)]
 use rustix::fd::{AsFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
@@ -1075,6 +1074,9 @@ fn run(channel: Channel, rx: Receiver<ToChild>) {
                 role,
                 system,
                 buttons,
+                stun_servers,
+                relay,
+                relay_only,
                 ..
             } => {
                 if netplay.is_some() {
@@ -1085,15 +1087,27 @@ fn run(channel: Channel, rx: Receiver<ToChild>) {
                         role,
                         system,
                         buttons,
+                        stun_servers,
+                        relay,
+                        relay_only,
                     };
                     prepared = netplay_prepare(&channel, core.as_ref(), game.as_ref(), ask);
                 }
             }
-            ToChild::NetplayPeer { candidates, .. } => {
+            ToChild::NetplayPeer {
+                fingerprint,
+                candidates,
+            } => {
                 if netplay.is_some() {
                     log::debug!("netplay: candidatos a mais ignorados, a partida já conectou");
                 } else {
-                    netplay = netplay_connect(&channel, core.as_mut(), &mut prepared, &candidates);
+                    netplay = netplay_connect(
+                        &channel,
+                        core.as_mut(),
+                        &mut prepared,
+                        &fingerprint,
+                        &candidates,
+                    );
                     if netplay.is_some() {
                         // D216: do handshake ao fim, o período do core.
                         pacer.set_period(rate.core_budget());
@@ -1156,17 +1170,22 @@ struct OpenGame {
 }
 
 /// O que o pai pediu no `NetplayPrepare`; o resto da config vem do jogo aberto.
+/// Os servidores STUN, o relay e o `relay_only` são do transporte; o resto, da
+/// partida.
 struct MatchRequest {
     session_id: String,
     role: Role,
     system: String,
     buttons: u16,
+    stun_servers: Vec<String>,
+    relay: Option<RelayCredentials>,
+    relay_only: bool,
 }
 
-/// Do `NetplayPrepare` ao `NetplayPeer`: o socket aberto, cujo endereço já foi
-/// ao pai, e a config da partida.
+/// Do `NetplayPrepare` ao `NetplayPeer`: o link preparado, cujos candidatos já
+/// foram ao pai, e a config da partida.
 struct Prepared {
-    socket: BoundLoopback,
+    link: PreparedLink,
     cfg: NetplayConfig,
 }
 

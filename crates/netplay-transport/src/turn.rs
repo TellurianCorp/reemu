@@ -260,15 +260,30 @@ impl TurnClient {
         lifetime_of(&Message::parse(&resposta)?)
     }
 
-    /// Enquadra `payload` em ChannelData no canal ligado: canal, tamanho, carga e preenchimento
-    /// até múltiplo de 4. `out` é limpo antes; sem canal ligado (ou com carga acima de 64 KiB)
-    /// fica vazio.
+    /// O canal ligado por [`TurnClient::channel_bind`], ou `None` antes da primeira ligação.
+    pub fn channel(&self) -> Option<u16> {
+        self.channel
+    }
+
+    /// Enquadra `payload` em ChannelData no canal ligado, por
+    /// [`TurnClient::frame_channel_data_for`]. Sem canal ligado, `out` fica vazio.
     pub fn frame_channel_data(&self, payload: &[u8], out: &mut Vec<u8>) {
+        match self.channel {
+            Some(canal) => Self::frame_channel_data_for(canal, payload, out),
+            None => out.clear(),
+        }
+    }
+
+    /// Enquadra `payload` em ChannelData no `channel` dado, sem precisar do cliente: canal,
+    /// tamanho, carga e preenchimento até múltiplo de 4. `out` é limpo antes; com carga acima de
+    /// 65535 bytes (o campo de tamanho tem 16 bits) fica vazio. É o envio do socket de relay da
+    /// partida, que guarda o número do canal e deixa o cliente com a task do `Refresh`.
+    pub fn frame_channel_data_for(channel: u16, payload: &[u8], out: &mut Vec<u8>) {
         out.clear();
-        let (Some(canal), Ok(tamanho)) = (self.channel, u16::try_from(payload.len())) else {
+        let Ok(tamanho) = u16::try_from(payload.len()) else {
             return;
         };
-        out.extend_from_slice(&canal.to_be_bytes());
+        out.extend_from_slice(&channel.to_be_bytes());
         out.extend_from_slice(&tamanho.to_be_bytes());
         out.extend_from_slice(payload);
         out.resize(out.len() + (4 - payload.len() % 4) % 4, 0);

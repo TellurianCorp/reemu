@@ -43,9 +43,12 @@
 //!
 //! Um período ([`NetplayHost::frame`]): o que ficou das chamadas sem core
 //! (`leave`, `set_paused`, `set_input_delay`, `start`), o que o portão do
-//! `start` segurava, o controle, os datagramas, os erros do link, o `tick` com
-//! o input local, o evento `Running` na entrada da partida e os `Stats` a cada
-//! 1 s. O relógio do motor é `started.elapsed()` em microssegundos.
+//! `start` segurava, o progresso das transferências do link (o último par
+//! `(recebidos, total)` vira `TransferProgress`, do estado inicial antes da
+//! partida e da ressinc depois), o controle, os datagramas, os erros do link,
+//! o `tick` com o input local, o evento `Running` na entrada da partida e os
+//! `Stats` a cada 1 s. O relógio do motor é `started.elapsed()` em
+//! microssegundos.
 //!
 //! Portão do `NetplayStart` ([`StartGate`]): o `new` já começa o handshake,
 //! mas a partida só entra depois do `start` deste lado. O host segura o
@@ -88,7 +91,7 @@
 
 mod wire;
 
-use core_ipc::NetplayEvent;
+use core_ipc::{NetplayEvent, TransferWhat};
 use core_loader_desktop::DesktopCore;
 use domain::frame_source::{Frame as CoreFrame, FrameSource};
 use netplay::checksum::{checksum_source, xxh32, ChecksumSource};
@@ -102,10 +105,10 @@ use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-pub use wire::{empty_manifest, parse_candidates};
+pub use wire::empty_manifest;
 use wire::{
     event_for, frame_us, held_cost, hello_for, in_match, manifest_for, mask_input, pack_initial,
     parse_drop_after, port_for, unpack_initial,
@@ -127,7 +130,11 @@ const MAX_DRAIN: usize = 64;
 const MAX_HELD: usize = 8;
 
 /// Teto, em bytes, de tudo o que o convidado segura antes do próprio `start`
-/// ([`held_cost`]): o de uma mensagem de controle.
+/// ([`held_cost`]): o de uma mensagem de controle. Igual a ele porque o único
+/// controle grande que o convidado segura é o `State` do host, que o link já
+/// limita a esse teto (e um estado de verdade fica muito abaixo dele), e o que
+/// vem depois (`Ready`, `InputDelay`) cabe em bytes; passar disso é um host
+/// enchendo a memória, não uma partida.
 const MAX_HELD_BYTES: usize = MAX_CONTROL_BYTES;
 
 /// Variável só de teste que corta o link depois de um frame ao vivo.
@@ -356,6 +363,9 @@ pub struct NetplayHost {
     unrestored_sram: Option<Vec<u8>>,
     /// Teste: corta o link depois de um frame ao vivo (`REEMU_NETPLAY_TEST_DROP_AFTER`).
     cut: Option<LinkCut>,
+    /// Progresso dos blobs de controle que o link recebe, quando o link o dá
+    /// ([`NetplayHost::watch_transfers`]).
+    transfers: Option<Receiver<(u64, u64)>>,
     running_sent: bool,
     finished: bool,
     /// Ações das chamadas sem core, para o próximo período.
@@ -424,6 +434,7 @@ impl NetplayHost {
             guest_sram_saved: false,
             unrestored_sram: None,
             cut,
+            transfers: None,
             running_sent: false,
             finished: false,
             pending: Vec::new(),
@@ -461,6 +472,13 @@ impl NetplayHost {
     /// do jogador, que entra no motor só com os botões verificados do core (R1).
     pub fn set_local_input(&mut self, mask: u16) {
         self.local_mask = mask_input(mask, self.cfg.buttons);
+    }
+
+    /// O progresso dos blobs de controle que o link recebe (`(recebidos,
+    /// total)`, o `transfers` do link QUIC): a cada período o último par vai
+    /// ao pai como `TransferProgress`.
+    pub fn watch_transfers(&mut self, transfers: Receiver<(u64, u64)>) {
+        self.transfers = Some(transfers);
     }
 
     /// `NetplaySetInputDelay`: no host vale na hora; no convidado é pedido ao host.
@@ -540,6 +558,7 @@ impl NetplayHost {
         self.run(core, emit, pending, &mut progress);
         self.apply_wanted_delay(core, emit, &mut progress);
         self.release_gate(core, emit, now, &mut progress);
+        self.report_transfers(emit);
         self.drain_control(core, emit, now, &mut progress);
         self.drain_datagrams(core, emit, now, &mut progress);
         self.drain_errors(core, emit, &mut progress);
@@ -625,6 +644,28 @@ impl NetplayHost {
             self.session.receive_control(msg, now, &mut out);
             self.run(core, emit, out, progress);
         }
+    }
+
+    /// O progresso das transferências desde o período anterior: só o último
+    /// par vai ao pai, do estado inicial antes da partida e da ressinc depois.
+    fn report_transfers(&mut self, emit: &mut dyn FnMut(NetplayEvent)) {
+        let Some((received, total)) = self
+            .transfers
+            .as_ref()
+            .and_then(|transfers| transfers.try_iter().last())
+        else {
+            return;
+        };
+        let what = if self.running_sent {
+            TransferWhat::ResyncState
+        } else {
+            TransferWhat::InitialState
+        };
+        emit(NetplayEvent::TransferProgress {
+            what,
+            received,
+            total,
+        });
     }
 
     fn drain_control(

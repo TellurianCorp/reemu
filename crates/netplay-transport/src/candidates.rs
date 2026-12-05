@@ -408,7 +408,7 @@ async fn resolve_all(nomes: Vec<String>, prazo: Instant) -> Vec<Option<SocketAdd
 }
 
 /// O primeiro IPv4 que `nome` (`host:porta`) resolve, ou o primeiro IPv6 se não houver IPv4.
-async fn first_address(nome: String) -> Option<SocketAddr> {
+pub(crate) async fn first_address(nome: String) -> Option<SocketAddr> {
     let mut ipv6 = None;
     for endereco in tokio::net::lookup_host(nome).await.ok()? {
         if endereco.is_ipv4() {
