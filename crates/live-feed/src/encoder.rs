@@ -118,8 +118,6 @@ pub fn encoder_args(
 }
 
 /// O processo do FFmpeg, visto pelo alimentador.
-// Temporário: o chamador chega com o alimentador.
-#[allow(dead_code)]
 pub(crate) trait Encoder: Send {
     /// `Some(código)` quando o processo já saiu.
     fn exited(&mut self) -> Option<Option<i32>>;
@@ -128,8 +126,6 @@ pub(crate) trait Encoder: Send {
 }
 
 /// As três pontas do FFmpeg: a imagem, a porta do som e o processo.
-// Temporário: o chamador chega com o alimentador.
-#[allow(dead_code)]
 pub(crate) struct EncoderIo {
     /// Escreve os quadros RGBA no `stdin` do FFmpeg.
     pub picture: Box<dyn Write + Send>,
@@ -167,8 +163,6 @@ impl Drop for FfmpegProcess {
 }
 
 /// Sobe o FFmpeg com `stdin` em cano, `stdout` descartado e `stderr` no log.
-// Temporário: o chamador chega com o alimentador.
-#[allow(dead_code)]
 pub(crate) fn spawn_encoder(
     ffmpeg: &Path,
     p: &FeedParams,

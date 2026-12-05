@@ -19,6 +19,7 @@ use std::time::Duration;
 
 mod audio;
 mod encoder;
+mod feeder;
 mod fit;
 mod frame;
 mod pacer;
@@ -26,6 +27,7 @@ mod tap;
 
 pub use audio::{audio_pair, AudioCounters, AudioInput, AudioPacer};
 pub use encoder::{check_codecs, encoder_args, parse_encoders, CodecCheck};
+pub use feeder::{FeedEnd, FeedEvent, FeedStats, Feeder, FeederConfig};
 pub use fit::{blit_fit, fit_frame, fit_rect, Rect};
 pub use frame::CapturedFrame;
 pub use pacer::{average_into, PacerCounters, VideoPacer};

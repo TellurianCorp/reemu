@@ -147,8 +147,6 @@ impl FrameTap {
         }
     }
 
-    // O alimentador é quem chama; o allow sai quando ele chegar.
-    #[allow(dead_code)]
     pub(crate) fn attach(&self) -> Result<Receiver<CapturedFrame>, FeedError> {
         let mut slot = self.inner.slot.lock().unwrap_or_else(|p| p.into_inner());
         if slot.sender.is_some() {
@@ -162,8 +160,6 @@ impl FrameTap {
         Ok(rx)
     }
 
-    // O alimentador é quem chama; o allow sai quando ele chegar.
-    #[allow(dead_code)]
     pub(crate) fn detach(&self) {
         self.inner.attached.store(false, Ordering::Release);
         let mut slot = self.inner.slot.lock().unwrap_or_else(|p| p.into_inner());
@@ -179,7 +175,7 @@ impl Default for FrameTap {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use domain::frame_source::{
         DmabufPlaneInfo, FrameMetadata, FrameOrigin, GpuTextureHandle, SoftwarePixelFormat,
@@ -197,7 +193,8 @@ mod tests {
         }
     }
 
-    fn gpu_frame() -> Frame {
+    /// Quadro de GPU de mentira; os testes do alimentador também usam.
+    pub(crate) fn gpu_frame() -> Frame {
         Frame {
             origin: FrameOrigin::HardwareTexture(Box::new(FakeGpu)),
             metadata: FrameMetadata {
