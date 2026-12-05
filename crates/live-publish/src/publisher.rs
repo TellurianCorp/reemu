@@ -873,12 +873,37 @@ mod tests {
         });
     }
 
-    /// O valor da linha `a=ice-pwd:` de um SDP.
-    fn ice_pwd(sdp: &str) -> String {
+    /// O valor da primeira linha `prefix` de um SDP (por exemplo `a=ice-pwd:`).
+    fn attribute<'a>(sdp: &'a str, prefix: &str) -> &'a str {
         sdp.lines()
-            .find_map(|l| l.trim_end().strip_prefix("a=ice-pwd:"))
+            .find_map(|l| l.trim_end().strip_prefix(prefix))
             .unwrap()
-            .to_owned()
+    }
+
+    /// Os valores que não podem aparecer em log de um lado da troca: `ice-ufrag`, `ice-pwd` e o
+    /// fingerprint, este em hexadecimal (como o SDP e o `Display` da biblioteca o escrevem) e
+    /// como lista de bytes (como sai do `Debug` derivado da biblioteca).
+    fn secrets(side: &str, sdp: &str) -> Vec<(String, String)> {
+        let (_, digest) = attribute(sdp, "a=fingerprint:").split_once(' ').unwrap();
+        let bytes: Vec<u8> = digest
+            .split(':')
+            .map(|b| u8::from_str_radix(b, 16).unwrap())
+            .collect();
+        vec![
+            (
+                format!("ice-ufrag da {side}"),
+                attribute(sdp, "a=ice-ufrag:").to_owned(),
+            ),
+            (
+                format!("ice-pwd da {side}"),
+                attribute(sdp, "a=ice-pwd:").to_owned(),
+            ),
+            (format!("fingerprint da {side}"), digest.to_owned()),
+            (
+                format!("fingerprint da {side} em bytes"),
+                format!("{bytes:?}"),
+            ),
+        ]
     }
 
     #[test]
@@ -888,7 +913,8 @@ mod tests {
         let pending = PendingPublisher::new(config()).unwrap();
         let mut peer = Peer::on_socket();
         let answer = peer.answer(pending.offer_sdp());
-        let passwords = [ice_pwd(pending.offer_sdp()), ice_pwd(&answer)];
+        let mut values = secrets("oferta", pending.offer_sdp());
+        values.extend(secrets("resposta", &answer));
         let peer = peer.serve();
         let publisher = pending.start(&answer, &intake).unwrap();
         let _encoder = FakeEncoder::start(&intake, Some(PAUSE));
@@ -906,24 +932,30 @@ mod tests {
         assert!(records
             .iter()
             .any(|r| r.target.starts_with("live_publish::publisher")));
+        // Os nomes dos atributos valem para os registros da crate em qualquer nível e para os da
+        // biblioteca do INFO para cima: em DEBUG ela escreve "DTLS verify remote fingerprint",
+        // que não leva segredo. Os valores valem para qualquer alvo do DEBUG para cima; o TRACE
+        // da biblioteca leva credenciais e o app nunca o liga.
         let words = ["ice-pwd", "ice-ufrag", "fingerprint"];
         for r in records.iter() {
             let ours = r.target.starts_with("live_publish");
-            if !(ours || r.level <= log::Level::Info) {
+            if ours || r.level <= log::Level::Info {
+                for word in words {
+                    assert!(
+                        !r.text.contains(word),
+                        "{} {}: contém {word}",
+                        r.level,
+                        r.target
+                    );
+                }
+            }
+            if !(ours || r.level <= log::Level::Debug) {
                 continue;
             }
-            for word in words {
+            for (what, value) in &values {
                 assert!(
-                    !r.text.contains(word),
-                    "{} {}: contém {word}",
-                    r.level,
-                    r.target
-                );
-            }
-            for (side, password) in ["oferta", "resposta"].iter().zip(&passwords) {
-                assert!(
-                    !r.text.contains(password.as_str()),
-                    "{} {}: contém o ice-pwd da {side}",
+                    !r.text.contains(value.as_str()),
+                    "{} {}: contém o {what}",
                     r.level,
                     r.target
                 );

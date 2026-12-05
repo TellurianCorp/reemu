@@ -17,6 +17,9 @@
 //! pacote que envia, e os de outra origem são descartados e contados em `dropped`. Depois de
 //! reiniciar o codificador (que escolhe outra origem), abra uma sessão nova.
 //!
+//! Os registros de TRACE da biblioteca WebRTC levam as credenciais do ICE: o app nunca deve
+//! ligar o TRACE dos alvos `str0m` e `is`.
+//!
 //! ```text
 //! let intake = RtpIntake::bind()?;
 //! // O codificador escreve RTP em 127.0.0.1:intake.video_port() e :intake.audio_port().
