@@ -93,6 +93,14 @@ pub enum PipelineError {
 
 /// Alimentador + publicador + troca WHIP. Não conhece o Alvanista: recebe a URL e a credencial prontas.
 ///
+/// A `Pipeline` não tem prazo próprio para a conexão: as duas esperas são de quem chama.
+///
+/// - Do `start` até o primeiro `Connected`. Sem ele nada chega ao servidor (a rede pode estar
+///   bloqueada mesmo com a troca WHIP aceita) e o FFmpeg codifica à toa; os `Stats` continuam
+///   saindo nesse tempo e não contam como progresso.
+/// - Depois de um `Disconnected`. Um novo `Connected` pode vir; se não vier, quem chama para a
+///   transmissão, e uma nova tentativa é outra `Pipeline`.
+///
 /// Não deriva `Debug`: guarda o recurso WHIP e a credencial. Soltar sem `stop` encerra tudo do
 /// mesmo jeito, menos o DELETE do recurso, e espera o publicador e o alimentador pararem: em
 /// código assíncrono, chame `stop`.
@@ -110,6 +118,10 @@ impl Pipeline {
     /// Sobe o FFmpeg, liga o som do jogo, faz a troca WHIP e começa a publicar. Numa falha,
     /// desfaz o que já tinha ligado: o gancho de som sai, o alimentador para (o que mata o FFmpeg
     /// e solta a torneira) e, se o servidor já tinha aceitado a oferta, o recurso é apagado.
+    ///
+    /// Voltar `Ok` quer dizer que o servidor aceitou a oferta, não que a mídia chega lá: a
+    /// espera até o primeiro `Connected`, e a de depois de um `Disconnected`, são de quem chama
+    /// (ver o tipo).
     pub async fn start(config: PipelineConfig) -> Result<Pipeline, PipelineError> {
         let PipelineConfig {
             ffmpeg,
@@ -431,9 +443,14 @@ impl HookTicket {
     /// Liga o som do jogo à entrada do alimentador. O fecho roda na thread de áudio e não faz
     /// nada além de entregar as amostras ao anel.
     fn install(input: AudioInput) -> HookTicket {
+        Self::install_hook(Arc::new(move |samples: &[i16], rate: u32| {
+            input.push(samples, rate)
+        }))
+    }
+
+    /// Instala `hook` como o gancho de som da transmissão e fica dono dele.
+    fn install_hook(hook: StreamAudioHook) -> HookTicket {
         let id = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-        let hook: StreamAudioHook =
-            Arc::new(move |samples: &[i16], rate: u32| input.push(samples, rate));
         let mut owner = lock(&HOOK_OWNER);
         set_live_audio_hook(Some(hook));
         *owner = id;
@@ -475,6 +492,7 @@ fn hook_owner() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[tokio::test]
     async fn resolves_an_ip_literal() {
@@ -513,10 +531,97 @@ mod tests {
         };
         let first = Pipeline::start(config()).await.err();
         assert_eq!(first, Some(PipelineError::Feed(FeedError::NoEncoder)));
-        // A torneira ficou livre: a segunda partida chega ao mesmo erro, não a `Busy`.
+        // Só isto: o erro do alimentador chega como `Feed`, e uma falha antes de a torneira ser
+        // anexada e de o gancho ser instalado não deixa nada para trás. A limpeza de uma falha
+        // depois desses passos é de `a_refused_offer_frees_the_tap_and_the_hook`.
         let second = Pipeline::start(config()).await.err();
         assert_eq!(second, Some(PipelineError::Feed(FeedError::NoEncoder)));
         assert_eq!(hook_owner(), None, "o gancho de som ficou instalado");
+    }
+
+    /// Um gancho que conta as chamadas com a taxa `rate`, que só o teste que o criou usa.
+    fn counting_hook(rate: u32) -> (StreamAudioHook, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let hook: StreamAudioHook = Arc::new(move |_: &[i16], got: u32| {
+            if got == rate {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        (hook, calls)
+    }
+
+    #[test]
+    fn an_older_ticket_does_not_remove_a_newer_hook() {
+        let _hook = crate::live::TAP_TEST_LOCK.blocking_lock();
+        const RATE: u32 = 44_123;
+        let (hook_a, calls_a) = counting_hook(RATE);
+        let (hook_b, calls_b) = counting_hook(RATE);
+        let a = HookTicket::install_hook(hook_a);
+        let b = HookTicket::install_hook(hook_b);
+        release_hook(a.id());
+        drop(a);
+        assert_eq!(hook_owner(), Some(b.id()));
+        audio_desktop::tap::push_game_samples(&[1, 2, 3, 4], RATE);
+        assert_eq!(calls_b.load(Ordering::SeqCst), 1, "o gancho novo saiu");
+        assert_eq!(calls_a.load(Ordering::SeqCst), 0);
+        drop(b);
+        assert_eq!(hook_owner(), None);
+    }
+
+    #[test]
+    fn dropping_a_ticket_releases_its_hook() {
+        let _hook = crate::live::TAP_TEST_LOCK.blocking_lock();
+        const RATE: u32 = 44_124;
+        let (hook, calls) = counting_hook(RATE);
+        let ticket = HookTicket::install_hook(hook);
+        assert_eq!(hook_owner(), Some(ticket.id()));
+        drop(ticket);
+        assert_eq!(hook_owner(), None);
+        audio_desktop::tap::push_game_samples(&[1, 2, 3, 4], RATE);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "o gancho continuou recebendo"
+        );
+    }
+
+    fn ffmpeg_bin() -> PathBuf {
+        std::env::var_os("FFMPEG_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("ffmpeg"))
+    }
+
+    /// Com um FFmpeg de verdade: a partida passa do alimentador e do gancho e só falha no POST.
+    #[tokio::test]
+    #[ignore]
+    async fn a_refused_offer_frees_the_tap_and_the_hook() {
+        let _tap = crate::live::TAP_TEST_LOCK.lock().await;
+        crate::live::tap().reset_session();
+        // Uma porta que acabou de ser solta: ninguém escuta nela.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("porta");
+        let port = closed.local_addr().expect("endereço").port();
+        drop(closed);
+        let config = PipelineConfig {
+            ffmpeg: ffmpeg_bin(),
+            whip_url: format!("http://127.0.0.1:{port}/whip"),
+            bearer: None,
+            params: FeedParams::recommended(),
+        };
+        let result = Pipeline::start(config).await.err();
+        assert_eq!(result, Some(PipelineError::Whip(WhipError::Network)));
+        assert_eq!(hook_owner(), None, "o gancho de som ficou instalado");
+        // A torneira está livre: um alimentador novo a anexa, e ao parar a solta de novo.
+        let attached = blocking(|| {
+            let intake = RtpIntake::bind().map_err(PipelineError::Publish)?;
+            let config = FeederConfig::new(ffmpeg_bin(), intake.video_port(), intake.audio_port());
+            let feeder = Feeder::start(config, crate::live::tap())?;
+            feeder.stop();
+            drop(intake);
+            Ok::<(), PipelineError>(())
+        })
+        .await;
+        assert_eq!(attached, Some(Ok(())), "a torneira ficou presa");
     }
 
     #[test]
