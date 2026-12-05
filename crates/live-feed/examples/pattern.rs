@@ -126,7 +126,10 @@ fn exchange_and_watch(
     if answer.status != 201 {
         return Err(format!("o POST da oferta falhou: HTTP {}", answer.status));
     }
-    *resource = answer.location;
+    *resource = answer
+        .location
+        .as_deref()
+        .and_then(|l| request_target(&target.path, l));
     log(t0, "oferta aceita pelo servidor");
     let publisher = pending
         .start(&answer.body, intake)
@@ -414,11 +417,7 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// O DELETE no recurso criado. Um 404 conta como removido.
-fn delete_resource(target: &Target, location: &str) -> Result<(), String> {
-    let path = match location.strip_prefix("http://") {
-        Some(rest) => rest.find('/').map_or("/", |i| &rest[i..]),
-        None => location,
-    };
+fn delete_resource(target: &Target, path: &str) -> Result<(), String> {
     let answer = http_request(target, "DELETE", path, None)
         .map_err(|e| format!("o DELETE do recurso falhou: {e}"))?;
     if (200..300).contains(&answer.status) || answer.status == 404 {
@@ -428,5 +427,48 @@ fn delete_resource(target: &Target, location: &str) -> Result<(), String> {
             "o DELETE do recurso falhou: HTTP {}",
             answer.status
         ))
+    }
+}
+
+/// Do valor cru do `Location` ao alvo do pedido DELETE. `post_path` é o caminho do POST, contra
+/// o qual um valor relativo é resolvido. Valor vazio ou em branco não é recurso: `None`.
+fn request_target(post_path: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return None;
+    }
+    if let Some(rest) = location.strip_prefix("http://") {
+        return Some(rest.find('/').map_or("/", |i| &rest[i..]).to_string());
+    }
+    if location.starts_with('/') {
+        return Some(location.to_string());
+    }
+    let dir_end = post_path.rfind('/').map_or(0, |i| i + 1);
+    Some(format!(
+        "/{}{location}",
+        post_path[..dir_end].trim_start_matches('/')
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_target;
+
+    #[test]
+    fn location_becomes_a_request_target() {
+        let post = "/live/x/whip";
+        let rows = [
+            (
+                "http://127.0.0.1:8889/live/x/whip/123",
+                Some("/live/x/whip/123"),
+            ),
+            ("/live/x/whip/123", Some("/live/x/whip/123")),
+            ("whip/123", Some("/live/x/whip/123")),
+            ("", None),
+            ("   ", None),
+        ];
+        for (location, want) in rows {
+            assert_eq!(request_target(post, location).as_deref(), want);
+        }
     }
 }
