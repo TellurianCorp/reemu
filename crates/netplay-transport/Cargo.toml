@@ -21,6 +21,7 @@ serde = { workspace = true }
 thiserror.workspace = true
 log = "0.4"
 netplay-link = { path = "../netplay-link" }
+netplay = { path = "../netplay" }
 core-ipc = { path = "../core-ipc" }
 
 [dev-dependencies]
