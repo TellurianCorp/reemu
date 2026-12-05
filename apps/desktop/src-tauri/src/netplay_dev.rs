@@ -28,13 +28,16 @@
 //!
 //! Firewall padrão do Windows. Os dois apps sobem com `REEMU_NETPLAY_DEV=1`,
 //! com o mesmo jogo aberto no mesmo core e o hardcore do RetroAchievements
-//! desligado. Host e convidado seguem esta ordem:
+//! desligado (no mesmo PC, cada app com o seu `REEMU_DATA_DIR`). Os comandos
+//! vão no console da janela (F12 numa build de desenvolvimento) por
+//! `__TAURI_INTERNALS__.invoke`: o app não liga `withGlobalTauri`, então
+//! `__TAURI__` não existe. Host e convidado seguem esta ordem:
 //!
-//! 1. Host, no console da janela:
-//!    `await __TAURI__.core.invoke('netplay_dev_host', { system: 'snes', buttons: 4095 })`
+//! 1. Host:
+//!    `await __TAURI_INTERNALS__.invoke('netplay_dev_host', { system: 'snes', buttons: 4095 })`
 //!    devolve `reemu-np1:...`. Mandar só o código pelo chat.
 //! 2. Convidado: cola o código do host e já começa a sondar:
-//!    `await __TAURI__.core.invoke('netplay_dev_join', { code: '<código do host>', system: 'snes', buttons: 4095 })`
+//!    `await __TAURI_INTERNALS__.invoke('netplay_dev_join', { code: '<código do host>', system: 'snes', buttons: 4095 })`
 //!    devolve o código do convidado. Mandar pelo chat. Daqui até o host colar
 //!    esse código e a conexão subir (ou até o `Error`), a imagem e o som do
 //!    jogo do convidado param: é o processo do jogo esperando no `connect`,
@@ -43,12 +46,11 @@
 //!    host tem até 60 s para colar esse código; o convidado já está sondando
 //!    desde o passo 2, então a ordem importa e a demora do host é a que conta.
 //!    O jogo do host também para por uns segundos, pelo mesmo motivo.
-//! 4. Nos dois: `await __TAURI__.core.invoke('netplay_dev_start')`. No
+//! 4. Nos dois: `await __TAURI_INTERNALS__.invoke('netplay_dev_start')`. No
 //!    convidado, chamado antes do `Connected`, ele fica na fila até o
 //!    `connect` voltar: não é erro.
-//! 5. Nos dois, `netplay_dev_state` (os últimos 50 eventos) ou
-//!    `__TAURI__.event.listen('netplay-status', e => console.log(e.payload))`
-//!    deve mostrar `PathSelected` e `Stats`. `netplay_dev_leave` sai.
+//! 5. Nos dois, `netplay_dev_state` (os últimos 50 eventos) deve mostrar
+//!    `PathSelected` e `Stats`. `netplay_dev_leave` sai.
 //!
 //! Se o `PathSelected` ou o `Connected` não chegar, o `netplay_dev_state`
 //! mostra um `Error` uns 60 s depois do passo 2 no convidado e uns 70 s depois
