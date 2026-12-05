@@ -25,7 +25,9 @@ use netplay::Role;
 use netplay_link::{Link, LinkError, MAX_CONTROL_BYTES};
 use netplay_transport::candidates::CandidateKind;
 use netplay_transport::cert;
-use netplay_transport::link::{connect, prepare, quic_link, Connected, Prepared, BLOB_THRESHOLD};
+use netplay_transport::link::{
+    connect, prepare, quic_link, Connected, PrepareOptions, Prepared, BLOB_THRESHOLD,
+};
 use netplay_transport::quic::{self, QuicPeer};
 use quinn::{Connection, ConnectionError, VarInt};
 use tokio::runtime::Runtime;
@@ -310,10 +312,38 @@ fn play_and_stop(host: Connected, guest: Connected) {
     (host.link.stop)();
 }
 
+/// As opções de um teste de relay: só o relay.
+fn relay_only() -> PrepareOptions {
+    PrepareOptions {
+        relay_only: true,
+        ..PrepareOptions::default()
+    }
+}
+
+#[test]
+fn prepare_with_ipv4_only_publishes_no_ipv6_candidate() {
+    let options = PrepareOptions {
+        ipv4_only: true,
+        ..PrepareOptions::default()
+    };
+    let lado = prepare(&[], None, options).unwrap();
+    assert!(
+        lado.candidates
+            .iter()
+            .all(|c| c.kind == CandidateKind::Direct4 && c.addr.is_ipv4()),
+        "{:?}",
+        lado.candidates
+    );
+    assert!(
+        !lado.candidates.is_empty(),
+        "sem candidato IPv4: o teste precisa de uma interface com rota"
+    );
+}
+
 #[test]
 fn prepare_and_connect_meet_through_this_machine() {
-    let host = prepare(&[], None, false).unwrap();
-    let guest = prepare(&[], None, false).unwrap();
+    let host = prepare(&[], None, PrepareOptions::default()).unwrap();
+    let guest = prepare(&[], None, PrepareOptions::default()).unwrap();
     for lado in [&host, &guest] {
         assert!(
             !lado.candidates.is_empty(),
@@ -343,8 +373,8 @@ fn prepare_and_connect_meet_through_this_machine() {
 #[test]
 fn relay_only_matches_play_through_the_turn_server() {
     let turn = TurnServer::start(HONEST);
-    let host = prepare(&[], Some(&turn.credentials), true).unwrap();
-    let guest = prepare(&[], Some(&turn.credentials), true).unwrap();
+    let host = prepare(&[], Some(&turn.credentials), relay_only()).unwrap();
+    let guest = prepare(&[], Some(&turn.credentials), relay_only()).unwrap();
     for lado in [&host, &guest] {
         assert_eq!(lado.candidates.len(), 1, "{:?}", lado.candidates);
         assert_eq!(lado.candidates[0].kind, CandidateKind::Relay);
@@ -373,7 +403,7 @@ fn keep_warm_pings_the_turn_server_and_keeps_the_allocation() {
         lifetime: 2,
         ..HONEST
     });
-    let preparado = prepare(&[], Some(&turn.credentials), true).unwrap();
+    let preparado = prepare(&[], Some(&turn.credentials), relay_only()).unwrap();
     assert_eq!(preparado.candidates.len(), 1, "{:?}", preparado.candidates);
 
     // Sem lista de STUN, o Binding do socket quente vai ao servidor TURN, e o primeiro sai na hora.

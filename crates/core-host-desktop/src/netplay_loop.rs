@@ -14,6 +14,9 @@
 //! `LoopbackLink` (UDP em 127.0.0.1, sem cifra), que é o que os testes de dois
 //! filhos do `emu-session` usam; o `REEMU_NETPLAY_TEST_DROP_AFTER` só vale
 //! com ele. Outro valor vira aviso ao pai e o transporte de verdade.
+//! `REEMU_NETPLAY_NO_V6=1` (também variável de teste, para o teste de campo)
+//! faz o preparo abrir o socket só em IPv4 e não publicar candidato IPv6;
+//! qualquer outro valor deixa o IPv6 como está.
 
 use crate::netplay::{empty_manifest, FrameOutcome, LinkCut, NetplayConfig, NetplayHost};
 use crate::{
@@ -31,6 +34,14 @@ use std::time::Duration;
 
 /// Variável que escolhe o link de loopback no lugar do transporte de verdade.
 const LINK_ENV: &str = "REEMU_NETPLAY_LINK";
+
+/// Variável de teste que descarta o IPv6: `1` liga, qualquer outro valor desliga.
+const NO_V6_ENV: &str = "REEMU_NETPLAY_NO_V6";
+
+/// `REEMU_NETPLAY_NO_V6=1` no ambiente do filho (teste de campo).
+fn no_v6_requested() -> bool {
+    std::env::var(NO_V6_ENV).is_ok_and(|v| v.trim() == "1")
+}
 
 /// Resposta das trancas da partida.
 const MATCH_LOCK: &str = "indisponível durante a partida online";
@@ -118,8 +129,12 @@ fn prepare_link(
             &format!("{LINK_ENV}={other:?} desconhecida; a partida vai pelo transporte de verdade"),
         ),
     }
-    let prepared = link::prepare(&ask.stun_servers, ask.relay.as_ref(), ask.relay_only)
-        .map_err(|e| e.to_string())?;
+    let options = link::PrepareOptions {
+        relay_only: ask.relay_only,
+        ipv4_only: no_v6_requested(),
+    };
+    let prepared =
+        link::prepare(&ask.stun_servers, ask.relay.as_ref(), options).map_err(|e| e.to_string())?;
     let fingerprint = prepared.cert.fingerprint.clone();
     let candidates = prepared
         .candidates
