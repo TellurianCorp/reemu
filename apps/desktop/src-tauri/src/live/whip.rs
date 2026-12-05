@@ -34,16 +34,18 @@ pub enum WhipError {
 }
 
 /// Cliente para o WHIP: prazo de 10 s por pedido, sem seguir redirecionamento
-/// (um redirecionamento levaria a credencial a outro endereço).
-pub fn http_client() -> reqwest::Client {
+/// (um redirecionamento levaria a credencial a outro endereço). Não há cliente reserva
+/// se a construção falhar: um cliente padrão seguiria redirecionamentos.
+pub fn http_client() -> Result<reqwest::Client, WhipError> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_default()
+        .map_err(|_| WhipError::Network)
 }
 
-/// Envia a oferta e devolve a resposta SDP. Só o 201 é sucesso.
+/// Envia a oferta e devolve a resposta SDP. Só o 201 é sucesso. Um `Location` de outra
+/// origem é descartado (`resource` fica `None`): a credencial não sai da origem da oferta.
 pub async fn post_offer(
     http: &reqwest::Client,
     url: &str,
@@ -71,6 +73,7 @@ pub async fn post_offer(
         .get(LOCATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|loc| base.join(loc).ok())
+        .filter(|target| target.origin() == base.origin())
         .map(String::from);
     let sdp = resp.text().await.map_err(|_| WhipError::Network)?;
     if sdp.trim().is_empty() {
@@ -130,7 +133,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let answer = post_offer(&http_client(), &whip_url(&server), None, OFFER)
+        let answer = post_offer(&http_client().unwrap(), &whip_url(&server), None, OFFER)
             .await
             .unwrap();
         assert_eq!(answer.sdp, SDP);
@@ -143,7 +146,7 @@ mod tests {
             .respond_with(created(None))
             .mount(&server)
             .await;
-        let http = http_client();
+        let http = http_client().unwrap();
         post_offer(&http, &whip_url(&server), Some("abc"), OFFER)
             .await
             .unwrap();
@@ -176,7 +179,7 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/abs"))
-            .respond_with(created(Some("https://other.example/res/9")))
+            .respond_with(created(Some(&format!("{}/res/9", server.uri()))))
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -184,7 +187,7 @@ mod tests {
             .respond_with(created(None))
             .mount(&server)
             .await;
-        let http = http_client();
+        let http = http_client().unwrap();
         let rel = post_offer(&http, &whip_url(&server), None, OFFER)
             .await
             .unwrap();
@@ -195,7 +198,10 @@ mod tests {
         let abs = post_offer(&http, &format!("{}/abs", server.uri()), None, OFFER)
             .await
             .unwrap();
-        assert_eq!(abs.resource.as_deref(), Some("https://other.example/res/9"));
+        assert_eq!(
+            abs.resource.as_deref(),
+            Some(format!("{}/res/9", server.uri()).as_str())
+        );
         let none = post_offer(&http, &format!("{}/none", server.uri()), None, OFFER)
             .await
             .unwrap();
@@ -203,8 +209,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_location_on_another_host_is_dropped() {
+        let server = MockServer::start().await;
+        let other_port = server.address().port().wrapping_add(1);
+        let own_other_port = format!("http://127.0.0.1:{other_port}/live/x/whip/123");
+        let http = http_client().unwrap();
+        for loc in [
+            "http://203.0.113.9/live/x/whip/123".to_string(),
+            own_other_port,
+        ] {
+            server.reset().await;
+            Mock::given(method("POST"))
+                .respond_with(created(Some(&loc)))
+                .mount(&server)
+                .await;
+            let answer = post_offer(&http, &whip_url(&server), Some("abc"), OFFER)
+                .await
+                .unwrap();
+            assert_eq!(answer.resource, None, "{loc}");
+        }
+    }
+    #[tokio::test]
     async fn refusals_keep_the_code() {
-        let http = http_client();
+        let http = http_client().unwrap();
         for code in [401u16, 403, 404, 503] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
@@ -220,7 +247,7 @@ mod tests {
 
     #[tokio::test]
     async fn other_success_codes_are_not_accepted() {
-        let http = http_client();
+        let http = http_client().unwrap();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/ok200"))
@@ -252,9 +279,14 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let err = post_offer(&http_client(), &whip_url(&server), Some("abc"), OFFER)
-            .await
-            .unwrap_err();
+        let err = post_offer(
+            &http_client().unwrap(),
+            &whip_url(&server),
+            Some("abc"),
+            OFFER,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err, WhipError::Status(307));
         let reqs = server.received_requests().await.unwrap();
         assert!(reqs.iter().all(|r| r.url.path() != "/elsewhere"));
@@ -266,7 +298,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         let err = post_offer(
-            &http_client(),
+            &http_client().unwrap(),
             &format!("http://127.0.0.1:{port}/whip"),
             None,
             OFFER,
@@ -278,7 +310,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_accepts_gone_sessions() {
-        let http = http_client();
+        let http = http_client().unwrap();
         for code in [200u16, 204, 404] {
             let server = MockServer::start().await;
             Mock::given(method("DELETE"))
@@ -314,7 +346,7 @@ mod tests {
 
     #[tokio::test]
     async fn errors_carry_no_secret() {
-        let http = http_client();
+        let http = http_client().unwrap();
         let server = MockServer::start().await;
         let addr = server.address().to_string();
         let mut errors = Vec::new();
