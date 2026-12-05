@@ -7,6 +7,10 @@
 //! A API pública não expõe o str0m: nenhum tipo da biblioteca aparece em assinaturas públicas,
 //! de modo que trocá-la não quebra os chamadores.
 
+// Ainda sem chamador fora dos testes: o primeiro chega com a sessão.
+#[allow(dead_code)]
+mod rtp;
+
 /// Instala o provedor de criptografia do processo (DTLS/SRTP).
 ///
 /// Pode ser chamada várias vezes: a segunda instalação é ignorada.
