@@ -1026,6 +1026,19 @@ async fn probe_waits_patiently_for_a_late_peer() {
 }
 
 #[tokio::test]
+async fn host_waits_past_the_window_for_a_late_guest() {
+    // O host sonda primeiro e o convidado só entra 3,5 s depois, além da janela de 3 s: a janela do
+    // host conta do primeiro contato, então ele ainda está esperando quando o convidado chega.
+    let atraso = Duration::from_millis(3500);
+    let (por_a, por_b, direto_a, direto_b, espera_a) = late_peer(Role::Host, atraso).await;
+    let por_a = por_a.expect("o host desistiu antes do convidado chegar");
+    let por_b = por_b.expect("o convidado não escolheu caminho");
+    assert_eq!((por_a.local, por_a.remote), (direto_a, direto_b));
+    assert_eq!((por_b.local, por_b.remote), (direto_b, direto_a));
+    assert!(espera_a >= atraso, "{espera_a:?}");
+}
+
+#[tokio::test]
 async fn guest_waits_past_the_window_for_a_late_host() {
     // A ordem da partida de verdade, com um atraso maior que a janela: o convidado cola o código e
     // sonda na hora, e o host só cola o código do convidado 3,5 s depois. A janela de 3 s conta do
