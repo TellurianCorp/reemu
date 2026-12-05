@@ -17,6 +17,7 @@ members = [
     "crates/scraping",
     "crates/achievements",
     "crates/remote-play",
+    "crates/live-publish",
     "apps/desktop/src-tauri",
     # adapters de plataforma são adicionados aqui conforme forem criados:
     # "crates/core-loader-mobile",

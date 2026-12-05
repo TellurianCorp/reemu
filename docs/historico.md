@@ -568,6 +568,172 @@ Infra:
 
 ## Notas de progresso
 
+- **2026-12-05 — Transmissão ao vivo pelo Alvanista: crate `live-publish`
+  (publicador WebRTC)**. Primeiro de quatro PRs. A crate recebe pacotes RTP
+  já prontos (vídeo H.264 e áudio Opus) em portas UDP locais e os envia ao
+  servidor de mídia por WebRTC. Ela gera a oferta SDP e aceita a resposta.
+  - O que faz e o que não faz:
+    - API pública: `RtpIntake` (as portas locais), `PublisherConfig`,
+      `PendingPublisher` (gera a oferta), `Publisher` (sessão em andamento,
+      canal de eventos, `stop`), `PublisherEvent` (`Connected`,
+      `Disconnected`, `Failed`, `Stats`), `PublishStats` e `PublishError`.
+      Nenhum tipo do `str0m` aparece na API.
+    - As portas vivem mais que uma sessão: reconexão ou renovação reusa as
+      mesmas portas e o codificador não percebe.
+    - Não faz HTTP (o POST e o DELETE do WHIP, RFC 9725, que publica mídia
+      por um POST HTTP trocando oferta e resposta WebRTC, são de quem chama),
+      não captura, não codifica, não usa FFmpeg, Tauri nem interface. Nunca
+      vê a URL do recurso WHIP nem a credencial de envio. Nada no app a chama
+      ainda: este PR é só a crate.
+    - Estrutura: um núcleo sem E/S (`Session`, que recebe a hora e os
+      datagramas como parâmetros) e uma casca fina de E/S (soquetes UDP, duas
+      threads da biblioteca padrão, fila limitada de 2048 mensagens, canal de
+      eventos).
+  - Por que `str0m` 0.26: é sans-IO, então o núcleo se testa sem soquete nem
+    espera; não põe runtime assíncrono no app; o modo RTP repassa pacotes já
+    codificados.
+  - Criptografia por plataforma: no Windows o `str0m` usa `wincrypto` (o CNG
+    do sistema); nos demais alvos, `rust-crypto`. É a única configuração em
+    que nenhuma biblioteca de criptografia em C entra no build do Windows,
+    onde estão os jobs de CI arriscados e os testadores. No Linux o
+    `aws-lc-sys` compila com o `gcc` que o runner já tem. Custo: dois
+    provedores de criptografia; os testes rodam nos dois (Linux no job `rust`,
+    Windows no `windows-tests`).
+  - Peso da dependência: o `Cargo.lock` foi de 823 para 875 pacotes (+52). No
+    alvo Windows, `cargo tree -i aws-lc-sys` não acha nada. A única
+    dev-dependency (`tracing` com a feature `log`, usada só pelo teste que
+    confere que nenhum registro de log carrega SDP) não soma pacote: o
+    `tracing` já estava no lock pelo `str0m`.
+  - CI no primeiro push do branch (só o esqueleto da crate): os cinco jobs
+    passaram no PR do fork. No Linux o `aws-lc-sys` 0.47.0 compilou e o teste
+    da crate passou; no Windows o `str0m-wincrypto` 0.9.0 compilou e o
+    `aws-lc-sys` nunca foi compilado.
+  - Como foi validado:
+    - Núcleo: testes com relógio simulado, em passos de 5 ms, contra uma
+      segunda instância real do `str0m` criada dentro do teste (negociação,
+      reescrita do tipo de payload, números de sequência na virada de 16
+      bits, eventos, estatísticas e fechamento em todo estado).
+    - A resposta real do MediaMTX 1.21.4 (servidor de mídia de código
+      aberto, usado aqui como servidor local de teste) está guardada como
+      arquivo de teste (`src/testdata/mediamtx-1.21.4-answer.sdp`). É o
+      único arquivo do repositório com SDP, de uma sessão local que já não
+      existe.
+    - Casca: testes por soquete local (loopback) e threads reais: publicar,
+      mídia já fluindo durante a conexão, candidato remoto morto, segundo
+      publicador no mesmo par de portas, parar antes de conectar,
+      estatísticas, e um teste que captura todo registro de log e confere que
+      nenhum carrega segredo do SDP. Total: 71 testes em `cargo test -p
+      live-publish`.
+    - Ponta a ponta, com um arnês fora do repositório (a crate não tem
+      cliente HTTP, nem para teste): imagem de teste do FFmpeg em 1280x720 a
+      30 quadros (libx264 baseline, 2500 kbps) e um tom (Opus) enviados como
+      RTP às portas da crate; a crate publicou por WHIP num MediaMTX 1.21.4
+      local; um Chrome real leu por WHEP (o mesmo desenho do WHIP, para quem
+      assiste).
+      - `Connected` 395 ms depois de enviada a oferta, dos quais 196 ms foram
+        do POST WHIP. A resposta do servidor oferecia
+        H.264 nos tipos de payload 127 (`42001f`) e 108 (`42e01f`); a crate
+        escolheu o 108 (Constrained Baseline, modo de empacotamento 1) e o
+        áudio 111.
+      - Servidor: caminho pronto, faixas H264 e Opus. Chrome: 1280x720, 30
+        quadros por segundo, 480 quadros em 16 s, 0 pacotes de vídeo
+        perdidos, 0 de áudio, 0 congelamentos, energia do áudio crescente.
+      - Estatísticas a cada 5 s, cerca de 2650 kbps, nada descartado.
+        `stop()` voltou em 1 ms.
+      - Servidor encerrando a sessão (pela API dele): a crate informou
+        `Failed(Closed)` em até 100 ms.
+      - Segundo publicador fazendo o POST WHIP no mesmo caminho com o
+        primeiro no ar, os dois no mesmo par de portas locais: o servidor
+        aceitou o segundo (201) e encerrou o primeiro, que informou
+        `Failed(Closed)`; o segundo conectou e o caminho continuou pronto.
+      - Quem assistia durante essa troca não sobreviveu: o Chrome congelou
+        no instante da troca, marcou `disconnected` cerca de 7 s depois e
+        não voltou sozinho nos 16 s seguintes. Uma sessão nova de leitura,
+        aberta depois da troca, tocou normalmente (30 quadros por segundo).
+      - Um datagrama de 2040 bytes enviado à porta local de vídeo foi
+        descartado e contado (`dropped: 1`); a transmissão seguiu e quem
+        assistia não percebeu. Antes da correção da revisão final a thread
+        do laço morria em pânico dentro da biblioteca e a transmissão parava
+        sem nenhum evento.
+      - Três datagramas de outra origem (SSRC) enviados à porta local de
+        áudio foram descartados e contados (`dropped: 3`), com 0 perdas para
+        quem assistia. Antes da correção eram repassados ao servidor.
+      - Servidor de teste configurado para anunciar um nome de host no lugar
+        do IP: ele mesmo resolve o nome e a resposta só traz candidatos com
+        IP (IPv4 e IPv6); a crate conectou e a mídia chegou.
+      - A rodada de 45 s, o encerramento pelo servidor e a troca de
+        publicador foram repetidos depois das correções da revisão final,
+        com os mesmos resultados. Nas cinco execuções desse dia o `Connected`
+        saiu de 7 a 203 ms depois de enviada a oferta, com o POST do WHIP
+        levando de 3 a 7 ms.
+  - O que as próximas camadas precisam saber (medido contra o servidor de
+    teste, salvo onde o item diz outra coisa):
+    - Rede que fica muda só vira `Disconnected` após cerca de 21 s (tempos
+      padrão do STUN da biblioteca: 250 ms inicial, 3 s no máximo, 9
+      retransmissões). A conexão volta sozinha só se o servidor continuar
+      sondando; senão quem chama abre uma sessão nova nas mesmas portas.
+    - Antes de a conexão completar não sai `Connected`, `Disconnected` nem
+      `Failed`; só `Stats`, com nada enviado. Quem chama precisa de prazo
+      próprio entre o `start` e o `Connected`.
+    - O MediaMTX pede quadro-chave ao publicador a cada cerca de 2 s (23
+      pedidos em 45 s), sem ninguém especial assistindo: o alimentador não
+      deve responder a cada pedido com um quadro-chave forçado.
+    - Depois do `stop()` o servidor já derrubou a sessão (recebeu o nosso
+      fechamento), então o DELETE do WHIP responde 404.
+    - Trocar de sessão no mesmo caminho derruba a sessão anterior e quem
+      assiste: o servidor de teste encerra o publicador antigo assim que
+      chega o POST do novo (o `Failed(Closed)` do antigo durante uma troca é
+      esperado) e os leitores só voltam abrindo uma sessão nova de leitura.
+    - Antes de aceita a resposta, nada da rede chega à biblioteca. Depois, um
+      datagrama só chega se ela o reconhece como desta sessão: STUN com as
+      credenciais da sessão; qualquer outro tráfego, só de um endereço que o
+      ICE já validou. O resto é ignorado, sem contar e sem log. Estabelecido
+      pelos testes da crate e pela leitura da biblioteca; contra o servidor
+      de teste só o caminho normal rodou.
+    - Pacotes que chegam às portas locais antes da conexão são descartados e
+      contados (`dropped`).
+    - Um remetente só por porta em cada sessão: cada trilha trava na origem
+      (SSRC) do primeiro pacote enviado, e os de outra origem são descartados
+      e contados. Depois de reiniciar o codificador, abra uma sessão nova.
+    - Pacotes locais de mais de 1500 bytes são descartados e contados; nunca
+      chegam à biblioteca.
+    - Canal de eventos fechado quer dizer que a publicação acabou: trate como
+      um `Failed`.
+    - O app nunca deve ligar o TRACE dos alvos de log `str0m` e `is`: esses
+      registros levam as credenciais do ICE. Lido no código da biblioteca,
+      não medido.
+    - Um pânico da biblioteca na thread do laço sai como `Failed(Engine)`.
+      Coberto por teste da crate; nunca provocado contra um servidor.
+  - Não verificado:
+    - Cliente atrás de roteador doméstico contra o servidor de mídia de
+      produção: tudo acima rodou numa máquina só, por loopback.
+    - Linux fora do CI: os testes de soquete e thread rodaram dez vezes
+      seguidas só no Windows; no Linux rodam uma vez por execução do CI.
+    - Se o servidor de mídia de produção se comporta do mesmo modo na troca
+      de publicador (aceitar o segundo no mesmo caminho e cortar quem
+      assiste).
+    - Se o `str0m` tenta primeiro um candidato remoto morto de prioridade
+      maior no Linux (no Windows tenta, e o leitor sobrevive ao erro de
+      leitura resultante).
+    - O provedor de criptografia usado fora do Windows (`rust-crypto`) nunca
+      falou com um servidor de mídia real: a execução ponta a ponta foi só no
+      Windows.
+    - Uma resposta com nome de host literal numa linha de candidato: o
+      servidor de teste nunca produz uma.
+    - Sincronia de áudio e vídeo para quem assiste: as duas faixas saem com
+      identificadores de fluxo separados; medir com jogo de verdade no PR 2.
+  - Documentação oficial usada: RTP, RFC 3550 seção 5.1 (cabeçalho) e 5.3.1
+    (extensão); separação de RTP e RTCP pelo tipo de payload, RFC 5761 seção
+    4; H.264 em RTP, RFC 6184 seção 8.1 (`profile-level-id`,
+    `packetization-mode`); Opus em RTP, RFC 7587; WHIP, RFC 9725; `str0m`,
+    <https://docs.rs/str0m/0.26.0/str0m/>; erro 10040 (WSAEMSGSIZE) do
+    Windows numa leitura UDP maior que o buffer,
+    <https://learn.microsoft.com/windows/win32/winsock/windows-sockets-error-codes-2>;
+    `UdpSocket::connect` não envia pacote,
+    <https://doc.rust-lang.org/std/net/struct.UdpSocket.html#method.connect>;
+    FFmpeg, protocolo `rtp` (a porta de RTCP é a de RTP mais 1 quando
+    `rtcpport` não é dado),
+    <https://ffmpeg.org/ffmpeg-protocols.html#rtp>.
 - **2026-12-04 — Direct3D 11 v2 e ParaLLEl PS2 em D3D11**. O
   `pcsx2_renderer=D3D11` ficava sem imagem ("GS: no device could be
   created"). Havia dois motivos:
