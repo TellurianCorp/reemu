@@ -1,6 +1,6 @@
 //! QUIC da partida sobre o socket dela, com o certificado do servidor pinado pela impressão digital.
 //!
-//! O convidado conecta e o host aceita (os papéis trocam quando a sonda manda). Não há
+//! O convidado conecta e o host aceita, sempre (ver `link`: não há troca de papéis). Não há
 //! certificado de cliente: o cliente confere a impressão do servidor, o servidor aceita só a
 //! conexão vinda do endereço que a sonda escolheu, e o `Hello` da sessão fecha a identidade pelo
 //! `session_id`. Keep-alive de 1 s e inatividade de 15 s, iguais nos dois lados.
@@ -138,15 +138,13 @@ impl From<std::io::Error> for QuicError {
 
 /// Conecta ao servidor em `peer` e aceita só o certificado com `peer_fingerprint`.
 ///
-/// O cliente não apresenta certificado (o `Hello` da sessão fecha a identidade dele), então o
-/// certificado local não entra no handshake; o parâmetro mantém a assinatura igual à de `accept`.
+/// O cliente não apresenta certificado: o `Hello` da sessão fecha a identidade dele.
 pub async fn connect(
     socket: std::net::UdpSocket,
     peer: SocketAddr,
-    local: &MatchCert,
     peer_fingerprint: &str,
 ) -> Result<QuicPeer, QuicError> {
-    connect_abstract(wrap(socket)?, peer, local, peer_fingerprint).await
+    connect_abstract(wrap(socket)?, peer, peer_fingerprint).await
 }
 
 /// Espera a conexão vinda de `from` e apresenta o certificado da partida. Tentativas de outros
@@ -164,7 +162,6 @@ pub async fn accept(
 pub async fn connect_abstract(
     socket: Arc<dyn AsyncUdpSocket>,
     peer: SocketAddr,
-    _local: &MatchCert,
     peer_fingerprint: &str,
 ) -> Result<QuicPeer, QuicError> {
     let mut endpoint = endpoint(socket, None)?;

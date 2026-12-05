@@ -94,19 +94,13 @@ async fn pair() -> (QuicPeer, QuicPeer) {
     let (server_socket, server_addr) = bind();
     let (client_socket, client_addr) = bind();
     let server_cert = cert::generate().unwrap();
-    let client_cert = cert::generate().unwrap();
     let fingerprint = server_cert.fingerprint.clone();
 
     let server =
         tokio::spawn(async move { quic::accept(server_socket, &server_cert, client_addr).await });
-    let client = within(quic::connect(
-        client_socket,
-        server_addr,
-        &client_cert,
-        &fingerprint,
-    ))
-    .await
-    .unwrap();
+    let client = within(quic::connect(client_socket, server_addr, &fingerprint))
+        .await
+        .unwrap();
     let server = within(server).await.unwrap().unwrap();
     (server, client)
 }
@@ -143,20 +137,14 @@ async fn pinned_handshake_succeeds_on_loopback() {
     let (server_socket, server_addr) = bind();
     let (client_socket, client_addr) = bind();
     let server_cert = cert::generate().unwrap();
-    let client_cert = cert::generate().unwrap();
     let fingerprint = server_cert.fingerprint.clone();
     let server_der = server_cert.cert.clone();
 
     let server =
         tokio::spawn(async move { quic::accept(server_socket, &server_cert, client_addr).await });
-    let client = within(quic::connect(
-        client_socket,
-        server_addr,
-        &client_cert,
-        &fingerprint,
-    ))
-    .await
-    .unwrap();
+    let client = within(quic::connect(client_socket, server_addr, &fingerprint))
+        .await
+        .unwrap();
     let server = within(server).await.unwrap().unwrap();
 
     assert_eq!(client.conn.remote_address(), server_addr);
@@ -185,7 +173,6 @@ async fn wrong_fingerprint_is_refused() {
     let (server_socket, server_addr) = bind();
     let (client_socket, client_addr) = bind();
     let server_cert = cert::generate().unwrap();
-    let client_cert = cert::generate().unwrap();
     let other = cert::generate().unwrap();
 
     let mut server =
@@ -193,7 +180,6 @@ async fn wrong_fingerprint_is_refused() {
     let result = within(quic::connect(
         client_socket,
         server_addr,
-        &client_cert,
         &other.fingerprint,
     ))
     .await;
@@ -217,34 +203,21 @@ async fn accept_refuses_other_senders() {
     let (client_socket, client_addr) = bind();
     let (intruder_socket, _) = bind();
     let server_cert = cert::generate().unwrap();
-    let client_cert = cert::generate().unwrap();
-    let intruder_cert = cert::generate().unwrap();
     let fingerprint = server_cert.fingerprint.clone();
 
     let server =
         tokio::spawn(async move { quic::accept(server_socket, &server_cert, client_addr).await });
 
     // Mesmo com a impressão certa, quem não está no endereço escolhido pela sonda é recusado.
-    let intruder = within(quic::connect(
-        intruder_socket,
-        server_addr,
-        &intruder_cert,
-        &fingerprint,
-    ))
-    .await;
+    let intruder = within(quic::connect(intruder_socket, server_addr, &fingerprint)).await;
     match intruder {
         Err(QuicError::Connection(_)) => {}
         other => panic!("esperado Err(Connection), veio {other:?}"),
     }
 
-    let client = within(quic::connect(
-        client_socket,
-        server_addr,
-        &client_cert,
-        &fingerprint,
-    ))
-    .await
-    .unwrap();
+    let client = within(quic::connect(client_socket, server_addr, &fingerprint))
+        .await
+        .unwrap();
     let server = within(server).await.unwrap().unwrap();
     assert_eq!(server.conn.remote_address(), client_addr);
     assert_eq!(client.conn.remote_address(), server_addr);
@@ -387,7 +360,6 @@ async fn abstract_variants_handshake_on_loopback() {
     let server_socket = wrap(server_socket);
     let client_socket = wrap(client_socket);
     let server_cert = cert::generate().unwrap();
-    let client_cert = cert::generate().unwrap();
     let fingerprint = server_cert.fingerprint.clone();
 
     let server = tokio::spawn(async move {
@@ -396,7 +368,6 @@ async fn abstract_variants_handshake_on_loopback() {
     let client = within(quic::connect_abstract(
         client_socket,
         server_addr,
-        &client_cert,
         &fingerprint,
     ))
     .await
@@ -419,7 +390,6 @@ async fn idle_peer_times_out_in_15s() {
     let (server_socket, server_addr) = bind();
     let (client_socket, client_addr) = bind();
     let server_cert = cert::generate().unwrap();
-    let client_cert = cert::generate().unwrap();
     let fingerprint = server_cert.fingerprint.clone();
 
     // O cliente roda num runtime só dele. Soltar o `QuicPeer` não cala ninguém (o quinn fecha a
@@ -432,9 +402,8 @@ async fn idle_peer_times_out_in_15s() {
         .unwrap();
     let survivor =
         tokio::spawn(async move { quic::accept(server_socket, &server_cert, client_addr).await });
-    let victim = victim_runtime.spawn(async move {
-        quic::connect(client_socket, server_addr, &client_cert, &fingerprint).await
-    });
+    let victim = victim_runtime
+        .spawn(async move { quic::connect(client_socket, server_addr, &fingerprint).await });
     let victim = within(victim).await.unwrap().unwrap();
     let survivor = within(survivor).await.unwrap().unwrap();
 

@@ -1,10 +1,21 @@
 //! O laço da partida de netplay no filho: o que o laço de `main.rs` chama do
 //! `NetplayPrepare` ao fim da partida (preparo, conexão, início, as trancas,
 //! o período da partida e o fim). Saiu de `main.rs`.
+//!
+//! O link da partida é o transporte de verdade do `netplay-transport`: o
+//! `NetplayPrepare` chama `link::prepare` (certificado, socket, candidatos) e
+//! o `NetplayPeer` chama `link::connect` (sonda e QUIC pinado na impressão
+//! digital do outro). Os dois bloqueiam o laço: o preparo por até 2 s, a
+//! conexão até o outro jogador aparecer (no máximo 60 s) e mais uns segundos
+//! de sonda e handshake.
+//!
+//! Só para teste e para o modo de desenvolvimento num PC só:
+//! `REEMU_NETPLAY_LINK=loopback` no ambiente do filho troca o transporte pelo
+//! `LoopbackLink` (UDP em 127.0.0.1, sem cifra), que é o que os testes de dois
+//! filhos do `emu-session` usam; o `REEMU_NETPLAY_TEST_DROP_AFTER` só vale
+//! com ele. Outro valor vira aviso ao pai e o transporte de verdade.
 
-use crate::netplay::{
-    empty_manifest, parse_candidates, FrameOutcome, LinkCut, NetplayConfig, NetplayHost,
-};
+use crate::netplay::{empty_manifest, FrameOutcome, LinkCut, NetplayConfig, NetplayHost};
 use crate::{
     forward_core_set_options, send_frame, FrameOut, MatchRequest, OpenGame, PinnedSram, Prepared,
 };
@@ -12,12 +23,25 @@ use ::netplay::EndReason;
 use core_ipc::{Channel, NetplayEvent, ToChild, ToParent};
 use core_loader_desktop::{DesktopCore, Pacer, RateMatch, RewindController};
 use domain::core_loader::LoadedCore;
-use netplay_link::LoopbackLink;
+use netplay_link::{BoundLoopback, LoopbackLink};
+use netplay_transport::candidates::{parse_candidates, Candidate, CandidateKind};
+use netplay_transport::link;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+/// Variável que escolhe o link de loopback no lugar do transporte de verdade.
+const LINK_ENV: &str = "REEMU_NETPLAY_LINK";
+
 /// Resposta das trancas da partida.
 const MATCH_LOCK: &str = "indisponível durante a partida online";
+
+/// O link do `NetplayPrepare`, à espera do `NetplayPeer`.
+pub(crate) enum PreparedLink {
+    /// `REEMU_NETPLAY_LINK=loopback`: o socket do `LoopbackLink`.
+    Loopback(BoundLoopback),
+    /// O transporte de verdade: certificado, socket e candidatos.
+    Quic(Box<link::Prepared>),
+}
 
 fn send_netplay_event(channel: &Channel, event: NetplayEvent) {
     let _ = channel.send(&ToParent::NetplayEvent(event), &[]);
@@ -29,8 +53,8 @@ pub(super) fn warn_netplay(channel: &Channel, what: &str) {
 
 /// `NetplayPrepare`. Sem jogo aberto, só o `NeedsLoad`, vazio (o fluxo do
 /// convidado sem o jogo é do plano 4). Com jogo, monta a config da partida,
-/// abre o socket do link de loopback e manda o endereço dele em
-/// `NetplayLocal` (o PR 4 troca o loopback pelo transporte de verdade).
+/// prepara o link ([`prepare_link`]) e manda ao pai a impressão digital e os
+/// candidatos em `NetplayLocal`.
 pub(super) fn netplay_prepare(
     channel: &Channel,
     core: Option<&DesktopCore>,
@@ -48,23 +72,65 @@ pub(super) fn netplay_prepare(
         );
         return None;
     };
+    let prepared = prepare_link(channel, &ask);
     let cfg = match_config(core, game, ask);
-    match LoopbackLink::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))) {
-        Ok((socket, addr)) => {
+    match prepared {
+        Ok((link, fingerprint, candidates)) => {
             let _ = channel.send(
                 &ToParent::NetplayLocal {
-                    fingerprint: String::new(),
-                    candidates: vec![addr.to_string()],
+                    fingerprint,
+                    candidates,
                 },
                 &[],
             );
-            Some(Prepared { socket, cfg })
+            Some(Prepared { link, cfg })
         }
         Err(e) => {
             send_netplay_event(channel, NetplayEvent::Error(format!("netplay: {e}")));
             None
         }
     }
+}
+
+/// O link pedido pelo ambiente ([`LINK_ENV`]), com a impressão digital e os
+/// candidatos que vão ao pai. O transporte de verdade usa os servidores STUN,
+/// o relay e o `relay_only` do pedido; o loopback publica um candidato `d4:`
+/// em 127.0.0.1 e nenhuma impressão.
+fn prepare_link(
+    channel: &Channel,
+    ask: &MatchRequest,
+) -> Result<(PreparedLink, String, Vec<String>), String> {
+    let wanted = std::env::var(LINK_ENV).unwrap_or_default();
+    match wanted.trim() {
+        "loopback" => {
+            let (socket, addr) = LoopbackLink::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .map_err(|e| e.to_string())?;
+            let candidate = Candidate {
+                kind: CandidateKind::Direct4,
+                addr,
+            };
+            let candidates = vec![candidate.to_string()];
+            return Ok((PreparedLink::Loopback(socket), String::new(), candidates));
+        }
+        "" => {}
+        other => warn_netplay(
+            channel,
+            &format!("{LINK_ENV}={other:?} desconhecida; a partida vai pelo transporte de verdade"),
+        ),
+    }
+    let prepared = link::prepare(&ask.stun_servers, ask.relay.as_ref(), ask.relay_only)
+        .map_err(|e| e.to_string())?;
+    let fingerprint = prepared.cert.fingerprint.clone();
+    let candidates = prepared
+        .candidates
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    Ok((
+        PreparedLink::Quic(Box::new(prepared)),
+        fingerprint,
+        candidates,
+    ))
 }
 
 /// A config da partida: o pedido do pai, o jogo aberto e o core como está
@@ -111,49 +177,87 @@ fn core_options_now() -> Vec<(String, String)> {
     options
 }
 
-/// `NetplayPeer`: liga o socket do `NetplayPrepare` ao primeiro candidato que
-/// serve e sobe o anfitrião, que já começa o handshake. Sem candidato que
-/// sirva, o socket fica à espera de outro `NetplayPeer`.
+/// `NetplayPeer`: conecta o link do `NetplayPrepare` ao outro jogador e sobe o
+/// anfitrião, que já começa o handshake. Sem candidato que sirva, o link
+/// preparado fica à espera de outro `NetplayPeer`.
 ///
-/// As opções do core são lidas de novo aqui, e não só no `NetplayPrepare`: no
-/// modo manual os dois passos ficam minutos separados, e o jogador ou o
-/// próprio core (`SET_VARIABLE`) podem trocar uma opção nesse meio tempo, que
-/// não é tranca (a partida ainda nem existe). O host manda ao convidado as que
-/// o core roda quando o handshake começa, e o convidado volta, no fim, às
-/// últimas que escolheu. Daqui em diante o `SetCoreOption` é recusado.
+/// Pelo transporte de verdade, o pai vê `Probing` antes da conexão, que
+/// bloqueia o laço ([`link::connect`]), e `PathSelected` (com o RTT da sonda)
+/// e `Connected` depois dela. Pelo loopback, só o `Connected`.
 ///
-/// Só para teste, lê aqui `REEMU_NETPLAY_TEST_DROP_AFTER` ([`LinkCut`]).
+/// As opções do core são lidas de novo aqui, depois da conexão, e não só no
+/// `NetplayPrepare`: no modo manual os dois passos ficam minutos separados, e o
+/// jogador ou o próprio core (`SET_VARIABLE`) podem trocar uma opção nesse meio
+/// tempo, que não é tranca (a partida ainda nem existe). O host manda ao
+/// convidado as que o core roda quando o handshake começa, e o convidado
+/// volta, no fim, às últimas que escolheu. Daqui em diante o `SetCoreOption` é
+/// recusado.
+///
+/// Só para teste, com o link de loopback, lê aqui
+/// `REEMU_NETPLAY_TEST_DROP_AFTER` ([`LinkCut`]).
 pub(super) fn netplay_connect(
     channel: &Channel,
     core: Option<&mut DesktopCore>,
     prepared: &mut Option<Prepared>,
+    fingerprint: &str,
     candidates: &[String],
 ) -> Option<NetplayHost> {
-    let Some(peer) = parse_candidates(candidates).into_iter().next() else {
+    let peer = parse_candidates(candidates);
+    if peer.is_empty() {
         send_netplay_event(
             channel,
             NetplayEvent::Error("netplay: nenhum candidato do outro jogador serve".into()),
         );
         return None;
-    };
-    let (Some(core), Some(Prepared { socket, mut cfg })) = (core, prepared.take()) else {
+    }
+    let (Some(core), Some(Prepared { link, mut cfg })) = (core, prepared.take()) else {
         send_netplay_event(
             channel,
             NetplayEvent::Error("netplay: NetplayPeer sem NetplayPrepare".into()),
         );
         return None;
     };
-    cfg.options = core_options_now();
-    let cut = LinkCut::from_env().unwrap_or_else(|why| {
-        log::warn!("netplay: {why}");
-        warn_netplay(channel, &why);
-        None
-    });
-    let switch = cut.as_ref().map(LinkCut::switch);
-    let host = socket
-        .connect(peer, None, switch)
-        .map_err(|e| format!("netplay: {e}"))
-        .and_then(|link| NetplayHost::new(cfg, link, cut, core));
+    let host = match link {
+        PreparedLink::Loopback(socket) => {
+            let cut = LinkCut::from_env().unwrap_or_else(|why| {
+                log::warn!("netplay: {why}");
+                warn_netplay(channel, &why);
+                None
+            });
+            let switch = cut.as_ref().map(LinkCut::switch);
+            cfg.options = core_options_now();
+            socket
+                .connect(peer[0].addr, None, switch)
+                .map_err(|e| format!("netplay: {e}"))
+                .and_then(|link| NetplayHost::new(cfg, link, cut, core))
+        }
+        PreparedLink::Quic(prepared) => {
+            send_netplay_event(channel, NetplayEvent::Probing);
+            let (role, session_id) = (cfg.role, cfg.session_id.clone());
+            link::connect(*prepared, role, fingerprint, &peer, &session_id)
+                .map_err(|e| format!("netplay: {e}"))
+                .and_then(|connected| {
+                    log::info!(
+                        "netplay: {:?}, RTT da sonda {:?}, do QUIC {:?}",
+                        connected.path,
+                        connected.probe_rtt,
+                        connected.rtt
+                    );
+                    let rtt_ms = u32::try_from(connected.probe_rtt.as_millis()).unwrap_or(u32::MAX);
+                    send_netplay_event(
+                        channel,
+                        NetplayEvent::PathSelected {
+                            kind: connected.path,
+                            rtt_ms,
+                        },
+                    );
+                    cfg.options = core_options_now();
+                    let mut host = NetplayHost::new(cfg, connected.link, None, core)?;
+                    host.watch_transfers(connected.transfers);
+                    Ok(host)
+                })
+        }
+    };
     match host {
         Ok(host) => {
             send_netplay_event(channel, NetplayEvent::Connected);
@@ -249,7 +353,8 @@ pub(super) fn handle_during_match(
     true
 }
 
-/// Um período com a partida ativa, no lugar de [`run_one_frame`]: o motor
+/// Um período com a partida ativa, no lugar de
+/// [`run_one_frame`](crate::run_one_frame): o motor
 /// decide o que o core roda ([`NetplayHost::frame`]); o frame ao vivo vai ao
 /// pai como no jogo normal e o `Pacer` anda no período do core, esticado pela
 /// deriva (D216). Sem frame ao vivo (handshake, pausa, stall), só espera o
