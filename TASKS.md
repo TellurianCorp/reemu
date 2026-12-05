@@ -50,8 +50,8 @@ Quatro PRs. Detalhe e medidas do primeiro: `docs/historico.md` › Notas de prog
 - [ ] `todo` — **PR 2: captura e alimentador**: imagem e som do jogo num processo FFmpeg que envia RTP às portas da crate, ponta a ponta local.
 - [ ] `todo` — **PR 3: sessão e permissão**: rotas do Alvanista, POST e DELETE do WHIP, prazo até o `Connected`, reconexão e renovação nas mesmas portas, linha de diagnóstico.
 - [ ] `todo` — **PR 4: cartão, textos e documentação para o usuário.**
-- [ ] `todo` — **Jogos desenhados pela GPU (cores 3D)** ficam fora da primeira versão.
-- [ ] `todo` — **Não verificado do PR 1**: cliente atrás de roteador doméstico contra o servidor de produção; Linux fora do CI; comportamento de quem assiste quando um segundo publicador toma o caminho.
+- [x] `decidido` — **Jogos desenhados pela GPU (cores 3D)** ficam fora da primeira versão.
+- [ ] `todo` — **Não verificado do PR 1**: cliente atrás de roteador doméstico contra o servidor de produção; Linux fora do CI; comportamento de quem assiste quando um segundo publicador toma o caminho; se o `str0m` tenta primeiro um candidato remoto morto de prioridade maior no Linux; o `warn` do `str0m` que pode citar trecho de uma resposta malformada.
 
 ### Depende do dono do projeto
 

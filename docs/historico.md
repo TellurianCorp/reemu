@@ -580,7 +580,9 @@ Infra:
       Nenhum tipo do `str0m` aparece na API.
     - As portas vivem mais que uma sessão: reconexão ou renovação reusa as
       mesmas portas e o codificador não percebe.
-    - Não faz HTTP (o POST e o DELETE do WHIP são de quem chama), não captura,
+    - Não faz HTTP (o POST e o DELETE do WHIP, RFC 9725, que publica mídia
+      por um POST HTTP trocando oferta e resposta WebRTC, são de quem chama),
+      não captura,
       não codifica, não usa FFmpeg, Tauri nem interface. Nunca vê a URL do
       recurso WHIP nem a credencial de envio. Nada no app a chama ainda:
       este PR é só a crate.
@@ -600,8 +602,8 @@ Infra:
     Windows no `windows-tests`).
   - Peso da dependência: o `Cargo.lock` foi de 823 para 875 pacotes (+52). No
     alvo Windows, `cargo tree -i aws-lc-sys` não acha nada. A única
-    dev-dependency (`tracing` com a feature `log`, para o teste de log não
-    pegar SDP) não soma pacote: o `tracing` já estava no lock pelo `str0m`.
+    dev-dependency (`tracing` com a feature `log`, usada só pelo teste que
+    confere que nenhum registro de log carrega SDP) não soma pacote: o `tracing` já estava no lock pelo `str0m`.
   - CI no primeiro push do branch (só o esqueleto da crate): os cinco jobs
     passaram no PR do fork. No Linux o `aws-lc-sys` 0.47.0 compilou e o teste
     da crate passou; no Windows o `str0m-wincrypto` 0.9.0 compilou e o
@@ -611,7 +613,8 @@ Infra:
       segunda instância real do `str0m` criada dentro do teste (negociação,
       reescrita do tipo de payload, números de sequência na virada de 16
       bits, eventos, estatísticas e fechamento em todo estado).
-    - A resposta real do MediaMTX 1.21.4 está guardada como arquivo de teste
+    - A resposta real do MediaMTX 1.21.4 (servidor de mídia de código
+      aberto, usado aqui como servidor local de teste) está guardada como arquivo de teste
       (`src/testdata/mediamtx-1.21.4-answer.sdp`). É o único arquivo do
       repositório com SDP, de uma sessão local que já não existe.
     - Casca: testes por soquete local (loopback) e threads reais: publicar,
@@ -624,8 +627,10 @@ Infra:
       cliente HTTP, nem para teste): imagem de teste do FFmpeg em 1280x720 a
       30 quadros (libx264 baseline, 2500 kbps) e um tom (Opus) enviados como
       RTP às portas da crate; a crate publicou por WHIP num MediaMTX 1.21.4
-      local; um Chrome real leu por WHEP.
-      - `Connected` 395 ms depois do `start`. A resposta do servidor oferecia
+      local; um Chrome real leu por WHEP (o mesmo desenho do WHIP, para quem
+      assiste).
+      - `Connected` 395 ms depois de enviada a oferta, dos quais 196 ms foram
+        do POST WHIP. A resposta do servidor oferecia
         H.264 nos tipos de payload 127 (`42001f`) e 108 (`42e01f`); a crate
         escolheu o 108 (Constrained Baseline, modo de empacotamento 1) e o
         áudio 111.
@@ -666,8 +671,9 @@ Infra:
     - Linux fora do CI: os testes de soquete e thread rodaram dez vezes
       seguidas só no Windows; no Linux rodam uma vez por execução do CI.
     - Se quem assiste (leitor WHEP) sobrevive à troca quando um segundo
-      publicador toma o caminho, e se o servidor de produção mantém o padrão
-      do MediaMTX que deixa o segundo publicador tomar o lugar.
+      publicador toma o caminho, e se o servidor de mídia de produção se
+      comporta do mesmo modo nessa troca (aceitar o segundo publicador no
+      mesmo caminho).
     - Se o `str0m` tenta primeiro um candidato remoto morto de prioridade
       maior no Linux (no Windows tenta, e o leitor sobrevive ao erro de
       leitura resultante).
