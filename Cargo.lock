@@ -3912,6 +3912,7 @@ version = "0.1.20"
 dependencies = [
  "bincode",
  "core-ipc",
+ "crc32fast",
  "hmac 0.12.1",
  "log",
  "md-5 0.10.6",
