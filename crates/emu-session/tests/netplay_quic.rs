@@ -6,7 +6,9 @@
 //!
 //! Sem STUN nem relay, os candidatos são só os endereços locais roteados desta máquina (o
 //! levantamento nunca publica loopback), e os dois filhos se encontram por eles, sem sair dela.
-//! Uma máquina sem interface com rota não tem candidato, e o teste falha dizendo isso.
+//! Uma máquina sem interface com rota não tem candidato, e o teste falha dizendo isso. O preparo
+//! só pelo relay sem credencial também não tem candidato, e o filho o recusa deste lado; esse
+//! teste não usa a rede.
 //!
 //! Os ajudantes vêm de `common::netplay`, os mesmos de `netplay_loopback.rs`; o `lock()` de
 //! `common` serializa com os outros testes que sobem filho. Orçamento: uns 10 s.
@@ -15,9 +17,12 @@ pub mod common;
 
 use common::lock;
 use common::netplay::{
-    peer_both, prepare_both, start_both, InputScript, Side, BUTTONS, CONNECT_WITHIN, FAKE,
+    peer_both, prepare_args, prepare_both, start_both, InputScript, Side, BUTTONS, CONNECT_WITHIN,
+    FAKE,
 };
 use core_ipc::{NetplayEvent, PathKind};
+use emu_session::{NetplayPrepareArgs, SessionError};
+use netplay::Role;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -152,4 +157,34 @@ fn two_children_play_a_match_over_quic_on_loopback() {
         side.events.assert_clean(name);
     }
     assert!(!host.s.netplay_active() && !guest.s.netplay_active());
+}
+
+/// Só pelo relay e sem credencial, o levantamento não tem o que publicar: o filho falha o preparo
+/// deste lado, com o `Error` no sink e `Netplay` no `netplay_prepare`, em vez de mandar ao pai
+/// uma lista vazia que só daria erro na máquina do outro jogador ("nenhum candidato do outro
+/// jogador serve"). Sem STUN, sem relay e com `relay_only`, nada é resolvido nem mandado.
+#[test]
+fn relay_only_without_relay_fails_the_preparation_on_this_side() {
+    let _g = lock();
+    let side = Side::open();
+    let args = NetplayPrepareArgs {
+        relay_only: true,
+        ..prepare_args(Role::Host)
+    };
+    let err = side
+        .s
+        .netplay_prepare(args)
+        .expect_err("sem candidato, o preparo falha");
+    let SessionError::Netplay(why) = &err else {
+        panic!("esperado Netplay, veio {err:?}");
+    };
+    assert!(why.contains("nenhum candidato local"), "{why}");
+    assert!(
+        side.events
+            .find(0, |e| matches!(e, NetplayEvent::Error(_)))
+            .is_some(),
+        "{}",
+        side.events.summary()
+    );
+    assert!(!side.s.netplay_active());
 }

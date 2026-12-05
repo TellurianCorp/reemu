@@ -4,8 +4,8 @@
 //! conecta conferindo a impressão digital do certificado do primeiro. O teste de inatividade cala
 //! um lado derrubando o runtime dele, o que mata o driver do endpoint sem `CONNECTION_CLOSE`, e mede
 //! os 15 s do outro lado. O alocador global registra a maior alocação do processo para provar que
-//! um prefixo de controle acima do teto é recusado antes de alocar o corpo: nenhum teste deste
-//! binário aloca perto de 64 MiB antes daquela conferência.
+//! um prefixo de controle acima do teto, inline ou de blob, é recusado antes de alocar o corpo:
+//! nenhum teste deste binário aloca perto de 64 MiB antes daquela conferência.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeSet;
@@ -290,6 +290,41 @@ async fn control_frame_rejects_oversize_and_truncated() {
         "maior alocação do processo: {largest} bytes"
     );
 
+    // O mesmo pelo blob do controle: o prefixo `u64` declara 70 MiB, abaixo do teto de um blob
+    // qualquer e acima do teto pedido, e o stream fica aberto. A recusa vem do tamanho declarado,
+    // sem esperar o corpo e sem chamar o progresso.
+    let mut blob_send = within(client.conn.open_uni()).await.unwrap();
+    blob_send
+        .write_all(&u64::from(OVERSIZE).to_le_bytes())
+        .await
+        .unwrap();
+    let mut calls = 0;
+    let control_cap = MAX_CONTROL_BYTES as u64;
+    match within(quic::recv_blob(&server.conn, control_cap, |_, _| {
+        calls += 1
+    }))
+    .await
+    {
+        Err(QuicError::Oversize(size)) => assert_eq!(size, u64::from(OVERSIZE)),
+        other => panic!("esperado Err(Oversize), veio {other:?}"),
+    }
+    assert_eq!(calls, 0, "o progresso não pode andar antes da recusa");
+    // Um teto pedido acima do de um blob qualquer não o afrouxa.
+    let mut huge_send = within(client.conn.open_uni()).await.unwrap();
+    huge_send
+        .write_all(&(quic::MAX_BLOB_BYTES + 1).to_le_bytes())
+        .await
+        .unwrap();
+    match within(quic::recv_blob(&server.conn, u64::MAX, |_, _| {})).await {
+        Err(QuicError::Oversize(size)) => assert_eq!(size, quic::MAX_BLOB_BYTES + 1),
+        other => panic!("esperado Err(Oversize), veio {other:?}"),
+    }
+    let largest = LARGEST.load(Ordering::Relaxed);
+    assert!(
+        largest < MAX_CONTROL_BYTES,
+        "maior alocação do processo: {largest} bytes"
+    );
+
     // Prefixo cortado: dois bytes e fim do stream.
     let (mut send, _) = within(client.conn.open_bi()).await.unwrap();
     send.write_all(&[1, 0]).await.unwrap();
@@ -338,9 +373,11 @@ async fn blob_transfer_reports_progress() {
     let conn = server.conn.clone();
     let receiver = tokio::spawn(async move {
         let mut calls = Vec::new();
-        let bytes = quic::recv_blob(&conn, |received, total| calls.push((received, total)))
-            .await
-            .unwrap();
+        let bytes = quic::recv_blob(&conn, quic::MAX_BLOB_BYTES, |received, total| {
+            calls.push((received, total))
+        })
+        .await
+        .unwrap();
         (bytes, calls)
     });
     within(quic::send_blob(&client.conn, &blob)).await.unwrap();

@@ -8,8 +8,8 @@
 //! O input vai em datagramas. As mensagens de controle vão num stream bidirecional, cada uma com um
 //! prefixo `u32` little-endian de tamanho e teto de 64 MiB. Os blobs (estado do frame 0 e de
 //! ressinc) vão cada um num stream unidirecional, com um prefixo `u64` little-endian de tamanho e
-//! teto de 256 MiB. Os dois tetos são conferidos antes de qualquer alocação guiada pelo tamanho
-//! que o outro lado declarou.
+//! teto de 256 MiB, ou o teto menor que quem recebe pedir (o link pede o do controle). Os tetos
+//! são conferidos antes de qualquer alocação guiada pelo tamanho que o outro lado declarou.
 //!
 //! As variantes `_abstract` recebem o socket já embrulhado num `AsyncUdpSocket` (o caminho pelo
 //! relay) e montam o endpoint pelo mesmo construtor das concretas.
@@ -246,18 +246,19 @@ pub async fn send_blob(conn: &quinn::Connection, bytes: &[u8]) -> Result<(), Qui
     Ok(())
 }
 
-/// Recebe o próximo blob. O tamanho declarado é conferido contra [`MAX_BLOB_BYTES`] antes de
-/// qualquer alocação, e o corpo cresce com o que chega, não com o que foi declarado.
-/// `progress(recebidos, total)` é chamado a cada pedaço lido.
+/// Recebe o próximo blob. O tamanho declarado é conferido contra `max` (nunca acima de
+/// [`MAX_BLOB_BYTES`]) antes de ler o corpo, e o corpo cresce com o que chega, não com o que foi
+/// declarado. `progress(recebidos, total)` é chamado a cada pedaço lido.
 pub async fn recv_blob(
     conn: &quinn::Connection,
+    max: u64,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<Vec<u8>, QuicError> {
     let mut stream = conn.accept_uni().await?;
     let mut prefix = [0u8; 8];
     stream.read_exact(&mut prefix).await?;
     let total = u64::from_le_bytes(prefix);
-    if total > MAX_BLOB_BYTES {
+    if total > max.min(MAX_BLOB_BYTES) {
         return Err(QuicError::Oversize(total));
     }
     let mut body = Vec::new();

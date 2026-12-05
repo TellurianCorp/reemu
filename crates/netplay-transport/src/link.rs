@@ -1031,20 +1031,16 @@ async fn read_control(
     park((ctrl_in, transfers)).await;
 }
 
-/// O blob que segue a marca, com o progresso em `transfers`; acima de [`MAX_CONTROL_BYTES`] é
-/// recusado como o controle inline seria.
+/// O blob que segue a marca, com o progresso em `transfers`. O tamanho declarado acima de
+/// [`MAX_CONTROL_BYTES`] é recusado antes de ler o corpo, como no controle inline.
 async fn receive_blob(
     conn: &Connection,
     transfers: &Sender<(u64, u64)>,
 ) -> Result<Vec<u8>, QuicError> {
-    let blob = quic::recv_blob(conn, |received, total| {
+    quic::recv_blob(conn, MAX_CONTROL_BYTES as u64, |received, total| {
         let _ = transfers.send((received, total));
     })
-    .await?;
-    if blob.len() > MAX_CONTROL_BYTES {
-        return Err(QuicError::Oversize(blob.len() as u64));
-    }
-    Ok(blob)
+    .await
 }
 
 #[cfg(test)]
