@@ -1,0 +1,270 @@
+//! Gatilho de desenvolvimento da transmissão ao vivo: com a variável `REEMU_LIVE_DEV_WHIP_URL`
+//! num build de depuração, o app transmite sozinho o jogo que estiver rodando para esse
+//! endereço. Existe para exercitar o caminho inteiro (captura, FFmpeg, WHIP) com um jogo de
+//! verdade antes de haver interface. Num build de lançamento a variável é ignorada.
+//!
+//! Um vigia olha a sessão a cada meio segundo. Quando o jogo está há 2 s fora de `Idle` (tempo
+//! para quadros de verdade terem passado pela torneira) e o último quadro não veio da placa de
+//! vídeo, ele começa a transmissão; depois de uma falha ou de um fim, só tenta de novo no jogo
+//! seguinte. O endereço pode levar a credencial de publicação: nunca vai para o log.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use emu_session::SessionState;
+use live_feed::{FeedParams, FeedStats};
+use live_publish::PublishStats;
+use log::{info, warn};
+use tauri::Manager;
+
+use super::pipeline::{Pipeline, PipelineConfig, PipelineEvent};
+use crate::commands::AppState;
+
+/// A variável com o recurso WHIP do gatilho.
+pub const DEV_WHIP_URL_ENV: &str = "REEMU_LIVE_DEV_WHIP_URL";
+
+/// De quanto em quanto tempo o vigia olha a sessão e a transmissão.
+const TICK: Duration = Duration::from_millis(500);
+/// Quanto tempo o jogo fica fora de `Idle` antes de a transmissão começar.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// A transmissão de desenvolvimento no ar, se houver.
+static RUNNING: tokio::sync::Mutex<Option<Pipeline>> = tokio::sync::Mutex::const_new(None);
+/// Conta os jogos: muda a cada descarregamento, sempre com `RUNNING` travado.
+static GAME: AtomicU64 = AtomicU64::new(0);
+
+/// A URL do gatilho, só em build de depuração e só `http://` ou `https://`.
+pub(crate) fn requested_url(debug_build: bool, value: Option<&str>) -> Option<String> {
+    if !debug_build {
+        return None;
+    }
+    let value = value?.trim();
+    let url = url::Url::parse(value).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| value.to_owned())
+}
+
+/// Liga o vigia do gatilho, se pedido. Chamado uma vez no `setup`.
+pub fn spawn_if_requested(app: &tauri::AppHandle) {
+    let value = std::env::var(DEV_WHIP_URL_ENV).ok();
+    let Some(url) = requested_url(cfg!(debug_assertions), value.as_deref()) else {
+        return;
+    };
+    info!(target: "live", "gatilho de desenvolvimento da transmissão ligado ({DEV_WHIP_URL_ENV})");
+    tauri::async_runtime::spawn(watch(app.clone(), url));
+}
+
+/// Encerra a transmissão de desenvolvimento, se houver uma.
+pub(crate) async fn stop_if_running() {
+    let mut running = RUNNING.lock().await;
+    // Um descarregamento é o fim do jogo: o próximo pode tentar de novo.
+    GAME.fetch_add(1, Ordering::SeqCst);
+    if let Some(pipeline) = running.take() {
+        info!(target: "live", "transmissão de desenvolvimento encerrada: o jogo foi descarregado");
+        pipeline.stop().await;
+    }
+}
+
+/// O vigia: vive o app inteiro.
+async fn watch(app: tauri::AppHandle, url: String) {
+    let mut watch = Watch::default();
+    loop {
+        tokio::time::sleep(TICK).await;
+        let streaming = report_events().await;
+        let idle = match app.try_state::<AppState>() {
+            Some(state) => matches!(state.session.state(), SessionState::Idle),
+            None => true,
+        };
+        let game = GAME.load(Ordering::SeqCst);
+        // A marca é lida na hora de decidir: ela acompanha o último quadro oferecido.
+        let gpu = super::tap().gpu_session();
+        match watch.step(Instant::now(), game, idle, gpu, streaming) {
+            Step::Wait => {}
+            Step::NoteGpu => {
+                info!(target: "live", "este jogo desenha pela placa de vídeo e não transmite")
+            }
+            Step::Start => start(&app, &url, game).await,
+        }
+    }
+}
+
+/// Registra o que a transmissão no ar contou e a encerra se ela acabou. `true` se ainda há
+/// uma transmissão.
+async fn report_events() -> bool {
+    let mut running = RUNNING.lock().await;
+    let Some(pipeline) = running.as_ref() else {
+        return false;
+    };
+    while let Some(event) = pipeline.try_event() {
+        match event {
+            PipelineEvent::Connected => {
+                info!(target: "live", "transmissão de desenvolvimento conectada")
+            }
+            PipelineEvent::Disconnected => {
+                warn!(target: "live", "transmissão de desenvolvimento desconectada")
+            }
+            PipelineEvent::Stats { publish, feed } => {
+                info!(target: "live", "{}", stats_line(&publish, &feed))
+            }
+            PipelineEvent::Ended(end) => {
+                warn!(target: "live", "transmissão de desenvolvimento acabou: {end:?}");
+                if let Some(pipeline) = running.take() {
+                    pipeline.stop().await;
+                }
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Uma tentativa de transmitir o jogo `game`.
+async fn start(app: &tauri::AppHandle, url: &str, game: u64) {
+    info!(target: "live", "transmissão de desenvolvimento: começando");
+    let app_for_dir = app.clone();
+    // Achar o FFmpeg roda o executável (`-version`): fica fora do runtime assíncrono.
+    let ffmpeg = tauri::async_runtime::spawn_blocking(move || {
+        crate::gamelog::discover_ffmpeg_bin(&crate::data_dir(&app_for_dir))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(ffmpeg) = ffmpeg else {
+        warn!(target: "live", "transmissão de desenvolvimento: FFmpeg não encontrado");
+        return;
+    };
+    let config = PipelineConfig {
+        ffmpeg,
+        whip_url: url.to_owned(),
+        bearer: None,
+        params: FeedParams::recommended(),
+    };
+    match Pipeline::start(config).await {
+        Ok(pipeline) => {
+            let mut running = RUNNING.lock().await;
+            if GAME.load(Ordering::SeqCst) == game {
+                info!(target: "live", "transmissão de desenvolvimento no ar");
+                *running = Some(pipeline);
+            } else {
+                // O jogo foi descarregado durante a partida: esta transmissão já não é dele.
+                pipeline.stop().await;
+            }
+        }
+        Err(e) => warn!(target: "live", "transmissão de desenvolvimento não começou: {e}"),
+    }
+}
+
+/// A linha de diagnóstico de cada `Stats`.
+fn stats_line(publish: &PublishStats, feed: &FeedStats) -> String {
+    format!(
+        "transmissão: {} kbps; pacotes de vídeo {}, de som {}; quadros entregues {}, \
+         repetidos {}, misturados {}, descartados {}; som: silêncio {} quadros, descartes {}; \
+         atraso do codificador {} ms; pedidos de quadro-chave {}",
+        publish.kbps,
+        publish.video_packets,
+        publish.audio_packets,
+        feed.frames_out,
+        feed.frames_repeated,
+        feed.frames_blended,
+        feed.frames_dropped,
+        feed.sound.silence_frames,
+        feed.sound.dropped_frames,
+        feed.backlog_ms,
+        publish.keyframe_requests,
+    )
+}
+
+/// O que o vigia lembra do jogo atual.
+#[derive(Default)]
+struct Watch {
+    /// O jogo a que o resto se refere.
+    game: u64,
+    /// Desde quando a sessão está fora de `Idle`.
+    since: Option<Instant>,
+    /// Já houve uma tentativa neste jogo.
+    tried: bool,
+    /// O aviso de jogo de placa de vídeo já saiu neste jogo.
+    gpu_noted: bool,
+}
+
+/// O que o vigia faz nesta volta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Wait,
+    NoteGpu,
+    Start,
+}
+
+impl Watch {
+    fn step(&mut self, now: Instant, game: u64, idle: bool, gpu: bool, streaming: bool) -> Step {
+        if game != self.game {
+            *self = Watch {
+                game,
+                ..Watch::default()
+            };
+        }
+        if idle {
+            self.since = None;
+            return Step::Wait;
+        }
+        let since = *self.since.get_or_insert(now);
+        if streaming || self.tried || now.saturating_duration_since(since) < SETTLE {
+            return Step::Wait;
+        }
+        if gpu {
+            if self.gpu_noted {
+                return Step::Wait;
+            }
+            self.gpu_noted = true;
+            return Step::NoteGpu;
+        }
+        self.tried = true;
+        Step::Start
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_trigger_needs_a_debug_build_and_a_url() {
+        let url = "http://127.0.0.1:8889/x/whip";
+        assert_eq!(requested_url(true, Some(url)), Some(url.to_owned()));
+        assert_eq!(requested_url(false, Some(url)), None);
+        assert_eq!(requested_url(true, None), None);
+        assert_eq!(requested_url(true, Some("")), None);
+        assert_eq!(requested_url(true, Some("ftp://x")), None);
+    }
+
+    #[test]
+    fn dev_trigger_waits_for_the_game_and_tries_once_per_game() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut watch = Watch::default();
+        // Sem jogo, nada.
+        assert_eq!(watch.step(at(0), 0, true, false, false), Step::Wait);
+        // O jogo começa: espera 2 s fora de `Idle`.
+        assert_eq!(watch.step(at(500), 0, false, false, false), Step::Wait);
+        assert_eq!(watch.step(at(2000), 0, false, false, false), Step::Wait);
+        assert_eq!(watch.step(at(2500), 0, false, false, false), Step::Start);
+        // Depois da tentativa (falha ou fim), só no jogo seguinte.
+        assert_eq!(watch.step(at(3000), 0, false, false, false), Step::Wait);
+        assert_eq!(watch.step(at(9000), 0, false, false, false), Step::Wait);
+        assert_eq!(watch.step(at(9500), 1, false, false, false), Step::Wait);
+        assert_eq!(watch.step(at(11500), 1, false, false, false), Step::Start);
+        // Voltar a `Idle` zera a espera.
+        assert_eq!(watch.step(at(12000), 2, false, false, false), Step::Wait);
+        assert_eq!(watch.step(at(13000), 2, true, false, false), Step::Wait);
+        assert_eq!(watch.step(at(13500), 2, false, false, false), Step::Wait);
+        assert_eq!(watch.step(at(15000), 2, false, false, false), Step::Wait);
+        assert_eq!(watch.step(at(15500), 2, false, false, false), Step::Start);
+        // Jogo de placa de vídeo: avisa uma vez e não começa.
+        assert_eq!(watch.step(at(16000), 3, false, true, false), Step::Wait);
+        assert_eq!(watch.step(at(18000), 3, false, true, false), Step::NoteGpu);
+        assert_eq!(watch.step(at(18500), 3, false, true, false), Step::Wait);
+        assert_eq!(watch.step(at(30000), 3, false, true, false), Step::Wait);
+        // Com uma transmissão no ar, não começa outra.
+        assert_eq!(watch.step(at(31000), 4, false, false, true), Step::Wait);
+        assert_eq!(watch.step(at(34000), 4, false, false, true), Step::Wait);
+    }
+}

@@ -401,6 +401,7 @@ pub fn run() {
 
             #[cfg(feature = "dev-autoload")]
             dev_autoload(&app.state::<AppState>().session);
+            live::dev::spawn_if_requested(app.handle());
 
             Ok(())
         })
