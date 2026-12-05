@@ -7,25 +7,28 @@
 //! A API pública não expõe o str0m: nenhum tipo da biblioteca aparece em assinaturas públicas,
 //! de modo que trocá-la não quebra os chamadores.
 
-// Ainda sem chamador fora dos testes: o primeiro chega com a sessão.
-#[allow(dead_code)]
-mod rtp;
-
 mod error;
+mod events;
+mod negotiate;
+mod rtp;
 
 // Ainda sem chamador fora dos testes: o primeiro chega com o publicador.
 #[allow(dead_code)]
 mod intake;
 
-// Ainda sem chamador fora dos testes: o primeiro chega com a sessão.
-#[allow(dead_code)]
-mod negotiate;
-
 // Ainda sem chamador fora dos testes: o primeiro chega com o publicador.
 #[allow(dead_code)]
 mod net;
 
+// Ainda sem chamador fora dos testes: o primeiro chega com o publicador.
+#[allow(dead_code)]
+mod session;
+
+#[cfg(test)]
+mod testkit;
+
 pub use error::PublishError;
+pub use events::{FailReason, PublishStats, PublisherEvent};
 pub use intake::RtpIntake;
 
 /// Uma das duas trilhas de mídia que a crate publica.
@@ -44,40 +47,4 @@ pub enum Track {
 #[allow(dead_code)]
 pub(crate) fn ensure_crypto() {
     str0m::crypto::from_feature_flags().install_process_default();
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Instant;
-
-    use str0m::media::{Direction, MediaKind};
-    use str0m::{Candidate, Rtc};
-
-    use super::ensure_crypto;
-
-    #[test]
-    fn crypto_provider_builds_an_offer() {
-        ensure_crypto();
-        ensure_crypto();
-
-        let mut rtc = Rtc::builder()
-            .set_rtp_mode(true)
-            .clear_codecs()
-            .enable_h264(true)
-            .enable_opus(true, false)
-            .build(Instant::now());
-        let addr = "127.0.0.1:5000".parse().unwrap();
-        rtc.add_local_candidate(Candidate::host(addr, "udp").unwrap());
-
-        let mut api = rtc.sdp_api();
-        api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
-        api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
-        let (offer, _pending) = api.apply().unwrap();
-        let sdp = offer.to_sdp_string();
-
-        assert!(sdp.contains("m=video"));
-        assert!(sdp.contains("m=audio"));
-        assert!(sdp.contains("a=fingerprint:sha-256"));
-        assert_eq!(sdp.lines().filter(|l| l.trim() == "a=sendonly").count(), 2);
-    }
 }

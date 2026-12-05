@@ -1,0 +1,695 @@
+//! A sessão WebRTC sem E/S própria.
+//!
+//! `Session` envolve um `Rtc` do `str0m` em modo RTP e não tem soquete nem relógio: a hora e
+//! cada datagrama chegam como parâmetros, e `poll` devolve o que enviar e o que aconteceu. Quem
+//! a usa liga a sessão à rede e ao tempo (o publicador); os testes a ligam a um segundo `Rtc`
+//! com relógio simulado.
+//!
+//! O `str0m` exige que cada mutação do `Rtc` (entrada de rede, hora, escrita de RTP, SDP) seja
+//! seguida de `poll_output` até sair um `Output::Timeout`, antes da mutação seguinte ("Run loop"
+//! na documentação da crate, <https://docs.rs/str0m/0.26.0/str0m/#run-loop>). Por isso cada
+//! método que muda o `Rtc` esgota a saída numa fila interna, e `poll` entrega dessa fila; só
+//! com a fila vazia ele entrega a hora ao `Rtc` (`Input::Timeout`) e esgota de novo.
+//!
+//! O SDP leva as credenciais do ICE: nada deste módulo o escreve em log, erro ou `Debug`, e
+//! `Session` não deriva `Debug`.
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use str0m::change::{SdpAnswer, SdpPendingOffer};
+use str0m::format::Codec;
+use str0m::media::{Direction, MediaKind, Mid, Pt};
+use str0m::net::{Protocol, Receive};
+use str0m::rtp::RtpWrite;
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+
+use crate::negotiate::{pick_h264, H264Answered};
+use crate::rtp::{parse_rtp, SeqExtender};
+use crate::{FailReason, PublishError, PublishStats, PublisherEvent, Track};
+
+/// O próximo passo que a sessão pede a quem a conduz.
+pub(crate) enum Step {
+    /// Enviar `data` a `to` pelo soquete de rede.
+    Transmit { to: SocketAddr, data: Vec<u8> },
+    /// Algo que aconteceu com a publicação.
+    Event(PublisherEvent),
+    /// Nada a fazer até `until`, ou até chegar um datagrama ou um pacote RTP.
+    Idle { until: Instant },
+}
+
+/// Uma publicação WebRTC, do SDP ao RTP cifrado, sem E/S própria.
+pub(crate) struct Session {
+    rtc: Rtc,
+    local: SocketAddr,
+    video_mid: Mid,
+    audio_mid: Mid,
+    pending: Option<SdpPendingOffer>,
+    video_pt: Option<Pt>,
+    audio_pt: Option<Pt>,
+    video_seq: SeqExtender,
+    audio_seq: SeqExtender,
+    /// Saída do `Rtc` já esgotada e ainda não entregue por `poll`.
+    out: VecDeque<Step>,
+    /// O último `Output::Timeout` do `Rtc`.
+    wake_at: Instant,
+    /// Houve um `Event::Connected`: daqui em diante o RTP local é enviado.
+    connected: bool,
+    /// Saiu um `Disconnected` e ainda não saiu o `Connected` da volta.
+    lost: bool,
+    /// `close()` foi chamado.
+    closing: bool,
+    /// Saiu (ou está na fila) um `Failed`.
+    failed: bool,
+    stats_interval: Duration,
+    /// Começo do intervalo de estatísticas corrente. `accept_answer` não recebe a hora, então o
+    /// primeiro intervalo começa no primeiro `poll` depois da resposta aceita.
+    stats_since: Option<Instant>,
+    answered: bool,
+    interval_bytes: u64,
+    totals: PublishStats,
+}
+
+impl Session {
+    /// Cria a sessão e a oferta. `local` é o endereço do soquete de rede (o candidato).
+    ///
+    /// Um `stats_interval` zero desliga os eventos `Stats`.
+    pub(crate) fn offer(
+        local: SocketAddr,
+        stats_interval: Duration,
+        now: Instant,
+    ) -> Result<(Session, String), PublishError> {
+        let mut rtc = Rtc::builder()
+            .set_rtp_mode(true)
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_opus(true, false)
+            .build(now);
+        let candidate = Candidate::host(local, "udp").map_err(|_| PublishError::Offer)?;
+        if rtc.add_local_candidate(candidate).is_none() {
+            return Err(PublishError::Offer);
+        }
+        let mut api = rtc.sdp_api();
+        let video_mid = api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let audio_mid = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        let (offer, pending) = api.apply().ok_or(PublishError::Offer)?;
+        let mut session = Session {
+            rtc,
+            local,
+            video_mid,
+            audio_mid,
+            pending: Some(pending),
+            video_pt: None,
+            audio_pt: None,
+            video_seq: SeqExtender::default(),
+            audio_seq: SeqExtender::default(),
+            out: VecDeque::new(),
+            wake_at: now,
+            connected: false,
+            lost: false,
+            closing: false,
+            failed: false,
+            stats_interval,
+            stats_since: None,
+            answered: false,
+            interval_bytes: 0,
+            totals: PublishStats::default(),
+        };
+        session.drain();
+        Ok((session, offer.to_sdp_string()))
+    }
+
+    /// Aplica a resposta do servidor e escolhe os tipos de payload a partir dela.
+    pub(crate) fn accept_answer(&mut self, answer_sdp: &str) -> Result<(), PublishError> {
+        // O erro da biblioteca pode citar o SDP: ele é descartado aqui, sem log.
+        let answer =
+            SdpAnswer::from_sdp_string(answer_sdp).map_err(|_| PublishError::AnswerRejected)?;
+        let pending = self.pending.take().ok_or(PublishError::AnswerRejected)?;
+        let applied = self.rtc.sdp_api().accept_answer(pending, answer);
+        self.drain();
+        applied.map_err(|_| PublishError::AnswerRejected)?;
+
+        let video = self.answered(self.video_mid, Codec::H264);
+        let video_pt = pick_h264(&video).ok_or(PublishError::NoH264)?;
+        let audio = self.answered(self.audio_mid, Codec::Opus);
+        let audio_pt = audio.first().map(|a| a.pt).ok_or(PublishError::NoOpus)?;
+
+        self.video_pt = Some(Pt::from(video_pt));
+        self.audio_pt = Some(Pt::from(audio_pt));
+        self.answered = true;
+        log::debug!("sessão: resposta aceita, vídeo pt {video_pt}, áudio pt {audio_pt}");
+        Ok(())
+    }
+
+    /// Os tipos de payload de `codec` que a resposta deixou na mídia `mid`, na ordem da
+    /// resposta. Para o Opus só o `pt` interessa.
+    fn answered(&self, mid: Mid, codec: Codec) -> Vec<H264Answered> {
+        let Some(media) = self.rtc.media(mid) else {
+            return Vec::new();
+        };
+        let params = self.rtc.codec_config().params();
+        media
+            .remote_pts()
+            .iter()
+            .filter_map(|pt| {
+                let spec = params.iter().find(|p| p.pt() == *pt)?.spec();
+                (spec.codec == codec).then_some(H264Answered {
+                    pt: **pt,
+                    profile_level_id: spec.format.profile_level_id,
+                    packetization_mode: spec.format.packetization_mode,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn video_pt(&self) -> Option<u8> {
+        self.video_pt.map(|pt| *pt)
+    }
+
+    pub(crate) fn audio_pt(&self) -> Option<u8> {
+        self.audio_pt.map(|pt| *pt)
+    }
+
+    /// Datagrama vindo da rede (ICE, DTLS, SRTP, RTCP).
+    pub(crate) fn handle_net(&mut self, now: Instant, from: SocketAddr, data: &[u8]) {
+        // O que não é STUN, DTLS, RTP nem RTCP não é nosso: fica de fora sem encerrar nada.
+        let Ok(datagram) = Receive::new(Protocol::Udp, from, self.local, data) else {
+            return;
+        };
+        if self
+            .rtc
+            .handle_input(Input::Receive(now, datagram))
+            .is_err()
+        {
+            self.fail_engine();
+            return;
+        }
+        self.drain();
+    }
+
+    /// Pacote RTP vindo do encoder local.
+    pub(crate) fn push_rtp(&mut self, now: Instant, track: Track, packet: &[u8]) {
+        if !self.connected || self.closing || self.failed {
+            self.totals.dropped += 1;
+            return;
+        }
+        let Some(rtp) = parse_rtp(packet) else {
+            self.totals.dropped += 1;
+            return;
+        };
+        let (mid, pt, seq) = match track {
+            Track::Video => (self.video_mid, self.video_pt, &mut self.video_seq),
+            Track::Audio => (self.audio_mid, self.audio_pt, &mut self.audio_seq),
+        };
+        let Some(pt) = pt else {
+            self.totals.dropped += 1;
+            return;
+        };
+        let seq_no = seq.extend(rtp.sequence);
+        let mut api = self.rtc.direct_api();
+        let Some(stream) = api.stream_tx_by_mid(mid, None) else {
+            self.totals.dropped += 1;
+            return;
+        };
+        let write = RtpWrite::new(pt, seq_no.into(), rtp.timestamp, now, rtp.payload)
+            .marker(rtp.marker)
+            .nackable(track == Track::Video);
+        stream.write_rtp(write);
+
+        let bytes = rtp.payload.len() as u64;
+        match track {
+            Track::Video => self.totals.video_packets += 1,
+            Track::Audio => self.totals.audio_packets += 1,
+        }
+        self.totals.bytes += bytes;
+        self.interval_bytes += bytes;
+        self.drain();
+    }
+
+    /// Avisa a hora à biblioteca e devolve o próximo passo. Chamar até vir `Idle`.
+    pub(crate) fn poll(&mut self, now: Instant) -> Step {
+        if self.answered && self.stats_since.is_none() {
+            self.stats_since = Some(now);
+        }
+        if let Some(step) = self.out.pop_front() {
+            return step;
+        }
+        if self.rtc.handle_input(Input::Timeout(now)).is_err() {
+            self.fail_engine();
+        } else {
+            self.drain();
+        }
+        if !self.rtc.is_alive() && !self.closing {
+            self.fail(FailReason::Closed);
+        }
+        self.emit_stats_if_due(now);
+        match self.out.pop_front() {
+            Some(step) => step,
+            None => Step::Idle {
+                until: self.idle_until(),
+            },
+        }
+    }
+
+    /// Encerra por vontade nossa. Não gera `Failed`.
+    pub(crate) fn close(&mut self) {
+        if self.closing || self.failed {
+            return;
+        }
+        self.closing = true;
+        log::debug!("sessão: encerrada por nós");
+        if self.rtc.close().is_err() {
+            // Sem o fechamento educado, o fim é seco: o servidor percebe pelo silêncio.
+            self.rtc.disconnect();
+        }
+        self.drain();
+    }
+
+    /// A biblioteca parou e tudo o que ela produziu (o `Failed`, os avisos de fechamento) já
+    /// saiu por `poll`.
+    pub(crate) fn is_finished(&self) -> bool {
+        !self.rtc.is_alive() && self.out.is_empty()
+    }
+
+    pub(crate) fn stats(&self) -> PublishStats {
+        self.totals
+    }
+
+    /// Soma `count` pacotes descartados fora da sessão (a fila local cheia) ao `dropped`.
+    pub(crate) fn note_dropped(&mut self, count: u64) {
+        self.totals.dropped += count;
+    }
+
+    /// Esgota a saída do `Rtc` na fila, até o `Output::Timeout`.
+    fn drain(&mut self) {
+        loop {
+            match self.rtc.poll_output() {
+                Ok(Output::Timeout(at)) => {
+                    self.wake_at = at;
+                    return;
+                }
+                Ok(Output::Transmit(t)) => self.out.push_back(Step::Transmit {
+                    to: t.destination,
+                    data: t.contents.to_vec(),
+                }),
+                Ok(Output::Event(event)) => self.on_event(event),
+                Err(_) => {
+                    self.fail_engine();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn on_event(&mut self, event: Event) {
+        if self.failed || self.closing {
+            return;
+        }
+        match event {
+            Event::Connected => self.link_up(),
+            Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                if self.connected && !self.lost {
+                    self.lost = true;
+                    log::debug!("sessão: ICE desconectado");
+                    self.emit(PublisherEvent::Disconnected);
+                }
+            }
+            Event::IceConnectionStateChange(
+                IceConnectionState::Connected | IceConnectionState::Completed,
+            ) => {
+                if self.lost {
+                    self.link_up();
+                }
+            }
+            Event::KeyframeRequest(_) => self.totals.keyframe_requests += 1,
+            Event::Closed => self.fail(FailReason::Closed),
+            _ => {}
+        }
+    }
+
+    /// A primeira conexão, ou a volta depois de um `Disconnected`.
+    fn link_up(&mut self) {
+        if self.connected && !self.lost {
+            return;
+        }
+        self.connected = true;
+        self.lost = false;
+        log::debug!("sessão: conectada");
+        self.emit(PublisherEvent::Connected);
+    }
+
+    fn emit(&mut self, event: PublisherEvent) {
+        self.out.push_back(Step::Event(event));
+    }
+
+    /// A sessão acabou sem `close()` nosso: um `Failed` só, depois do que já está na fila.
+    fn fail(&mut self, reason: FailReason) {
+        if self.failed {
+            return;
+        }
+        self.failed = true;
+        log::debug!("sessão: falhou ({reason:?})");
+        self.emit(PublisherEvent::Failed(reason));
+    }
+
+    /// Erro da biblioteca: o `Rtc` para de vez e o próximo `poll` devolve o `Failed`. O texto
+    /// do erro não sai daqui.
+    fn fail_engine(&mut self) {
+        if self.failed {
+            return;
+        }
+        self.rtc.disconnect();
+        self.out.clear();
+        self.fail(FailReason::Engine);
+    }
+
+    fn emit_stats_if_due(&mut self, now: Instant) {
+        if self.failed || self.closing || self.stats_interval.is_zero() {
+            return;
+        }
+        let Some(since) = self.stats_since else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed < self.stats_interval {
+            return;
+        }
+        // kbps = bytes × 8 ÷ segundos ÷ 1000 = bytes × 8_000_000 ÷ nanossegundos.
+        let kbps = u128::from(self.interval_bytes) * 8_000_000 / elapsed.as_nanos();
+        self.totals.kbps = u32::try_from(kbps).unwrap_or(u32::MAX);
+        self.interval_bytes = 0;
+        self.stats_since = Some(now);
+        self.emit(PublisherEvent::Stats(self.totals));
+    }
+
+    /// O `Timeout` da biblioteca ou a hora do próximo `Stats`, o que vier antes.
+    fn idle_until(&self) -> Instant {
+        match self.stats_since {
+            Some(since) if !(self.failed || self.closing || self.stats_interval.is_zero()) => {
+                self.wake_at.min(since + self.stats_interval)
+            }
+            _ => self.wake_at,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::time::{Duration, Instant};
+
+    use super::{Session, Step};
+    use crate::testkit::{remap_mids, rtp_packet, Link, LOCAL};
+    use crate::{FailReason, PublishError, PublishStats, PublisherEvent, Track};
+
+    const FIXTURE: &str = include_str!("testdata/mediamtx-1.21.4-answer.sdp");
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn offer() -> (Session, String) {
+        crate::ensure_crypto();
+        Session::offer(LOCAL, SECOND, Instant::now()).unwrap()
+    }
+
+    fn video(i: u8) -> Vec<u8> {
+        let sequence = 65530u16.wrapping_add(u16::from(i));
+        let timestamp = 90_000 + 3000 * u32::from(i);
+        rtp_packet(96, i.is_multiple_of(3), sequence, timestamp, &[0x65, i])
+    }
+
+    fn audio(i: u8) -> Vec<u8> {
+        let timestamp = 48_000 + 960 * u32::from(i);
+        rtp_packet(97, false, 10 + u16::from(i), timestamp, &[0xfc, i])
+    }
+
+    #[test]
+    fn offer_has_two_sendonly_media_and_the_local_candidate() {
+        crate::ensure_crypto();
+        let local: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let (_session, sdp) = Session::offer(local, SECOND, Instant::now()).unwrap();
+
+        assert!(sdp.contains("m=video"));
+        assert!(sdp.contains("m=audio"));
+        assert!(sdp.contains("a=fingerprint:sha-256"));
+        assert_eq!(sdp.lines().filter(|l| l.trim() == "a=sendonly").count(), 2);
+        let candidates: Vec<&str> = sdp
+            .lines()
+            .filter(|l| l.starts_with("a=candidate"))
+            .collect();
+        assert!(!candidates.is_empty());
+        assert!(candidates
+            .iter()
+            .all(|l| l.contains("127.0.0.1 5000 typ host")));
+    }
+
+    #[test]
+    fn fixture_answer_picks_constrained_baseline() {
+        let (mut session, offer) = offer();
+        assert_eq!(session.accept_answer(&remap_mids(FIXTURE, &offer)), Ok(()));
+        assert_eq!(session.video_pt(), Some(108));
+        assert_eq!(session.audio_pt(), Some(111));
+    }
+
+    #[test]
+    fn answer_that_is_not_sdp_is_refused() {
+        let (mut session, _) = offer();
+        let err = session.accept_answer("isto não é sdp a=ice-pwd:segredo");
+        assert_eq!(err, Err(PublishError::AnswerRejected));
+        assert!(!err.unwrap_err().to_string().contains("segredo"));
+    }
+
+    #[test]
+    fn answer_for_another_offer_is_refused() {
+        let (mut session, _) = offer();
+        assert_eq!(
+            session.accept_answer(FIXTURE),
+            Err(PublishError::AnswerRejected)
+        );
+    }
+
+    #[test]
+    fn media_reaches_the_peer_with_negotiated_payload_types() {
+        let mut link = Link::new(SECOND);
+        link.connect();
+        let video_pt = link.session.video_pt().unwrap();
+        let audio_pt = link.session.audio_pt().unwrap();
+        assert_ne!(video_pt, 96);
+        assert_ne!(audio_pt, 97);
+
+        for i in 0..80 {
+            link.push(Track::Video, &video(i));
+            link.push(Track::Audio, &audio(i));
+            link.step();
+        }
+        link.run(100);
+
+        let received = &link.peer.received;
+        let videos: Vec<_> = received.iter().filter(|r| r.payload[0] == 0x65).collect();
+        let audios: Vec<_> = received.iter().filter(|r| r.payload[0] == 0xfc).collect();
+        assert_eq!(videos.len() + audios.len(), received.len());
+        assert!(videos.len() >= 50, "vídeo recebido: {}", videos.len());
+        assert!(audios.len() >= 50, "som recebido: {}", audios.len());
+
+        for r in &videos {
+            let packet = video(r.payload[1]);
+            let sent = crate::rtp::parse_rtp(&packet).unwrap();
+            assert_eq!(r.pt, video_pt);
+            assert_eq!(r.sequence, sent.sequence);
+            assert_eq!(r.timestamp, sent.timestamp);
+            assert_eq!(r.marker, sent.marker);
+        }
+        for r in &audios {
+            let packet = audio(r.payload[1]);
+            let sent = crate::rtp::parse_rtp(&packet).unwrap();
+            assert_eq!(r.pt, audio_pt);
+            assert_eq!(r.sequence, sent.sequence);
+            assert_eq!(r.timestamp, sent.timestamp);
+            assert_eq!(r.marker, sent.marker);
+        }
+        assert!(videos.windows(2).all(|w| w[0].payload[1] < w[1].payload[1]));
+        assert!(audios.windows(2).all(|w| w[0].payload[1] < w[1].payload[1]));
+        assert!(videos.windows(2).all(|w| w[0].seq_no < w[1].seq_no));
+        assert!(videos
+            .windows(2)
+            .any(|w| w[0].seq_no == 65535 && w[1].seq_no == 65536));
+    }
+
+    #[test]
+    fn flood_from_the_first_step_still_connects() {
+        let mut link = Link::new(SECOND);
+        let mut sequence = 0u16;
+        while link.count(&PublisherEvent::Connected) == 0 && link.steps < 400 {
+            for _ in 0..20 {
+                let ts = 3000 * u32::from(sequence);
+                link.push(
+                    Track::Video,
+                    &rtp_packet(96, true, sequence, ts, &[0x65, 0]),
+                );
+                sequence = sequence.wrapping_add(1);
+            }
+            link.step();
+        }
+        assert_eq!(link.count(&PublisherEvent::Connected), 1);
+        assert!(link.session.stats().dropped > 0);
+    }
+
+    #[test]
+    fn garbage_on_the_media_port_is_counted_not_sent() {
+        let mut link = Link::new(SECOND);
+        link.connect();
+        link.run(20);
+        let dropped = link.session.stats().dropped;
+        let received = link.peer.received.len();
+
+        let sender_report = rtp_packet(72, true, 1, 2, &[0; 20]);
+        assert_eq!(sender_report[1], 0xC8);
+        let mut version_zero = rtp_packet(96, false, 1, 2, &[0x65, 0]);
+        version_zero[0] &= 0x3f;
+        link.push(Track::Video, &[0x80, 0x60, 0x00, 0x01]);
+        link.push(Track::Video, &sender_report);
+        link.push(Track::Audio, &version_zero);
+        link.run(50);
+
+        assert_eq!(link.session.stats().dropped, dropped + 3);
+        assert_eq!(link.peer.received.len(), received);
+        assert_eq!(link.session.stats().video_packets, 0);
+        assert_eq!(link.session.stats().audio_packets, 0);
+    }
+
+    #[test]
+    fn stats_are_emitted_on_the_interval() {
+        let mut link = Link::new(SECOND);
+        link.connect();
+        let mut pushed = 0u64;
+        for step in 0..600u32 {
+            // Um pacote a cada 10 ms: 100 × 1000 bytes × 8 por segundo = 800 kbit/s.
+            if step.is_multiple_of(2) {
+                let sequence = pushed as u16;
+                let packet = rtp_packet(96, true, sequence, 1500 * step, &[0x65; 1000]);
+                link.push(Track::Video, &packet);
+                pushed += 1;
+            }
+            link.step();
+        }
+
+        let stats: Vec<PublishStats> = link
+            .events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                PublisherEvent::Stats(s) => Some(*s),
+                _ => None,
+            })
+            .collect();
+        assert!(stats.len() >= 2, "estatísticas: {}", stats.len());
+        assert!(
+            stats.iter().any(|s| (700..=900).contains(&s.kbps)),
+            "{stats:?}"
+        );
+        assert_eq!(link.session.stats().video_packets, pushed);
+    }
+
+    #[test]
+    fn keyframe_requests_are_counted() {
+        let mut link = Link::new(SECOND);
+        link.connect();
+        let mut i = 0u8;
+        while link.peer.received.is_empty() && i < 100 {
+            link.push(Track::Video, &video(i));
+            link.step();
+            i += 1;
+        }
+        assert!(link.peer.request_keyframe());
+
+        let asked = link.steps;
+        while link.session.stats().keyframe_requests == 0 && link.steps - asked < 200 {
+            link.step();
+        }
+        assert!(link.session.stats().keyframe_requests >= 1);
+    }
+
+    #[test]
+    fn losing_the_peer_reports_disconnected_and_coming_back_reports_connected() {
+        let mut link = Link::with_patient_peer(SECOND);
+        link.connect();
+
+        link.up = false;
+        let cut = link.steps;
+        while link.count(&PublisherEvent::Disconnected) == 0 && link.steps - cut < 6000 {
+            link.step();
+        }
+        assert_eq!(link.count(&PublisherEvent::Disconnected), 1);
+        assert_eq!(link.count(&PublisherEvent::Connected), 1);
+
+        link.up = true;
+        let back = link.steps;
+        while link.count(&PublisherEvent::Connected) < 2 && link.steps - back < 1000 {
+            link.step();
+        }
+        assert_eq!(link.count(&PublisherEvent::Connected), 2);
+        assert_eq!(link.count(&PublisherEvent::Disconnected), 1);
+        assert_eq!(link.failures(), 0);
+    }
+
+    #[test]
+    fn peer_closing_reports_failed_closed() {
+        let mut link = Link::new(SECOND);
+        link.connect();
+        link.peer.close();
+        link.run(50);
+
+        assert_eq!(link.count(&PublisherEvent::Failed(FailReason::Closed)), 1);
+        assert_eq!(link.failures(), 1);
+        assert!(link.session.is_finished());
+        assert!(matches!(link.session.poll(link.now), Step::Idle { until } if until > link.now));
+    }
+
+    #[test]
+    fn closing_ourselves_is_not_a_failure() {
+        let mut link = Link::new(SECOND);
+        link.connect();
+        link.session.close();
+        // O aviso de fechamento ainda não saiu: a sessão não acabou para quem a conduz.
+        assert!(!link.session.is_finished());
+        link.run(50);
+
+        assert_eq!(link.failures(), 0);
+        assert!(link.session.is_finished());
+        assert!(link.peer.closed);
+        assert!(matches!(link.session.poll(link.now), Step::Idle { until } if until > link.now));
+    }
+
+    #[test]
+    fn stray_datagrams_from_the_network_are_ignored() {
+        let mut link = Link::new(SECOND);
+        let stranger: SocketAddr = "127.0.0.1:6000".parse().unwrap();
+        let strays = |link: &mut Link| {
+            let (now, peer) = (link.now, link.peer.addr());
+            link.session.handle_net(now, peer, &[]);
+            link.session.handle_net(now, peer, &[0xff; 20]);
+            link.session.handle_net(now, stranger, &[0x80, 0x60, 0x00]);
+        };
+
+        strays(&mut link);
+        link.connect();
+        strays(&mut link);
+        for i in 0..40 {
+            link.push(Track::Video, &video(i));
+            link.step();
+        }
+
+        assert_eq!(link.failures(), 0);
+        assert!(
+            link.peer.received.len() >= 20,
+            "recebido: {}",
+            link.peer.received.len()
+        );
+    }
+
+    #[test]
+    fn note_dropped_adds_to_the_counter() {
+        let (mut session, _) = offer();
+        session.note_dropped(5);
+        session.note_dropped(2);
+        assert_eq!(session.stats().dropped, 7);
+    }
+}
