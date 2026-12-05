@@ -171,8 +171,12 @@ impl PendingPublisher {
 ///
 /// O que acontece com ela chega por `events`. Dois fatos para quem monta prazos em cima disso:
 ///
-/// - Enquanto a conexão não se completa, nenhum evento sai. Quem chama precisa de um prazo
-///   próprio entre `start` e o primeiro `Connected`; esta crate não tem nenhum, de propósito.
+/// - Enquanto a conexão não se completa, não sai `Connected`, `Disconnected` nem `Failed`. Saem
+///   `Stats`, a cada `stats_interval` contado do `start`, sem nada enviado (`video_packets`,
+///   `audio_packets` e `bytes` em zero) e com `dropped` crescendo enquanto chega mídia às
+///   portas locais. Um `Stats` não é sinal de que a conexão está andando: quem chama precisa de
+///   um prazo próprio entre `start` e o primeiro `Connected`, medido até o `Connected` e não
+///   até um evento qualquer; esta crate não tem nenhum, de propósito.
 /// - Uma rede que fica muda só é relatada como `Disconnected` depois de cerca de 20 s, e a
 ///   conexão só volta sozinha (com um novo `Connected`) se o servidor continuar sondando o
 ///   caminho. Senão, quem chama abre uma nova sessão (`PendingPublisher::new` e `start`) no
@@ -190,7 +194,7 @@ pub struct Publisher {
 
 impl Publisher {
     /// Os eventos da publicação, na ordem em que aconteceram: `Connected`, `Disconnected`,
-    /// `Failed` e, a cada `stats_interval`, `Stats`.
+    /// `Failed` e, a cada `stats_interval` desde o `start` (também antes da conexão), `Stats`.
     pub fn events(&self) -> &Receiver<PublisherEvent> {
         &self.events
     }
@@ -471,22 +475,38 @@ mod tests {
         }
     }
 
+    /// Espera, com teto `CEILING`, o primeiro evento que satisfaça `wanted`, e devolve todos os
+    /// eventos vistos até ele, inclusive.
+    fn events_until(
+        publisher: &Publisher,
+        wanted: impl Fn(&PublisherEvent) -> bool,
+    ) -> Vec<PublisherEvent> {
+        let deadline = Instant::now() + CEILING;
+        let mut seen = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match publisher.events().recv_timeout(left) {
+                Ok(event) => {
+                    let done = wanted(&event);
+                    seen.push(event);
+                    if done {
+                        return seen;
+                    }
+                }
+                Err(e) => panic!("o evento esperado não chegou ({e}); vistos: {seen:?}"),
+            }
+        }
+    }
+
     /// Espera, com teto `CEILING`, o primeiro evento que satisfaça `wanted`; os anteriores são
     /// descartados.
     fn wait_event(
         publisher: &Publisher,
         wanted: impl Fn(&PublisherEvent) -> bool,
     ) -> PublisherEvent {
-        let deadline = Instant::now() + CEILING;
-        let mut seen = Vec::new();
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match publisher.events().recv_timeout(left) {
-                Ok(event) if wanted(&event) => return event,
-                Ok(event) => seen.push(event),
-                Err(e) => panic!("o evento esperado não chegou ({e}); vistos: {seen:?}"),
-            }
-        }
+        let mut seen = events_until(publisher, wanted);
+        seen.pop()
+            .expect("events_until devolve ao menos o evento esperado")
     }
 
     fn wait_connected(publisher: &Publisher) {
@@ -687,6 +707,28 @@ mod tests {
 
         publisher.stop();
         assert!(peer.wait_closed(), "o Peer não viu o fechamento");
+    }
+
+    #[test]
+    fn stats_come_before_the_connection_with_nothing_sent() {
+        let intake = RtpIntake::bind().unwrap();
+        let pending = PendingPublisher::new(config()).unwrap();
+        let mut peer = Peer::new(Instant::now());
+        let answer = with_candidate(&peer.answer(pending.offer_sdp()), &dead_candidate(), false);
+        let publisher = pending.start(&answer, &intake).unwrap();
+        let _encoder = FakeEncoder::start(&intake, Some(PAUSE));
+
+        // O único candidato é uma porta morta: a conexão nunca se completa.
+        let seen = events_until(
+            &publisher,
+            |e| matches!(e, PublisherEvent::Stats(s) if s.dropped > 0),
+        );
+        publisher.stop();
+        let nothing_sent = |e: &PublisherEvent| {
+            matches!(e, PublisherEvent::Stats(s)
+                if s.video_packets == 0 && s.audio_packets == 0 && s.bytes == 0)
+        };
+        assert!(seen.iter().all(nothing_sent), "{seen:?}");
     }
 
     #[test]

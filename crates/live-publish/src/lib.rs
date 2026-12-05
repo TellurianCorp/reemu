@@ -21,8 +21,12 @@
 //! let answer_sdp = /* quem chama: POST de pending.offer_sdp() ao recurso WHIP */;
 //! let publisher = pending.start(&answer_sdp, &intake)?;
 //!
-//! // Connected, Stats a cada intervalo, Disconnected, Failed(motivo).
-//! match publisher.events().recv_timeout(prazo) { ... }
+//! // Stats a cada intervalo desde o start, também antes da conexão (com nada enviado);
+//! // depois Connected, Disconnected, Failed(motivo). O prazo de conexão é de quem chama e se
+//! // mede até o Connected: um Stats não é sinal de progresso.
+//! while !conectou && agora < prazo_de_conexao {
+//!     match publisher.events().recv_timeout(pouco) { ... }
+//! }
 //!
 //! publisher.stop();
 //! // Para reconectar: outro PendingPublisher::new e start, no mesmo intake.
