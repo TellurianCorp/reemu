@@ -345,6 +345,10 @@ pub(crate) struct Link {
     pub(crate) events: Vec<(usize, PublisherEvent)>,
     /// Com `false`, os datagramas dos dois sentidos se perdem.
     pub(crate) up: bool,
+    /// Quantos datagramas a sessão pediu para enviar.
+    pub(crate) sent: usize,
+    /// Quantos datagramas do `Peer` foram entregues à sessão.
+    pub(crate) delivered: usize,
 }
 
 impl Link {
@@ -356,6 +360,27 @@ impl Link {
     /// Como `new`, com um `Peer` paciente.
     pub(crate) fn with_patient_peer(stats_interval: Duration) -> Link {
         Link::with(Peer::patient, stats_interval)
+    }
+
+    /// Oferta e resposta do `Peer`, sem `accept_answer`: o `Peer` já conhece a oferta e manda
+    /// verificações à sessão. Devolve também a resposta.
+    pub(crate) fn unanswered(stats_interval: Duration) -> (Link, String) {
+        crate::ensure_crypto();
+        let now = Instant::now();
+        let mut peer = Peer::new(now);
+        let (session, offer) = Session::offer(LOCAL, stats_interval, now).unwrap();
+        let answer = peer.answer(&offer);
+        let link = Link {
+            session,
+            peer,
+            now,
+            steps: 0,
+            events: Vec::new(),
+            up: true,
+            sent: 0,
+            delivered: 0,
+        };
+        (link, answer)
     }
 
     fn with(peer: fn(Instant) -> Peer, stats_interval: Duration) -> Link {
@@ -372,6 +397,8 @@ impl Link {
             steps: 0,
             events: Vec::new(),
             up: true,
+            sent: 0,
+            delivered: 0,
         }
     }
 
@@ -388,6 +415,7 @@ impl Link {
             }
         }
         self.peer.tick(self.now);
+        self.sent += ours.len();
         if !self.up {
             self.peer.outbox.clear();
             return;
@@ -399,6 +427,7 @@ impl Link {
         for (from, to, data) in std::mem::take(&mut self.peer.outbox) {
             assert_eq!(to, LOCAL);
             self.session.handle_net(self.now, from, &data);
+            self.delivered += 1;
         }
     }
 

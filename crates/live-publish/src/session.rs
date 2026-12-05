@@ -15,7 +15,7 @@
 //! `Session` não deriva `Debug`.
 
 use std::collections::VecDeque;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use str0m::change::{SdpAnswer, SdpPendingOffer};
@@ -37,61 +37,6 @@ pub(crate) enum Step {
     Event(PublisherEvent),
     /// Nada a fazer até `until`, ou até chegar um datagrama ou um pacote RTP.
     Idle { until: Instant },
-}
-
-/// De quem `handle_net` aceita datagramas.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Senders {
-    /// Antes da resposta aceita: ainda não há outro lado.
-    Nobody,
-    /// Qualquer origem: a resposta não deixou montar a lista (ver `answered_senders`).
-    Anyone,
-    /// Só os IPs dos candidatos da resposta, na forma canônica.
-    Only(Vec<IpAddr>),
-}
-
-impl Senders {
-    /// Se um datagrama vindo de `ip` pode chegar à biblioteca. Um IPv6 mapeado de IPv4 vale
-    /// como o IPv4 que ele carrega.
-    fn admits(&self, ip: IpAddr) -> bool {
-        match self {
-            Senders::Nobody => false,
-            Senders::Anyone => true,
-            Senders::Only(ips) => ips.contains(&ip.to_canonical()),
-        }
-    }
-}
-
-/// Os IPs dos candidatos remotos que a resposta anuncia.
-///
-/// Cada linha `a=candidate:` traz `foundation component transport priority connection-address
-/// port typ ...` (RFC 8839, seção 5.1): o endereço é o quinto campo. Candidatos UDP e TCP
-/// contam, e a porta fica de fora de propósito: uma resposta legítima vem sempre de um endereço
-/// a que mandamos verificação, e um servidor atrás de um NAT que troca a porta mantém o IP.
-///
-/// O filtro se desliga em vez de bloquear um servidor legítimo: se a resposta não tem nenhuma
-/// linha `a=candidate`, ou se algum endereço não é um IP (um nome de máquina, que a gramática
-/// da seção 5.1 admite, ou um nome mDNS), qualquer origem vale.
-fn answered_senders(answer_sdp: &str) -> Senders {
-    let mut ips = Vec::new();
-    for line in answer_sdp.lines() {
-        let Some(fields) = line.trim_end().strip_prefix("a=candidate:") else {
-            continue;
-        };
-        let address = fields.split_whitespace().nth(4);
-        let Some(ip) = address.and_then(|a| a.parse::<IpAddr>().ok()) else {
-            return Senders::Anyone;
-        };
-        let ip = ip.to_canonical();
-        if !ips.contains(&ip) {
-            ips.push(ip);
-        }
-    }
-    if ips.is_empty() {
-        Senders::Anyone
-    } else {
-        Senders::Only(ips)
-    }
 }
 
 /// A origem (SSRC) de uma trilha nesta sessão: a do primeiro pacote enviado depois da
@@ -120,8 +65,6 @@ impl SourceLock {
 pub(crate) struct Session {
     rtc: Rtc,
     local: SocketAddr,
-    /// Quem pode falar com a sessão pela rede; `Nobody` até a resposta ser aceita.
-    senders: Senders,
     video_mid: Mid,
     audio_mid: Mid,
     pending: Option<SdpPendingOffer>,
@@ -178,7 +121,6 @@ impl Session {
         let mut session = Session {
             rtc,
             local,
-            senders: Senders::Nobody,
             video_mid,
             audio_mid,
             pending: Some(pending),
@@ -222,15 +164,7 @@ impl Session {
         self.video_pt = Some(Pt::from(video_pt));
         self.audio_pt = Some(Pt::from(audio_pt));
         self.answered = true;
-        self.senders = answered_senders(answer_sdp);
-        let origins = match &self.senders {
-            Senders::Only(ips) => ips.len(),
-            Senders::Nobody | Senders::Anyone => 0,
-        };
-        log::debug!(
-            "sessão: resposta aceita, vídeo pt {video_pt}, áudio pt {audio_pt}, \
-             IPs de origem aceitos: {origins} (0 = qualquer)"
-        );
+        log::debug!("sessão: resposta aceita, vídeo pt {video_pt}, áudio pt {audio_pt}");
         Ok(())
     }
 
@@ -265,23 +199,28 @@ impl Session {
 
     /// Datagrama vindo da rede (ICE, DTLS, SRTP, RTCP).
     ///
-    /// Só chega à biblioteca o que vem de um IP que a resposta anunciou (`answered_senders`):
-    /// no `str0m` 0.26, um ClientHello forjado por outro endereço antes do aperto de mão trava
-    /// a conexão sem evento nenhum. O que fica no filtro não conta em `dropped`, que é sobre a
-    /// mídia local, e não vai para o log.
+    /// Antes da resposta aceita nada da rede chega à biblioteca. Depois, só chega o que ela
+    /// mesma reconhece como desta sessão (`Rtc::accepts`): STUN com as credenciais da sessão;
+    /// qualquer outro tráfego, só de um endereço que o ICE já validou. No `str0m` 0.26, um
+    /// ClientHello forjado que chegasse antes do aperto de mão travaria a conexão sem evento
+    /// nenhum. O que fica de fora não conta em `dropped`, que é sobre a mídia local, e não vai
+    /// para o log. `accepts` só lê o `Rtc`: não é uma mutação, e a regra de esgotar a saída
+    /// depois de cada mutação continua valendo.
     pub(crate) fn handle_net(&mut self, now: Instant, from: SocketAddr, data: &[u8]) {
-        if !self.senders.admits(from.ip()) {
+        // Sozinho, `accepts` deixaria passar antes da resposta um STUN com as credenciais da
+        // oferta.
+        if !self.answered {
             return;
         }
         // O que não é STUN, DTLS, RTP nem RTCP não é nosso: fica de fora sem encerrar nada.
         let Ok(datagram) = Receive::new(Protocol::Udp, from, self.local, data) else {
             return;
         };
-        if self
-            .rtc
-            .handle_input(Input::Receive(now, datagram))
-            .is_err()
-        {
+        let input = Input::Receive(now, datagram);
+        if !self.rtc.accepts(&input) {
+            return;
+        }
+        if self.rtc.handle_input(input).is_err() {
             self.fail_engine();
             return;
         }
@@ -538,10 +477,10 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, SocketAddr};
+    use std::net::SocketAddr;
     use std::time::{Duration, Instant};
 
-    use super::{answered_senders, Senders, Session, Step};
+    use super::{Session, Step};
     use crate::testkit::{remap_mids, rtp_packet, Link, LOCAL, STEP};
     use crate::{FailReason, PublishError, PublishStats, PublisherEvent, Track};
 
@@ -1131,9 +1070,9 @@ mod tests {
     #[test]
     fn stray_datagrams_from_the_network_are_ignored() {
         let mut link = Link::new(SECOND);
-        // Mesmo IP do `Peer`, outra porta: passa pelo filtro de origem e chega à biblioteca.
+        // Mesmo IP do `Peer`, outra porta; e um IP que a resposta não anunciou. Nenhum dos dois
+        // é um endereço que o ICE validou.
         let peer_ip_other_port: SocketAddr = "127.0.0.1:6000".parse().unwrap();
-        // IP que a resposta não anunciou: fica no filtro de origem.
         let stranger: SocketAddr = "192.0.2.1:6000".parse().unwrap();
         let strays = |link: &mut Link| {
             let (now, peer) = (link.now, link.peer.addr());
@@ -1160,32 +1099,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn candidate_ips_are_read_from_the_answer() {
-        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
-        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
-        let stranger: IpAddr = "192.0.2.1".parse().unwrap();
-
-        let fixture = answered_senders(FIXTURE);
-        assert!(matches!(&fixture, Senders::Only(ips) if ips.contains(&loopback)));
-        assert!(fixture.admits(loopback));
-        assert!(fixture.admits(mapped));
-        assert!(!fixture.admits(stranger));
-
-        let named = "a=candidate:1 1 udp 2130706431 192.0.2.10 8189 typ host\r\n\
-                     a=candidate:2 1 udp 2130706431 media.example.com 8189 typ host\r\n";
-        assert_eq!(answered_senders(named), Senders::Anyone);
-
-        let without: String = FIXTURE
-            .lines()
-            .filter(|l| !l.starts_with("a=candidate"))
-            .map(|l| format!("{}\r\n", l.trim_end()))
-            .collect();
-        assert_eq!(answered_senders(&without), Senders::Anyone);
-        assert!(Senders::Anyone.admits(stranger));
-        assert!(!Senders::Nobody.admits(loopback));
-    }
-
     /// Um ClientHello de DTLS bem formado com versão não suportada (1.0), copiado de
     /// `tests/dtls-error-readiness.rs` do `str0m` 0.26.
     fn unsupported_client_hello() -> Vec<u8> {
@@ -1210,6 +1123,47 @@ mod tests {
         let stranger: SocketAddr = "192.0.2.1:5002".parse().unwrap();
         link.session
             .handle_net(link.now, stranger, &unsupported_client_hello());
+
+        link.connect();
+        for i in 0..40 {
+            link.push(Track::Video, &video(i));
+            link.step();
+        }
+        assert_eq!(link.failures(), 0);
+        assert!(
+            link.peer.received.len() >= 20,
+            "recebido: {}",
+            link.peer.received.len()
+        );
+    }
+
+    #[test]
+    fn nothing_from_the_network_is_accepted_before_the_answer() {
+        let (mut link, answer) = Link::unanswered(SECOND);
+        // O `Peer` já tem a oferta: as verificações dele chegam com as credenciais da sessão.
+        link.run(40);
+        assert!(
+            link.delivered > 0,
+            "o Peer não mandou nada: o teste estaria cego"
+        );
+        assert_eq!(
+            link.sent, 0,
+            "a sessão respondeu antes de aceitar a resposta"
+        );
+
+        link.session.accept_answer(&answer).unwrap();
+        link.connect();
+    }
+
+    #[test]
+    fn a_forged_hello_from_the_servers_ip_on_another_port_does_not_stall_the_session() {
+        let mut link = Link::new(SECOND);
+        // O IP do `Peer` (o que a resposta anuncia), outra porta.
+        let forger: SocketAddr = "127.0.0.1:6000".parse().unwrap();
+        assert_eq!(forger.ip(), link.peer.addr().ip());
+        assert_ne!(forger, link.peer.addr());
+        link.session
+            .handle_net(link.now, forger, &unsupported_client_hello());
 
         link.connect();
         for i in 0..40 {
