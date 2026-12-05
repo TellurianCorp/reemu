@@ -326,14 +326,22 @@ impl Session {
         }
     }
 
-    /// Encerra por vontade nossa. Não gera `Failed`.
+    /// Encerra por vontade nossa. Não gera `Failed`, e `is_finished()` fica verdadeiro em
+    /// poucos `poll` sem depender da rede.
     pub(crate) fn close(&mut self) {
         if self.closing || self.failed {
             return;
         }
         self.closing = true;
         log::debug!("sessão: encerrada por nós");
-        if self.rtc.close().is_err() {
+        if !self.connected {
+            // Antes do primeiro `Connected` não há associação DTLS a encerrar. E o `str0m` 0.26
+            // só entrega datagramas de DTLS depois que o ICE escolhe um endereço
+            // (`do_poll_output`), enquanto `Dtls::is_closed` espera essa fila vazia: com um
+            // ClientHello na fila (resposta `a=setup:passive`), o `Rtc` ficaria fechando para
+            // sempre. O fim aqui é seco.
+            self.rtc.disconnect();
+        } else if self.rtc.close().is_err() {
             // Sem o fechamento educado, o fim é seco: o servidor percebe pelo silêncio.
             self.rtc.disconnect();
         }
@@ -427,13 +435,20 @@ impl Session {
         self.emit(PublisherEvent::Failed(reason));
     }
 
-    /// Erro da biblioteca: o `Rtc` para de vez e o próximo `poll` devolve o `Failed`. O texto
-    /// do erro não sai daqui.
+    /// Erro da biblioteca: o `Rtc` para de vez, em qualquer estado. Se a sessão ainda estava de
+    /// pé, o próximo `poll` devolve `Failed(Engine)`. Depois de um `close()` nosso ou de um
+    /// `Failed`, nenhum evento novo sai e o que já está na fila continua saindo. O texto do erro
+    /// não sai daqui.
     fn fail_engine(&mut self) {
-        if self.failed {
+        self.rtc.disconnect();
+        // Parado, o `Rtc` só devolve o `Timeout` de nunca: a hora de acordar deixa de ser a que
+        // um esgotamento interrompido pelo erro deixou para trás.
+        if let Ok(Output::Timeout(at)) = self.rtc.poll_output() {
+            self.wake_at = at;
+        }
+        if self.failed || self.closing {
             return;
         }
-        self.rtc.disconnect();
         self.out.clear();
         self.fail(FailReason::Engine);
     }
@@ -474,7 +489,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{answered_senders, Senders, Session, Step};
-    use crate::testkit::{remap_mids, rtp_packet, Link, LOCAL};
+    use crate::testkit::{remap_mids, rtp_packet, Link, LOCAL, STEP};
     use crate::{FailReason, PublishError, PublishStats, PublisherEvent, Track};
 
     const FIXTURE: &str = include_str!("testdata/mediamtx-1.21.4-answer.sdp");
@@ -767,6 +782,136 @@ mod tests {
         link.run(10);
         assert_eq!(link.events.len(), before_failure);
         assert!(link.session.is_finished());
+    }
+
+    #[test]
+    fn engine_failure_after_close_is_not_reported() {
+        let mut link = Link::new(SECOND);
+        link.connect();
+        let before_close = link.events.len();
+        link.session.close();
+        link.session.fail_engine();
+        // A biblioteca parou e a hora de acordar não ficou para trás.
+        assert!(!link.session.rtc.is_alive());
+        assert!(link.session.wake_at > link.now);
+
+        link.run(10);
+        assert_eq!(link.events.len(), before_close);
+        assert!(link.session.is_finished());
+        assert!(matches!(link.session.poll(link.now), Step::Idle { until } if until > link.now));
+    }
+
+    #[test]
+    fn engine_failure_after_the_peer_closed_is_not_reported_twice() {
+        let mut link = Link::new(SECOND);
+        link.connect();
+        link.peer.close();
+        // Para no passo em que o fechamento do `Peer` chegou: o `Failed(Closed)` está na fila
+        // e ainda não saiu por `poll`.
+        while !link.session.failed && link.steps < 500 {
+            link.step();
+        }
+        assert!(link.session.failed);
+        assert_eq!(link.failures(), 0);
+
+        link.session.fail_engine();
+        assert!(!link.session.rtc.is_alive());
+        assert!(link.session.wake_at > link.now);
+
+        link.run(10);
+        assert_eq!(link.failures(), 1);
+        assert_eq!(link.count(&PublisherEvent::Failed(FailReason::Closed)), 1);
+        assert!(link.session.is_finished());
+        assert!(matches!(link.session.poll(link.now), Step::Idle { until } if until > link.now));
+    }
+
+    /// Um passo só da sessão: a hora anda `STEP`, o que ela pede para enviar se perde e nada
+    /// chega da rede. Devolve os eventos do passo.
+    fn step_alone(session: &mut Session, now: &mut Instant) -> Vec<PublisherEvent> {
+        *now += STEP;
+        let mut events = Vec::new();
+        loop {
+            match session.poll(*now) {
+                Step::Transmit { .. } => {}
+                Step::Event(e) => events.push(e),
+                Step::Idle { .. } => return events,
+            }
+        }
+    }
+
+    /// Fecha e dá até 10 passos sem rede: a sessão tem de acabar sem `Failed` e depois ficar
+    /// em `Idle` com `until` no futuro. `events` traz o que já saiu antes do `close()`.
+    fn close_and_expect_finish(
+        label: &str,
+        session: &mut Session,
+        mut now: Instant,
+        mut events: Vec<PublisherEvent>,
+    ) {
+        session.close();
+        let mut steps = 0;
+        while !session.is_finished() && steps < 10 {
+            events.extend(step_alone(session, &mut now));
+            steps += 1;
+        }
+        assert!(session.is_finished(), "{label}: não acabou em 10 passos");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, PublisherEvent::Failed(_))),
+            "{label}: {events:?}"
+        );
+        assert!(
+            matches!(session.poll(now), Step::Idle { until } if until > now),
+            "{label}: Idle sem `until` no futuro"
+        );
+    }
+
+    #[test]
+    fn closing_always_finishes_without_the_network() {
+        // (linha, `a=setup` da resposta, ou `None` sem resposta, passos antes do `close()`)
+        let (active, passive) = (Some("a=setup:active"), Some("a=setup:passive"));
+        let rows = [
+            ("1. oferta sem resposta", None, 0),
+            ("2. setup:active, fechada na hora", active, 0),
+            ("3. setup:passive, fechada na hora", passive, 0),
+            ("4. setup:passive, fechada após 20 passos", passive, 20),
+        ];
+        for (label, setup, before) in rows {
+            crate::ensure_crypto();
+            let mut now = Instant::now();
+            let (mut session, offer) = Session::offer(LOCAL, SECOND, now).unwrap();
+            if let Some(setup) = setup {
+                let answer = remap_mids(FIXTURE, &offer).replace("a=setup:active", setup);
+                assert_eq!(session.accept_answer(&answer), Ok(()), "{label}");
+            }
+            let mut events = Vec::new();
+            for _ in 0..before {
+                events.extend(step_alone(&mut session, &mut now));
+            }
+            close_and_expect_finish(label, &mut session, now, events);
+        }
+
+        // 5. Conectada a um `Peer`; a rede para de levar datagramas; só então o `close()`.
+        let mut link = Link::new(SECOND);
+        link.connect();
+        link.up = false;
+        link.run(20);
+        let events = link.events.iter().map(|(_, e)| e.clone()).collect();
+        let label = "5. conectada, rede parada";
+        close_and_expect_finish(label, &mut link.session, link.now, events);
+
+        // 6. Como a 5, mas fechada depois que o ICE já deu a ligação por perdida.
+        let mut link = Link::new(SECOND);
+        link.connect();
+        link.up = false;
+        let cut = link.steps;
+        while link.count(&PublisherEvent::Disconnected) == 0 && link.steps - cut < 6000 {
+            link.step();
+        }
+        assert_eq!(link.count(&PublisherEvent::Disconnected), 1);
+        let events = link.events.iter().map(|(_, e)| e.clone()).collect();
+        let label = "6. conectada, ICE perdido";
+        close_and_expect_finish(label, &mut link.session, link.now, events);
     }
 
     #[test]
