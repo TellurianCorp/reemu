@@ -1,0 +1,69 @@
+//! Transmissão ao vivo do jogo, lado do app: guarda a torneira de quadros única
+//! do processo e os pontos por onde o resto do app a alimenta e a zera.
+//! A torneira é uma só porque o jogo é apresentado por dois caminhos (a bomba de
+//! vídeo e o `poll_frame`) e os dois precisam enxergar a mesma marca de placa de vídeo.
+
+use std::sync::OnceLock;
+
+use live_feed::FrameTap;
+
+static TAP: OnceLock<FrameTap> = OnceLock::new();
+
+/// A torneira do app. Uma só, para os dois pontos de captura.
+pub fn tap() -> &'static FrameTap {
+    TAP.get_or_init(FrameTap::new)
+}
+
+/// Chamado nos pontos de captura, na thread que apresenta o jogo.
+pub fn offer_frame(frame: &domain::frame_source::Frame) {
+    tap().offer(frame);
+}
+
+/// Um jogo está sendo descarregado: zera a marca de placa de vídeo, para que o
+/// quadro do próximo jogo (de CPU, talvez) não herde a marca do anterior.
+pub async fn on_game_unloaded() {
+    tap().reset_session();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domain::frame_source::{
+        DmabufPlaneInfo, Frame, FrameMetadata, FrameOrigin, GpuTextureHandle,
+    };
+
+    struct FakeGpu;
+
+    impl GpuTextureHandle for FakeGpu {
+        fn slot(&self) -> u32 {
+            0
+        }
+        fn take_plane(&self) -> Option<DmabufPlaneInfo> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn the_app_has_one_tap_and_unloading_resets_it() {
+        let frame = Frame {
+            origin: FrameOrigin::HardwareTexture(Box::new(FakeGpu)),
+            metadata: FrameMetadata {
+                native_width: 640,
+                native_height: 480,
+                aspect_ratio: 4.0 / 3.0,
+                rotation_degrees: 0,
+            },
+        };
+        assert!(!tap().gpu_session());
+        offer_frame(&frame);
+        assert!(tap().gpu_session());
+        assert!(
+            tap().gpu_session(),
+            "a segunda chamada de tap() é o mesmo objeto"
+        );
+        assert!(std::ptr::eq(tap(), tap()));
+
+        on_game_unloaded().await;
+        assert!(!tap().gpu_session());
+    }
+}

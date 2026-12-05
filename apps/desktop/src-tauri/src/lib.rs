@@ -25,6 +25,7 @@ mod gpu;
 /// **Não verificado:** a validar no Windows. No Linux, a subsurface do
 /// Wayland troca o buffer no commit: 1 basta.
 const SHOW_AFTER_PRESENTS: u32 = if cfg!(target_os = "windows") { 2 } else { 1 };
+mod live;
 mod perf;
 mod play_clock;
 pub mod presence;
@@ -712,6 +713,7 @@ pub fn run() {
         // flush periódico (10s) protegia. Idempotente se já não há jogo.
         tauri::RunEvent::ExitRequested { .. } => {
             tauri::async_runtime::block_on(async {
+                crate::live::on_game_unloaded().await;
                 gamelog::on_game_unloaded(app_handle).await;
                 presence::on_app_exit(app_handle).await;
             });
@@ -943,6 +945,7 @@ fn spawn_video_pump(app: tauri::AppHandle) {
                                 presents_while_hidden = 0;
                             }
                         } else if let Some(f) = frame.as_ref() {
+                            live::offer_frame(f);
                             // Mostrar não é mais implícito no present (ver
                             // `video.rs::Subsurface::set_hidden`) — a
                             // subsurface foi mandada pra TRÁS do parent ao

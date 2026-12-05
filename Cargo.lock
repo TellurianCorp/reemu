@@ -5583,6 +5583,8 @@ dependencies = [
  "input-desktop",
  "keyring",
  "library-scan",
+ "live-feed",
+ "live-publish",
  "log",
  "md-5 0.10.6",
  "net",
