@@ -1,10 +1,17 @@
-//! Kit dos testes da sessão: um receptor `str0m` no mesmo processo e um relógio simulado.
+//! Kit dos testes: um receptor `str0m` no mesmo processo, de duas formas.
 //!
-//! O relógio real só é lido uma vez, para dar a origem do tempo simulado; dali em diante o tempo
-//! anda em passos de `STEP` e nenhum teste dorme. Os datagramas de um lado chegam ao outro no
-//! mesmo passo, como `Receive::new(Protocol::Udp, origem, destino, bytes)`.
+//! Na forma simulada (testes da sessão), o relógio real só é lido uma vez, para dar a origem do
+//! tempo simulado; dali em diante o tempo anda em passos de `STEP` e nenhum teste dorme. Os
+//! datagramas de um lado chegam ao outro no mesmo passo, como
+//! `Receive::new(Protocol::Udp, origem, destino, bytes)`.
+//!
+//! Na forma com soquete (testes do publicador), o `Peer` tem um soquete UDP de verdade em
+//! 127.0.0.1 e uma thread própria que o conduz no relógio real (`LivePeer`).
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use str0m::change::SdpOffer;
@@ -17,6 +24,9 @@ use crate::{PublisherEvent, Track};
 
 /// Um passo do relógio simulado.
 pub(crate) const STEP: Duration = Duration::from_millis(5);
+
+/// Teto de cada espera dos testes com relógio real.
+pub(crate) const CEILING: Duration = Duration::from_secs(10);
 
 /// O endereço de rede da sessão nos testes (o candidato da oferta).
 pub(crate) const LOCAL: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5000));
@@ -78,11 +88,18 @@ pub(crate) struct Received {
     pub payload: Vec<u8>,
 }
 
+/// Um datagrama que o `Peer` quer enviar: origem, destino e bytes.
+type Outgoing = (SocketAddr, SocketAddr, Vec<u8>);
+
 /// O outro lado: um segundo `Rtc` em modo RTP que responde à oferta e guarda o que recebe.
 pub(crate) struct Peer {
     rtc: Rtc,
+    /// O endereço do candidato do `Peer`.
+    addr: SocketAddr,
+    /// O soquete de verdade, só na forma criada por `on_socket`.
+    socket: Option<UdpSocket>,
     video_mid: Option<Mid>,
-    outbox: Vec<(SocketAddr, Vec<u8>)>,
+    outbox: Vec<Outgoing>,
     /// Cada `Event::RtpPacket` recebido, na ordem.
     pub(crate) received: Vec<Received>,
     /// O `Peer` viu `Event::Closed`.
@@ -98,13 +115,15 @@ impl Peer {
             .enable_opus(true, false)
     }
 
-    fn build(config: RtcConfig, now: Instant) -> Peer {
+    fn build(config: RtcConfig, now: Instant, addr: SocketAddr) -> Peer {
         crate::ensure_crypto();
         let mut rtc = config.build(now);
-        let candidate = Candidate::host(PEER, "udp").unwrap();
+        let candidate = Candidate::host(addr, "udp").unwrap();
         assert!(rtc.add_local_candidate(candidate).is_some());
         let mut peer = Peer {
             rtc,
+            addr,
+            socket: None,
             video_mid: None,
             outbox: Vec::new(),
             received: Vec::new(),
@@ -116,18 +135,82 @@ impl Peer {
 
     /// Um receptor com a paciência padrão do ICE do `str0m`.
     pub(crate) fn new(now: Instant) -> Peer {
-        Peer::build(Peer::config(), now)
+        Peer::build(Peer::config(), now, PEER)
     }
 
     /// Um receptor que continua mandando pedidos STUN depois de uma queda longa.
     pub(crate) fn patient(now: Instant) -> Peer {
         let mut config = Peer::config();
         config.set_max_stun_retransmits(60);
-        Peer::build(config, now)
+        Peer::build(config, now, PEER)
+    }
+
+    /// Um receptor com soquete UDP de verdade em 127.0.0.1, porta escolhida pelo sistema. Depois
+    /// de `answer`, `serve` o põe para rodar no relógio real.
+    pub(crate) fn on_socket() -> Peer {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let mut peer = Peer::build(Peer::config(), Instant::now(), addr);
+        peer.socket = Some(socket);
+        peer
     }
 
     pub(crate) fn addr(&self) -> SocketAddr {
-        PEER
+        self.addr
+    }
+
+    /// Entrega o `Peer` criado por `on_socket` a uma thread que lê o soquete, conduz o `Rtc` no
+    /// relógio real e envia o que ele pede.
+    pub(crate) fn serve(mut self) -> LivePeer {
+        let socket = self
+            .socket
+            .take()
+            .expect("serve exige um Peer criado por on_socket");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (received, closed, stop) = (received.clone(), closed.clone(), stop.clone());
+            std::thread::spawn(move || self.pump(&socket, &received, &closed, &stop))
+        };
+        LivePeer {
+            received,
+            closed,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// O laço da thread de `serve`, até a bandeira `stop` subir.
+    fn pump(
+        mut self,
+        socket: &UdpSocket,
+        received: &Mutex<Vec<Received>>,
+        closed: &AtomicBool,
+        stop: &AtomicBool,
+    ) {
+        let mut buf = [0u8; 2048];
+        while !stop.load(Ordering::Relaxed) {
+            for (_, to, data) in self.outbox.drain(..) {
+                let _ = socket.send_to(&data, to);
+            }
+            if !self.received.is_empty() {
+                received.lock().unwrap().append(&mut self.received);
+            }
+            if self.closed {
+                closed.store(true, Ordering::Relaxed);
+            }
+            // Erro de leitura (prazo esgotado, ou o aviso de porta inalcançável do Windows
+            // depois que o publicador fechou o soquete dele) não encerra: só a bandeira.
+            if let Ok((len, from)) = socket.recv_from(&mut buf) {
+                let to = self.addr;
+                self.receive(Instant::now(), from, to, &buf[..len]);
+            }
+            self.tick(Instant::now());
+        }
     }
 
     /// Responde à oferta.
@@ -175,7 +258,10 @@ impl Peer {
         loop {
             match self.rtc.poll_output().unwrap() {
                 Output::Timeout(_) => break,
-                Output::Transmit(t) => self.outbox.push((t.source, t.contents.to_vec())),
+                Output::Transmit(t) => {
+                    self.outbox
+                        .push((t.source, t.destination, t.contents.to_vec()))
+                }
                 Output::Event(Event::RtpPacket(p)) => self.received.push(Received {
                     pt: *p.header.payload_type,
                     sequence: p.header.sequence_number,
@@ -191,6 +277,59 @@ impl Peer {
                 Output::Event(_) => {}
             }
         }
+    }
+}
+
+/// Um `Peer` com soquete de verdade rodando numa thread própria (ver `Peer::serve`). Ao sair de
+/// escopo, para a thread e fecha o soquete.
+pub(crate) struct LivePeer {
+    received: Arc<Mutex<Vec<Received>>>,
+    /// O `Peer` viu `Event::Closed`.
+    closed: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl LivePeer {
+    /// Lê o que o `Peer` recebeu até agora, na ordem.
+    pub(crate) fn received<T>(&self, read: impl FnOnce(&[Received]) -> T) -> T {
+        read(&self.received.lock().unwrap())
+    }
+
+    /// Espera até `done` valer para o que o `Peer` recebeu, com teto `CEILING`. Devolve se valeu.
+    pub(crate) fn wait_for(&self, done: impl Fn(&[Received]) -> bool) -> bool {
+        poll_until(|| self.received(&done))
+    }
+
+    /// Espera o `Peer` ver o fechamento da sessão, com teto `CEILING`. Devolve se viu.
+    pub(crate) fn wait_closed(&self) -> bool {
+        poll_until(|| self.closed.load(Ordering::Relaxed))
+    }
+}
+
+impl Drop for LivePeer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let panicked = thread.join().is_err();
+            if panicked && !std::thread::panicking() {
+                panic!("a thread do Peer entrou em pânico");
+            }
+        }
+    }
+}
+
+/// Olha `done` a cada 5 ms até ele valer, com teto `CEILING`. Devolve se valeu.
+fn poll_until(done: impl Fn() -> bool) -> bool {
+    let start = Instant::now();
+    loop {
+        if done() {
+            return true;
+        }
+        if start.elapsed() > CEILING {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -257,7 +396,8 @@ impl Link {
             assert_eq!(to, PEER);
             self.peer.receive(self.now, LOCAL, to, &data);
         }
-        for (from, data) in std::mem::take(&mut self.peer.outbox) {
+        for (from, to, data) in std::mem::take(&mut self.peer.outbox) {
+            assert_eq!(to, LOCAL);
             self.session.handle_net(self.now, from, &data);
         }
     }

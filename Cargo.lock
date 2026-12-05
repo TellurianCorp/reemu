@@ -3810,6 +3810,7 @@ dependencies = [
  "log",
  "str0m",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

@@ -6,22 +6,35 @@
 //!
 //! A API pública não expõe o str0m: nenhum tipo da biblioteca aparece em assinaturas públicas,
 //! de modo que trocá-la não quebra os chamadores.
+//!
+//! # Uso
+//!
+//! As portas locais vêm primeiro e vivem mais que qualquer sessão; cada sessão (ou reconexão)
+//! é um `PendingPublisher` novo no mesmo `RtpIntake`. A troca de SDP com o servidor (o POST do
+//! WHIP, RFC 9725) é de quem chama.
+//!
+//! ```text
+//! let intake = RtpIntake::bind()?;
+//! // O codificador escreve RTP em 127.0.0.1:intake.video_port() e :intake.audio_port().
+//!
+//! let pending = PendingPublisher::new(PublisherConfig::new(server_ip))?;
+//! let answer_sdp = /* quem chama: POST de pending.offer_sdp() ao recurso WHIP */;
+//! let publisher = pending.start(&answer_sdp, &intake)?;
+//!
+//! // Connected, Stats a cada intervalo, Disconnected, Failed(motivo).
+//! match publisher.events().recv_timeout(prazo) { ... }
+//!
+//! publisher.stop();
+//! // Para reconectar: outro PendingPublisher::new e start, no mesmo intake.
+//! ```
 
 mod error;
 mod events;
-mod negotiate;
-mod rtp;
-
-// Ainda sem chamador fora dos testes: o primeiro chega com o publicador.
-#[allow(dead_code)]
 mod intake;
-
-// Ainda sem chamador fora dos testes: o primeiro chega com o publicador.
-#[allow(dead_code)]
+mod negotiate;
 mod net;
-
-// Ainda sem chamador fora dos testes: o primeiro chega com o publicador.
-#[allow(dead_code)]
+mod publisher;
+mod rtp;
 mod session;
 
 #[cfg(test)]
@@ -30,6 +43,7 @@ mod testkit;
 pub use error::PublishError;
 pub use events::{FailReason, PublishStats, PublisherEvent};
 pub use intake::RtpIntake;
+pub use publisher::{PendingPublisher, Publisher, PublisherConfig};
 
 /// Uma das duas trilhas de mídia que a crate publica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,8 +57,6 @@ pub enum Track {
 /// Instala o provedor de criptografia do processo (DTLS/SRTP).
 ///
 /// Pode ser chamada várias vezes: a segunda instalação é ignorada.
-// Ainda sem chamador fora dos testes: o primeiro chega com o publicador.
-#[allow(dead_code)]
 pub(crate) fn ensure_crypto() {
     str0m::crypto::from_feature_flags().install_process_default();
 }

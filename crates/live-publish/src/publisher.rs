@@ -1,0 +1,853 @@
+//! O publicador: a sessão WebRTC ligada a um soquete de rede de verdade e ao relógio.
+//!
+//! `PendingPublisher::new` abre o soquete de rede e monta a oferta; quem chama a envia ao
+//! servidor (WHIP, RFC 9725) e entrega a resposta a `start`. Daí em diante duas threads cuidam
+//! da publicação, as duas ligadas à mesma fila (`Msg`, capacidade `QUEUE`):
+//!
+//! - `live-publish-net` lê o soquete de rede e põe cada datagrama na fila;
+//! - `live-publish-loop` é dona da `Session`: entrega a ela o que chega pela fila (datagramas
+//!   da rede e o RTP local que o `RtpIntake` repassa), envia pela rede o que ela pede, repassa
+//!   os eventos e espera a fila até a hora que ela pediu (`Step::Idle`), nunca mais que 100 ms.
+//!
+//! A parada não depende da fila nem da biblioteca: `stop` levanta uma bandeira que o laço olha
+//! a cada volta, e o laço então fecha a sessão, envia o que ela tiver a enviar naquele momento
+//! e termina, sem esperar a biblioteca dar o fechamento por concluído.
+//!
+//! O SDP leva as credenciais do ICE: nada deste módulo o escreve em log ou erro, e
+//! `PendingPublisher` e `Publisher` não derivam `Debug`. O log diz só números e nomes de
+//! eventos.
+
+use std::io::ErrorKind;
+use std::net::{IpAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::Arc;
+use std::thread::{Builder, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::intake::{Msg, QUEUE};
+use crate::net::local_ip_for;
+use crate::session::{Session, Step};
+use crate::{PublishError, PublisherEvent, RtpIntake};
+
+/// Intervalo das estatísticas de `PublisherConfig::new`.
+const DEFAULT_STATS_INTERVAL: Duration = Duration::from_secs(10);
+/// Prazo de leitura do soquete de rede: limita quanto a parada espera a leitora notar a bandeira.
+const READ_TIMEOUT: Duration = Duration::from_millis(100);
+/// Espera máxima do laço na fila: a bandeira de parada é vista pelo menos com esta frequência.
+const MAX_WAIT: Duration = Duration::from_millis(100);
+/// Espera mínima do laço na fila, para não girar em falso quando a hora pedida já passou.
+const MIN_WAIT: Duration = Duration::from_millis(1);
+/// Buffer de leitura da rede: cabe qualquer datagrama UDP.
+const READ_BUF: usize = 65_535;
+
+/// Como a publicação se liga ao servidor de mídia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublisherConfig {
+    /// O IP do servidor de mídia. Serve para escolher a interface de rede local, a de onde se
+    /// chega a ele: o candidato da oferta é um soquete UDP nessa interface. Nenhum pacote vai
+    /// a esse IP por causa dele; o destino da mídia sai da resposta do servidor.
+    pub server_ip: IpAddr,
+    /// A cada quanto tempo sai um `PublisherEvent::Stats`. Zero desliga as estatísticas.
+    pub stats_interval: Duration,
+}
+
+impl PublisherConfig {
+    /// A configuração para o servidor em `server_ip`, com estatísticas a cada 10 s.
+    pub fn new(server_ip: IpAddr) -> Self {
+        PublisherConfig {
+            server_ip,
+            stats_interval: DEFAULT_STATS_INTERVAL,
+        }
+    }
+}
+
+/// Uma publicação com a oferta pronta, à espera da resposta do servidor.
+///
+/// Já guarda o soquete de rede aberto (o endereço dele é o candidato da oferta). Nenhuma thread
+/// roda ainda: soltar um `PendingPublisher` sem chamar `start` só fecha o soquete.
+pub struct PendingPublisher {
+    session: Session,
+    socket: UdpSocket,
+    offer: String,
+}
+
+impl PendingPublisher {
+    /// Abre o soquete de rede na interface por onde se chega a `config.server_ip` e monta a
+    /// oferta SDP.
+    ///
+    /// Erros: `NoRoute` se esta máquina não tem rota até o servidor; `Socket` se o soquete não
+    /// abre; `Offer` se a oferta não pode ser montada.
+    pub fn new(config: PublisherConfig) -> Result<PendingPublisher, PublishError> {
+        crate::ensure_crypto();
+        let ip = local_ip_for(config.server_ip)?;
+        let socket = UdpSocket::bind((ip, 0)).map_err(socket_error)?;
+        let local = socket.local_addr().map_err(socket_error)?;
+        let (session, offer) = Session::offer(local, config.stats_interval, Instant::now())?;
+        Ok(PendingPublisher {
+            session,
+            socket,
+            offer,
+        })
+    }
+
+    /// A oferta SDP, para quem chama enviar ao servidor (o corpo do POST do WHIP).
+    ///
+    /// Ela leva as credenciais do ICE e a impressão digital do certificado: não deve ir para
+    /// log nem para mensagem de erro.
+    pub fn offer_sdp(&self) -> &str {
+        &self.offer
+    }
+
+    /// Aplica a resposta SDP do servidor e começa a publicar o que chega a `intake`.
+    ///
+    /// Se a resposta é recusada, nada começa e o soquete de rede fecha. Se dá certo, o
+    /// `intake` passa a entregar a mídia a esta publicação, e só a ela: uma publicação anterior
+    /// no mesmo `intake` deixa de receber mídia a partir daqui (é assim que se reconecta sem
+    /// mexer no codificador).
+    ///
+    /// Erros: `AnswerRejected` se a resposta não pode ser lida ou aplicada; `NoH264` ou `NoOpus`
+    /// se o servidor não aceitou o codec; `Socket` se o soquete ou as threads não puderam ser
+    /// preparados (nesse caso nenhuma thread fica rodando e o soquete fecha).
+    pub fn start(self, answer_sdp: &str, intake: &RtpIntake) -> Result<Publisher, PublishError> {
+        let PendingPublisher {
+            mut session,
+            socket,
+            ..
+        } = self;
+        session.accept_answer(answer_sdp)?;
+        socket
+            .set_read_timeout(Some(READ_TIMEOUT))
+            .map_err(socket_error)?;
+        let socket = Arc::new(socket);
+        let payload_types = (session.video_pt(), session.audio_pt());
+
+        let (queue, inbox) = sync_channel(QUEUE);
+        let (events_tx, events) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let drops = intake.queue_drops();
+        let driver = Driver {
+            session,
+            socket: socket.clone(),
+            inbox,
+            events: events_tx,
+            stop: stop.clone(),
+            drops_seen: drops.load(Ordering::Relaxed),
+            drops,
+        };
+        let main = Builder::new()
+            .name("live-publish-loop".to_string())
+            .spawn(move || driver.run())
+            .map_err(socket_error)?;
+        let mut publisher = Publisher {
+            events,
+            wake: queue.clone(),
+            stop: stop.clone(),
+            threads: vec![main],
+        };
+
+        let reader = NetReader {
+            socket,
+            queue: queue.clone(),
+            stop,
+        };
+        // Se esta falhar, o `drop` de `publisher` para e junta o laço, e o soquete fecha.
+        let net = Builder::new()
+            .name("live-publish-net".to_string())
+            .spawn(move || reader.run())
+            .map_err(socket_error)?;
+        publisher.threads.push(net);
+
+        // Por último: até aqui uma falha não tira a mídia de uma publicação anterior.
+        intake.attach(queue);
+        if let (Some(video), Some(audio)) = payload_types {
+            log::info!("publicador: iniciado, vídeo pt {video}, áudio pt {audio}");
+        }
+        Ok(publisher)
+    }
+}
+
+/// Uma publicação em andamento: duas threads levam ao servidor o RTP que chega ao `RtpIntake`.
+///
+/// O que acontece com ela chega por `events`. Dois fatos para quem monta prazos em cima disso:
+///
+/// - Enquanto a conexão não se completa, nenhum evento sai. Quem chama precisa de um prazo
+///   próprio entre `start` e o primeiro `Connected`; esta crate não tem nenhum, de propósito.
+/// - Uma rede que fica muda só é relatada como `Disconnected` depois de cerca de 20 s, e a
+///   conexão só volta sozinha (com um novo `Connected`) se o servidor continuar sondando o
+///   caminho. Senão, quem chama abre uma nova sessão (`PendingPublisher::new` e `start`) no
+///   mesmo `RtpIntake`.
+///
+/// Depois de um `Failed` a publicação acabou: nada mais é enviado nem relatado. `stop` (ou
+/// soltar o `Publisher`) continua necessário para liberar as threads e o soquete, e volta logo.
+pub struct Publisher {
+    events: Receiver<PublisherEvent>,
+    /// Para acordar o laço na parada; a parada não depende dele (ver `shutdown`).
+    wake: SyncSender<Msg>,
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Publisher {
+    /// Os eventos da publicação, na ordem em que aconteceram: `Connected`, `Disconnected`,
+    /// `Failed` e, a cada `stats_interval`, `Stats`.
+    pub fn events(&self) -> &Receiver<PublisherEvent> {
+        &self.events
+    }
+
+    /// Encerra a publicação: avisa o servidor se a conexão estava de pé, espera as duas
+    /// threads e fecha o soquete de rede. Volta em pouco tempo (por volta de 100 ms) mesmo
+    /// sem rede. Soltar o `Publisher` sem chamar `stop` faz o mesmo.
+    ///
+    /// A mídia que chegar ao `RtpIntake` depois disso é descartada, até outra publicação
+    /// começar nele.
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Só para acordar o laço mais cedo. Com a fila cheia de mídia o envio falha, e a
+        // bandeira basta: o laço a olha a cada volta.
+        let _ = self.wake.try_send(Msg::Stop);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn socket_error(e: std::io::Error) -> PublishError {
+    PublishError::Socket(e.kind())
+}
+
+/// O que a thread `live-publish-loop` possui.
+struct Driver {
+    session: Session,
+    socket: Arc<UdpSocket>,
+    /// A fila da sessão. Quando o laço acaba ela fecha, e o `RtpIntake` passa a descartar sem
+    /// contar.
+    inbox: Receiver<Msg>,
+    events: Sender<PublisherEvent>,
+    stop: Arc<AtomicBool>,
+    /// O contador de pacotes que a fila cheia recusou (`RtpIntake::queue_drops`) e o valor
+    /// dele na última olhada.
+    drops: Arc<AtomicU64>,
+    drops_seen: u64,
+}
+
+impl Driver {
+    fn run(mut self) {
+        loop {
+            let until = self.drive();
+            // A sessão acabou sozinha (depois de um `Failed`).
+            if self.session.is_finished() {
+                break;
+            }
+            if self.stop.load(Ordering::Acquire) {
+                self.close();
+                break;
+            }
+            let wait = until
+                .saturating_duration_since(Instant::now())
+                .clamp(MIN_WAIT, MAX_WAIT);
+            match self.inbox.recv_timeout(wait) {
+                Ok(Msg::Net(from, data)) => self.session.handle_net(Instant::now(), from, &data),
+                Ok(Msg::Rtp(track, packet)) => {
+                    self.session.push_rtp(Instant::now(), track, &packet)
+                }
+                Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                    self.close();
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            self.count_queue_drops();
+        }
+        self.count_queue_drops();
+        let totals = self.session.stats();
+        log::info!(
+            "publicador: encerrado; vídeo {} pacotes, áudio {} pacotes, {} bytes, \
+             {} descartados, {} pedidos de quadro-chave",
+            totals.video_packets,
+            totals.audio_packets,
+            totals.bytes,
+            totals.dropped,
+            totals.keyframe_requests
+        );
+    }
+
+    /// Pede passos à sessão até vir `Idle`: envia cada `Transmit` (um erro de envio é
+    /// ignorado: a biblioteca trata a perda como qualquer perda de rede) e repassa cada evento.
+    /// Devolve a hora que a sessão pediu.
+    fn drive(&mut self) -> Instant {
+        loop {
+            match self.session.poll(Instant::now()) {
+                Step::Transmit { to, data } => {
+                    let _ = self.socket.send_to(&data, to);
+                }
+                Step::Event(event) => self.report(event),
+                Step::Idle { until } => return until,
+            }
+        }
+    }
+
+    /// Fecha a sessão e envia o que ela tiver a enviar agora (o aviso de fechamento, se havia
+    /// conexão). Não espera `is_finished`: isso pode depender da rede.
+    fn close(&mut self) {
+        self.session.close();
+        self.drive();
+    }
+
+    fn report(&self, event: PublisherEvent) {
+        match &event {
+            PublisherEvent::Connected => log::info!("publicador: conectado"),
+            PublisherEvent::Disconnected => log::warn!("publicador: desconectado"),
+            PublisherEvent::Failed(reason) => log::warn!("publicador: falhou ({reason:?})"),
+            PublisherEvent::Stats(_) => {}
+        }
+        // Um envio que falha (ninguém mais lê os eventos) é ignorado.
+        let _ = self.events.send(event);
+    }
+
+    /// Soma ao `dropped` da sessão o que a fila cheia recusou desde a última olhada.
+    fn count_queue_drops(&mut self) {
+        let total = self.drops.load(Ordering::Relaxed);
+        let new = total.saturating_sub(self.drops_seen);
+        if new > 0 {
+            self.session.note_dropped(new);
+            self.drops_seen = total;
+        }
+    }
+}
+
+/// O que a thread `live-publish-net` possui.
+struct NetReader {
+    socket: Arc<UdpSocket>,
+    queue: SyncSender<Msg>,
+    stop: Arc<AtomicBool>,
+}
+
+impl NetReader {
+    fn run(self) {
+        let mut buf = vec![0u8; READ_BUF];
+        while !self.stop.load(Ordering::Acquire) {
+            let (len, from) = match self.socket.recv_from(&mut buf) {
+                Ok(read) => read,
+                // Tempo esgotado (WouldBlock no Unix, TimedOut no Windows) é o caso ocioso.
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue
+                }
+                // Qualquer outro erro de leitura não encerra a leitora: no Windows, um envio
+                // anterior a um candidato morto faz a leitura seguinte falhar com "conexão
+                // reiniciada".
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+            };
+            // Envio que espera vaga: um datagrama da rede (STUN, DTLS) não é descartado por
+            // haver mídia na fila. A espera não prende a parada, porque o laço, ao terminar,
+            // fecha a fila; e com a fila fechada a leitora termina, já que ninguém mais lê.
+            if self
+                .queue
+                .send(Msg::Net(from, buf[..len].to_vec()))
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, Once};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    use super::{PendingPublisher, Publisher, PublisherConfig};
+    use crate::testkit::{rtp_packet, LivePeer, Peer, Received, CEILING};
+    use crate::{PublishStats, PublisherEvent, RtpIntake, Track};
+
+    /// Primeiro byte do payload de vídeo do FFmpeg de mentira (um NAL IDR de H.264).
+    const VIDEO_TAG: u8 = 0x65;
+    /// Primeiro byte do payload de som do FFmpeg de mentira (um TOC de Opus).
+    const AUDIO_TAG: u8 = 0xfc;
+    /// A sequência de 16 bits do pacote de contador 0, nas duas trilhas: dá a volta logo.
+    const FIRST_SEQUENCE: u16 = 65530;
+    /// A pausa do FFmpeg de mentira entre um par de pacotes (vídeo e som) e o seguinte.
+    const PAUSE: Duration = Duration::from_millis(2);
+
+    fn config() -> PublisherConfig {
+        PublisherConfig {
+            server_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            stats_interval: Duration::from_millis(200),
+        }
+    }
+
+    /// O pacote de número `counter` de uma trilha, como o FFmpeg de mentira o envia: tipo 96
+    /// (vídeo) ou 97 (som), e um payload com a marca da trilha e o contador em 4 bytes.
+    fn media(track: Track, counter: u32) -> Vec<u8> {
+        let (pt, tag, ticks) = match track {
+            Track::Video => (96, VIDEO_TAG, 3000),
+            Track::Audio => (97, AUDIO_TAG, 960),
+        };
+        let sequence = FIRST_SEQUENCE.wrapping_add(counter as u16);
+        let mut payload = vec![tag];
+        payload.extend_from_slice(&counter.to_be_bytes());
+        let timestamp = counter.wrapping_mul(ticks);
+        rtp_packet(pt, track == Track::Video, sequence, timestamp, &payload)
+    }
+
+    /// O contador de um pacote recebido, se ele é da trilha marcada com `tag`.
+    fn counter(received: &Received, tag: u8) -> Option<u32> {
+        match received.payload.as_slice() {
+            [t, a, b, c, d] if *t == tag => Some(u32::from_be_bytes([*a, *b, *c, *d])),
+            _ => None,
+        }
+    }
+
+    /// Os pacotes recebidos da trilha `tag`, com o contador de cada um, na ordem de chegada.
+    fn track(received: &[Received], tag: u8) -> Vec<(&Received, u32)> {
+        received
+            .iter()
+            .filter_map(|r| counter(r, tag).map(|c| (r, c)))
+            .collect()
+    }
+
+    fn count(received: &[Received], tag: u8) -> usize {
+        track(received, tag).len()
+    }
+
+    /// O FFmpeg de mentira: uma thread que manda às portas do `RtpIntake` um pacote de vídeo e
+    /// um de som por volta, com `pause` entre as voltas (`None`: sem pausa nenhuma), até sair de
+    /// escopo.
+    struct FakeEncoder {
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl FakeEncoder {
+        fn start(intake: &RtpIntake, pause: Option<Duration>) -> FakeEncoder {
+            let video = SocketAddr::from((Ipv4Addr::LOCALHOST, intake.video_port()));
+            let audio = SocketAddr::from((Ipv4Addr::LOCALHOST, intake.audio_port()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread = {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                    let mut counter = 0u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = socket.send_to(&media(Track::Video, counter), video);
+                        let _ = socket.send_to(&media(Track::Audio, counter), audio);
+                        counter = counter.wrapping_add(1);
+                        if let Some(pause) = pause {
+                            std::thread::sleep(pause);
+                        }
+                    }
+                })
+            };
+            FakeEncoder {
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for FakeEncoder {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Espera, com teto `CEILING`, o primeiro evento que satisfaça `wanted`; os anteriores são
+    /// descartados.
+    fn wait_event(
+        publisher: &Publisher,
+        wanted: impl Fn(&PublisherEvent) -> bool,
+    ) -> PublisherEvent {
+        let deadline = Instant::now() + CEILING;
+        let mut seen = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match publisher.events().recv_timeout(left) {
+                Ok(event) if wanted(&event) => return event,
+                Ok(event) => seen.push(event),
+                Err(e) => panic!("o evento esperado não chegou ({e}); vistos: {seen:?}"),
+            }
+        }
+    }
+
+    fn wait_connected(publisher: &Publisher) {
+        wait_event(publisher, |e| *e == PublisherEvent::Connected);
+    }
+
+    /// `new`, a resposta de um `Peer` com soquete (passada por `edit`), o `Peer` rodando e
+    /// `start` no `intake`.
+    fn publish(intake: &RtpIntake, edit: impl FnOnce(String) -> String) -> (Publisher, LivePeer) {
+        let pending = PendingPublisher::new(config()).unwrap();
+        let mut peer = Peer::on_socket();
+        let answer = edit(peer.answer(pending.offer_sdp()));
+        let peer = peer.serve();
+        let publisher = pending.start(&answer, intake).unwrap();
+        (publisher, peer)
+    }
+
+    /// Uma porta UDP de 127.0.0.1 que foi ligada e solta: ninguém a escuta.
+    fn dead_port() -> u16 {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.local_addr().unwrap().port()
+    }
+
+    /// Uma linha de candidato para uma porta morta, com prioridade maior que a dos candidatos
+    /// que o `str0m` escreve (2130706175 na prova).
+    fn dead_candidate() -> String {
+        format!(
+            "a=candidate:9 1 udp 2130706431 127.0.0.1 {} typ host",
+            dead_port()
+        )
+    }
+
+    /// A resposta com `line` antes de cada bloco de linhas `a=candidate`; com `keep` falso, os
+    /// candidatos do `Peer` saem e `line` fica sendo o único.
+    fn with_candidate(answer: &str, line: &str, keep: bool) -> String {
+        let mut out = String::new();
+        let mut in_block = false;
+        for l in answer.lines().map(str::trim_end) {
+            let candidate = l.starts_with("a=candidate");
+            if candidate && !in_block {
+                out.push_str(line);
+                out.push_str("\r\n");
+            }
+            in_block = candidate;
+            if !candidate || keep {
+                out.push_str(l);
+                out.push_str("\r\n");
+            }
+        }
+        assert!(out.contains(line), "a resposta não tem linha a=candidate");
+        out
+    }
+
+    /// O endereço do candidato da oferta (`... <ip> <porta> typ host`).
+    fn offer_candidate(offer: &str) -> SocketAddr {
+        let line = offer
+            .lines()
+            .find(|l| l.starts_with("a=candidate"))
+            .unwrap();
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        SocketAddr::new(fields[4].parse().unwrap(), fields[5].parse().unwrap())
+    }
+
+    #[test]
+    fn publisher_types_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Publisher>();
+        assert_send::<PendingPublisher>();
+    }
+
+    #[test]
+    fn publishes_to_a_peer_over_loopback() {
+        let intake = RtpIntake::bind().unwrap();
+        let (publisher, peer) = publish(&intake, |answer| answer);
+        let _encoder = FakeEncoder::start(&intake, Some(PAUSE));
+
+        wait_connected(&publisher);
+        assert!(
+            peer.wait_for(|r| count(r, VIDEO_TAG) >= 100 && count(r, AUDIO_TAG) >= 100),
+            "recebido: {} de vídeo, {} de som",
+            peer.received(|r| count(r, VIDEO_TAG)),
+            peer.received(|r| count(r, AUDIO_TAG))
+        );
+        publisher.stop();
+
+        peer.received(|received| {
+            let videos = track(received, VIDEO_TAG);
+            let audios = track(received, AUDIO_TAG);
+            assert_eq!(videos.len() + audios.len(), received.len());
+            for (packets, sent_pt) in [(&videos, 96), (&audios, 97)] {
+                let pt = packets[0].0.pt;
+                assert_ne!(pt, sent_pt);
+                for (r, c) in packets {
+                    assert_eq!(r.pt, pt);
+                    assert_eq!(r.sequence, FIRST_SEQUENCE.wrapping_add(*c as u16));
+                }
+                assert!(
+                    packets.windows(2).all(|w| w[0].1 < w[1].1),
+                    "contadores fora de ordem no tipo {pt}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn connects_while_rtp_is_already_flowing() {
+        let intake = RtpIntake::bind().unwrap();
+        let _encoder = FakeEncoder::start(&intake, None);
+        let (publisher, _peer) = publish(&intake, |answer| answer);
+
+        wait_connected(&publisher);
+        wait_event(
+            &publisher,
+            |e| matches!(e, PublisherEvent::Stats(s) if s.dropped > 0 && s.video_packets > 0),
+        );
+        publisher.stop();
+    }
+
+    #[test]
+    fn survives_a_dead_remote_candidate() {
+        let intake = RtpIntake::bind().unwrap();
+        let dead = dead_candidate();
+        let (publisher, peer) = publish(&intake, |answer| with_candidate(&answer, &dead, true));
+        let _encoder = FakeEncoder::start(&intake, Some(PAUSE));
+
+        wait_connected(&publisher);
+        assert!(peer.wait_for(|r| count(r, VIDEO_TAG) >= 20 && count(r, AUDIO_TAG) >= 20));
+        publisher.stop();
+    }
+
+    #[test]
+    fn second_publisher_takes_over_the_same_ports() {
+        let intake = RtpIntake::bind().unwrap();
+        let ports = (intake.video_port(), intake.audio_port());
+        let _encoder = FakeEncoder::start(&intake, Some(PAUSE));
+
+        let (first, first_peer) = publish(&intake, |answer| answer);
+        wait_connected(&first);
+        assert!(first_peer.wait_for(|r| count(r, VIDEO_TAG) >= 20 && count(r, AUDIO_TAG) >= 20));
+
+        let pending = PendingPublisher::new(config()).unwrap();
+        let mut second_peer = Peer::on_socket();
+        let answer = second_peer.answer(pending.offer_sdp());
+        let second_peer = second_peer.serve();
+        // O último contador de cada trilha que o primeiro viu antes da troca.
+        let last = |tag| first_peer.received(|r| track(r, tag).iter().map(|(_, c)| *c).max());
+        let (last_video, last_audio) = (last(VIDEO_TAG).unwrap(), last(AUDIO_TAG).unwrap());
+        let second = pending.start(&answer, &intake).unwrap();
+
+        wait_connected(&second);
+        assert!(second_peer.wait_for(|r| count(r, VIDEO_TAG) >= 20 && count(r, AUDIO_TAG) >= 20));
+        second_peer.received(|received| {
+            for (tag, last) in [(VIDEO_TAG, last_video), (AUDIO_TAG, last_audio)] {
+                let first_seen = track(received, tag).iter().map(|(_, c)| *c).min();
+                assert!(first_seen.unwrap() > last, "{first_seen:?} <= {last}");
+            }
+        });
+
+        first.stop();
+        let before = second_peer.received(|r| r.len());
+        assert!(second_peer.wait_for(|r| r.len() >= before + 20));
+        assert_eq!((intake.video_port(), intake.audio_port()), ports);
+        second.stop();
+    }
+
+    #[test]
+    fn stop_before_connect_returns_fast_and_frees_ports() {
+        let intake = RtpIntake::bind().unwrap();
+        let pending = PendingPublisher::new(config()).unwrap();
+        let candidate = offer_candidate(pending.offer_sdp());
+        let mut peer = Peer::new(Instant::now());
+        let answer = with_candidate(&peer.answer(pending.offer_sdp()), &dead_candidate(), false);
+        let publisher = pending.start(&answer, &intake).unwrap();
+
+        let stopping = Instant::now();
+        publisher.stop();
+        assert!(
+            stopping.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            stopping.elapsed()
+        );
+
+        let freeing = Instant::now();
+        loop {
+            match UdpSocket::bind(candidate) {
+                Ok(_) => break,
+                Err(e) => assert!(freeing.elapsed() < Duration::from_secs(1), "{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn stop_tells_a_connected_peer() {
+        let intake = RtpIntake::bind().unwrap();
+        let (publisher, peer) = publish(&intake, |answer| answer);
+        wait_connected(&publisher);
+
+        publisher.stop();
+        assert!(peer.wait_closed(), "o Peer não viu o fechamento");
+    }
+
+    #[test]
+    fn queue_drops_since_start_are_counted() {
+        let intake = RtpIntake::bind().unwrap();
+        // Descartes de antes do `start` (de uma sessão anterior) não são desta publicação.
+        let drops = intake.queue_drops();
+        drops.fetch_add(1000, Ordering::Relaxed);
+        let (publisher, _peer) = publish(&intake, |answer| answer);
+        wait_connected(&publisher);
+
+        // Sem mídia, a sessão não descarta nada: todo `dropped` vem da fila cheia.
+        drops.fetch_add(7, Ordering::Relaxed);
+        let stats = wait_event(
+            &publisher,
+            |e| matches!(e, PublisherEvent::Stats(s) if s.dropped > 0),
+        );
+        publisher.stop();
+        assert!(
+            matches!(stats, PublisherEvent::Stats(s) if s.dropped == 7),
+            "{stats:?}"
+        );
+    }
+
+    #[test]
+    fn stats_arrive_while_connected() {
+        let intake = RtpIntake::bind().unwrap();
+        let (publisher, peer) = publish(&intake, |answer| answer);
+        let _encoder = FakeEncoder::start(&intake, Some(PAUSE));
+
+        wait_connected(&publisher);
+        assert!(peer.wait_for(|r| count(r, VIDEO_TAG) >= 1));
+        // O que saiu antes da mídia chegar ao `Peer` fica de fora: um `Stats` do intervalo em
+        // que ainda não havia mídia teria `kbps` zero por direito.
+        for _ in publisher.events().try_iter() {}
+
+        let flowing = Instant::now();
+        let mut stats: Vec<(Duration, PublishStats)> = Vec::new();
+        while stats.len() < 2 || flowing.elapsed() < Duration::from_secs(1) {
+            if let PublisherEvent::Stats(s) =
+                wait_event(&publisher, |e| matches!(e, PublisherEvent::Stats(_)))
+            {
+                stats.push((flowing.elapsed(), s));
+            }
+        }
+        publisher.stop();
+
+        assert!(
+            stats
+                .windows(2)
+                .all(|w| w[0].1.video_packets < w[1].1.video_packets),
+            "{stats:?}"
+        );
+        assert!(stats.iter().all(|(_, s)| s.kbps > 0), "{stats:?}");
+    }
+
+    /// Um registro de log guardado: alvo, nível e texto.
+    struct Captured {
+        target: String,
+        level: log::Level,
+        text: String,
+    }
+
+    /// O `log::Log` do teste de segredos: guarda cada registro de qualquer teste do binário.
+    struct Capture {
+        records: Mutex<Vec<Captured>>,
+    }
+
+    impl Capture {
+        fn records(&self) -> std::sync::MutexGuard<'_, Vec<Captured>> {
+            self.records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+    }
+
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            let captured = Captured {
+                target: record.target().to_owned(),
+                level: record.level(),
+                text: record.args().to_string(),
+            };
+            self.records().push(captured);
+        }
+
+        fn flush(&self) {}
+    }
+
+    static CAPTURE: Capture = Capture {
+        records: Mutex::new(Vec::new()),
+    };
+
+    /// Instala o `Capture` como logger do processo, uma vez por binário de teste.
+    fn capture_logs() {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            log::set_logger(&CAPTURE).unwrap();
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+    }
+
+    /// O valor da linha `a=ice-pwd:` de um SDP.
+    fn ice_pwd(sdp: &str) -> String {
+        sdp.lines()
+            .find_map(|l| l.trim_end().strip_prefix("a=ice-pwd:"))
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn nothing_logged_carries_sdp_secrets() {
+        capture_logs();
+        let intake = RtpIntake::bind().unwrap();
+        let pending = PendingPublisher::new(config()).unwrap();
+        let mut peer = Peer::on_socket();
+        let answer = peer.answer(pending.offer_sdp());
+        let passwords = [ice_pwd(pending.offer_sdp()), ice_pwd(&answer)];
+        let peer = peer.serve();
+        let publisher = pending.start(&answer, &intake).unwrap();
+        let _encoder = FakeEncoder::start(&intake, Some(PAUSE));
+
+        wait_connected(&publisher);
+        assert!(peer.wait_for(|r| count(r, VIDEO_TAG) >= 20));
+        publisher.stop();
+
+        let records = CAPTURE.records();
+        // A ponte tracing -> log tem de estar viva: sem registro do str0m, o teste é cego.
+        assert!(
+            records.iter().any(|r| r.target.starts_with("str0m")),
+            "nenhum registro do str0m chegou ao log"
+        );
+        assert!(records
+            .iter()
+            .any(|r| r.target.starts_with("live_publish::publisher")));
+        let words = ["ice-pwd", "ice-ufrag", "fingerprint"];
+        for r in records.iter() {
+            let ours = r.target.starts_with("live_publish");
+            if !(ours || r.level <= log::Level::Info) {
+                continue;
+            }
+            for word in words {
+                assert!(
+                    !r.text.contains(word),
+                    "{} {}: contém {word}",
+                    r.level,
+                    r.target
+                );
+            }
+            for (side, password) in ["oferta", "resposta"].iter().zip(&passwords) {
+                assert!(
+                    !r.text.contains(password.as_str()),
+                    "{} {}: contém o ice-pwd da {side}",
+                    r.level,
+                    r.target
+                );
+            }
+        }
+    }
+}
