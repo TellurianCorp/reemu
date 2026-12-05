@@ -17,11 +17,13 @@
 
 use std::time::Duration;
 
+mod audio;
 mod fit;
 mod frame;
 mod pacer;
 mod tap;
 
+pub use audio::{audio_pair, AudioCounters, AudioInput, AudioPacer};
 pub use fit::{blit_fit, fit_frame, fit_rect, Rect};
 pub use frame::CapturedFrame;
 pub use pacer::{average_into, PacerCounters, VideoPacer};
