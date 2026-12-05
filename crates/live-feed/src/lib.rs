@@ -19,9 +19,11 @@ use std::time::Duration;
 
 mod fit;
 mod frame;
+mod pacer;
 
 pub use fit::{blit_fit, fit_frame, fit_rect, Rect};
 pub use frame::CapturedFrame;
+pub use pacer::{average_into, PacerCounters, VideoPacer};
 
 /// Taxa do som que segue para o FFmpeg, em Hz.
 pub const AUDIO_RATE: u32 = 48_000;
