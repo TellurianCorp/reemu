@@ -468,13 +468,18 @@ impl Session {
         self.emit(PublisherEvent::Stats(self.totals));
     }
 
-    /// O `Timeout` da biblioteca ou a hora do próximo `Stats`, o que vier antes.
+    /// O `Timeout` da biblioteca ou a hora do próximo `Stats`, o que vier antes. Um intervalo
+    /// tão grande que a hora do próximo `Stats` não cabe no relógio quer dizer que ele nunca sai.
     fn idle_until(&self) -> Instant {
-        match self.stats_since {
-            Some(since) if !(self.failed || self.closing || self.stats_interval.is_zero()) => {
-                self.wake_at.min(since + self.stats_interval)
-            }
-            _ => self.wake_at,
+        if self.failed || self.closing || self.stats_interval.is_zero() {
+            return self.wake_at;
+        }
+        match self
+            .stats_since
+            .and_then(|since| since.checked_add(self.stats_interval))
+        {
+            Some(due) => self.wake_at.min(due),
+            None => self.wake_at,
         }
     }
 }
@@ -882,6 +887,79 @@ mod tests {
             "{stats:?}"
         );
         assert_eq!(link.session.stats().video_packets, pushed);
+    }
+
+    fn stats_events(link: &Link) -> Vec<PublishStats> {
+        link.events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                PublisherEvent::Stats(s) => Some(*s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_interval_too_large_for_the_clock_means_no_stats() {
+        let mut link = Link::new(Duration::MAX);
+        link.connect();
+        link.run(400);
+
+        assert!(stats_events(&link).is_empty());
+        assert!(link.last_idle.is_some_and(|until| until > link.now));
+    }
+
+    #[test]
+    fn idle_never_waits_past_the_next_stats() {
+        // Um intervalo menor que o passo: a hora de acordar da biblioteca quase sempre fica
+        // depois do próximo `Stats`, e só o `Stats` pode trazer o `until` para antes dela.
+        let interval = Duration::from_millis(1);
+        let mut link = Link::new(interval);
+        for _ in 0..400 {
+            link.step();
+            let due = link.session.stats_since.unwrap() + interval;
+            let until = link.last_idle.unwrap();
+            assert!(until <= due, "passo {}: Idle além do Stats", link.steps);
+        }
+        assert_eq!(link.count(&PublisherEvent::Connected), 1);
+        // Um por passo, menos o primeiro, que abre o intervalo.
+        assert_eq!(stats_events(&link).len(), 399);
+    }
+
+    #[test]
+    fn stats_polled_off_the_grid_use_the_time_that_really_passed() {
+        let mut link = Link::new(SECOND);
+        link.connect();
+        // Até um `Stats`: o intervalo seguinte começa na hora do passo em que ele saiu.
+        let before = stats_events(&link).len();
+        let limit = link.steps + 400;
+        while stats_events(&link).len() == before && link.steps < limit {
+            link.step();
+        }
+        assert_eq!(stats_events(&link).len(), before + 1);
+        let since = link.session.stats_since.unwrap();
+        assert_eq!(since, link.now);
+
+        let sent = link.session.stats().video_packets;
+        for i in 0..15u16 {
+            let packet = rtp_packet(96, true, i, 3000 * u32::from(i), &[0x65; 1000]);
+            link.push(Track::Video, &packet);
+        }
+        assert_eq!(link.session.stats().video_packets, sent + 15);
+
+        // Ninguém chamou `poll` em 1 s: o `Stats` sai no `poll` de 1,5 s, fora da grade.
+        let at = since + SECOND + SECOND / 2;
+        let mut stats = Vec::new();
+        loop {
+            match link.session.poll(at) {
+                Step::Event(PublisherEvent::Stats(s)) => stats.push(s),
+                Step::Idle { .. } => break,
+                _ => {}
+            }
+        }
+        // 15 × 1000 bytes × 8 em 1,5 s = 80 kbit/s; contado sobre o intervalo nominal seria 120.
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].kbps, 80);
     }
 
     #[test]

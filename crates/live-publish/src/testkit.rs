@@ -349,6 +349,8 @@ pub(crate) struct Link {
     pub(crate) sent: usize,
     /// Quantos datagramas do `Peer` foram entregues à sessão.
     pub(crate) delivered: usize,
+    /// O `until` do `Idle` com que a sessão fechou o último passo.
+    pub(crate) last_idle: Option<Instant>,
 }
 
 impl Link {
@@ -379,6 +381,7 @@ impl Link {
             up: true,
             sent: 0,
             delivered: 0,
+            last_idle: None,
         };
         (link, answer)
     }
@@ -399,6 +402,7 @@ impl Link {
             up: true,
             sent: 0,
             delivered: 0,
+            last_idle: None,
         }
     }
 
@@ -411,7 +415,10 @@ impl Link {
             match self.session.poll(self.now) {
                 Step::Transmit { to, data } => ours.push((to, data)),
                 Step::Event(e) => self.events.push((self.steps, e)),
-                Step::Idle { .. } => break,
+                Step::Idle { until } => {
+                    self.last_idle = Some(until);
+                    break;
+                }
             }
         }
         self.peer.tick(self.now);
