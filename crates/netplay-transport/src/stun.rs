@@ -12,6 +12,7 @@ use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
 use sha1::Sha1;
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 use tokio::time::{timeout, Instant};
 
 /// Cookie mágico fixo do STUN (RFC 5389 seção 6).
@@ -491,7 +492,10 @@ pub fn parse_mapped_address(response: &[u8], txid: TransactionId) -> Result<Sock
     xor.or(simples).ok_or(StunError::NoMappedAddress)
 }
 
-/// Pergunta a `server` qual é o endereço público de `socket`.
+/// Pergunta a `server` qual é o endereço público de `socket`, lendo a resposta do próprio socket.
+///
+/// Só serve quando esta chamada é a única leitora do socket: o que chegar de outra origem é
+/// descartado. Com outro leitor no mesmo socket, use [`reflexive_address_with_inbox`].
 ///
 /// Reenvia o mesmo pedido a cada 500 ms fixos até o `timeout_total`. O intervalo não dobra como o
 /// RTO da RFC 5389 (seção 7.2.1): a janela de levantar candidatos é de no máximo 2 s, e nela o
@@ -507,11 +511,36 @@ pub async fn reflexive_address(
     server: SocketAddr,
     timeout_total: Duration,
 ) -> Result<SocketAddr, StunError> {
+    binding(socket, Inbound::Socket, server, timeout_total).await
+}
+
+/// Como [`reflexive_address`], mas a resposta chega pela caixa de entrada `inbox`, e o socket só
+/// envia.
+///
+/// Quem é dono do socket põe em `inbox` os datagramas STUN que vieram de `server`; os que não forem
+/// a resposta deste pedido são descartados. A caixa fechada encerra a espera com `Io`.
+pub async fn reflexive_address_with_inbox(
+    socket: &UdpSocket,
+    inbox: &mut mpsc::Receiver<Vec<u8>>,
+    server: SocketAddr,
+    timeout_total: Duration,
+) -> Result<SocketAddr, StunError> {
+    binding(socket, Inbound::Inbox(inbox), server, timeout_total).await
+}
+
+/// O Binding de [`reflexive_address`], com a resposta vinda de `inbound`.
+async fn binding(
+    socket: &UdpSocket,
+    inbound: Inbound<'_>,
+    server: SocketAddr,
+    timeout_total: Duration,
+) -> Result<SocketAddr, StunError> {
     let txid = new_transaction_id()?;
     let pedido = binding_request(txid);
     let limite = Instant::now() + timeout_total;
     exchange(
         socket,
+        inbound,
         server,
         &pedido,
         limite,
@@ -524,15 +553,62 @@ pub async fn reflexive_address(
     .await?
 }
 
+/// De onde chegam as respostas de uma transação. O envio é sempre pelo socket.
+pub(crate) enum Inbound<'a> {
+    /// O próprio socket, quando a transação é a única leitora dele.
+    Socket,
+    /// A caixa de entrada que o dono do socket alimenta com o STUN vindo do servidor.
+    Inbox(&'a mut mpsc::Receiver<Vec<u8>>),
+}
+
+/// O que uma espera na fonte trouxe.
+enum Arrival {
+    /// A rodada acabou sem nada.
+    RoundOver,
+    /// Algo que não é deste servidor, ou um erro de recepção que não fala desta troca.
+    Skip,
+    /// Datagrama de `server` nos primeiros bytes do buffer.
+    InBuffer(usize),
+    /// Datagrama entregue pela caixa de entrada.
+    Owned(Vec<u8>),
+}
+
+impl Inbound<'_> {
+    /// Espera o próximo datagrama por até `espera`.
+    async fn receive(
+        &mut self,
+        socket: &UdpSocket,
+        server: SocketAddr,
+        buf: &mut [u8],
+        espera: Duration,
+    ) -> Result<Arrival, StunError> {
+        match self {
+            Inbound::Socket => match timeout(espera, socket.recv_from(buf)).await {
+                Err(_) => Ok(Arrival::RoundOver),
+                Ok(Err(e)) if is_stale_receive_error(&e) => Ok(Arrival::Skip),
+                Ok(Err(e)) => Err(StunError::Io(e.to_string())),
+                Ok(Ok((_, origem))) if origem != server => Ok(Arrival::Skip),
+                Ok(Ok((n, _))) => Ok(Arrival::InBuffer(n)),
+            },
+            Inbound::Inbox(caixa) => match timeout(espera, caixa.recv()).await {
+                Err(_) => Ok(Arrival::RoundOver),
+                Ok(None) => Err(StunError::Io("caixa de entrada fechada".to_owned())),
+                Ok(Some(datagrama)) => Ok(Arrival::Owned(datagrama)),
+            },
+        }
+    }
+}
+
 /// Uma transação STUN sobre UDP: envia `request` a `server` e reenvia a cada 500 ms até `accept`
 /// aceitar um datagrama ou `deadline` passar.
 ///
-/// `accept` vê cada datagrama que chega de `server` e devolve `None` para ignorá-lo e seguir
-/// esperando. Datagramas de outra origem são descartados sem passar por ele, assim como os erros
-/// de recepção de `is_stale_receive_error`. Só sai erro `Io` (no envio, ou outro erro na
-/// recepção) ou `Timeout`.
+/// `accept` vê cada datagrama de `server` que a fonte entrega e devolve `None` para ignorá-lo e
+/// seguir esperando. Lendo o socket, datagramas de outra origem são descartados sem passar por ele,
+/// assim como os erros de recepção de `is_stale_receive_error`. Só sai erro `Io` (no envio, em
+/// outro erro de recepção ou com a caixa de entrada fechada) ou `Timeout`.
 pub(crate) async fn exchange<R>(
     socket: &UdpSocket,
+    mut inbound: Inbound<'_>,
     server: SocketAddr,
     request: &[u8],
     deadline: Instant,
@@ -547,18 +623,19 @@ pub(crate) async fn exchange<R>(
         let rodada = (Instant::now() + RETRANSMIT).min(deadline);
         loop {
             let restante = rodada.saturating_duration_since(Instant::now());
-            match timeout(restante, socket.recv_from(&mut buf)).await {
-                Err(_) => break,
-                Ok(Err(e)) if is_stale_receive_error(&e) => continue,
-                Ok(Err(e)) => return Err(StunError::Io(e.to_string())),
-                Ok(Ok((n, origem))) => {
-                    if origem != server {
-                        continue;
-                    }
-                    if let Some(aceito) = accept(&buf[..n]) {
-                        return Ok(aceito);
-                    }
+            let chegada = inbound.receive(socket, server, &mut buf, restante).await?;
+            let entregue;
+            let datagrama: &[u8] = match chegada {
+                Arrival::RoundOver => break,
+                Arrival::Skip => continue,
+                Arrival::InBuffer(n) => &buf[..n],
+                Arrival::Owned(dados) => {
+                    entregue = dados;
+                    &entregue
                 }
+            };
+            if let Some(aceito) = accept(datagrama) {
+                return Ok(aceito);
             }
         }
         if Instant::now() >= deadline {

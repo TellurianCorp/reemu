@@ -4,9 +4,13 @@
 //! O servidor falso confere o que um servidor de verdade confere (FINGERPRINT, USERNAME, REALM,
 //! NONCE e o MESSAGE-INTEGRITY com a cópia dele da senha) e devolve ao teste um relatório do que
 //! viu. Um assert que falhe dentro dele chega ao teste com a mensagem dele.
+//!
+//! Nos testes de caixa de entrada, uma task faz o papel do dono do socket da partida: é a única
+//! leitora do socket do cliente e separa o STUN do servidor TURN do resto do tráfego.
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +24,7 @@ use netplay_transport::turn::{
     ATTR_XOR_PEER_ADDRESS, ATTR_XOR_RELAYED_ADDRESS, CHANNEL_BIND, CREATE_PERMISSION, REFRESH,
 };
 use tokio::net::UdpSocket;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinError;
 
 const USERNAME: &str = "jogador-de-teste";
@@ -80,6 +84,8 @@ struct Report {
     echoes: u32,
     /// Nonce de cada pedido autenticado, na ordem de chegada.
     nonces: Vec<String>,
+    /// Respostas STUN mandadas (sem contar os ecos de ChannelData).
+    stun_answers: u32,
 }
 
 /// Estado do servidor falso entre um datagrama e outro.
@@ -243,6 +249,7 @@ async fn serve(socket: UdpSocket, options: Options, mut parar: oneshot::Receiver
             recebido = socket.recv_from(&mut buf) => recebido.expect("recv do servidor falso"),
         };
         let resposta = estado.answer(&buf[..n], origem);
+        estado.report.stun_answers += u32::from(TurnClient::is_stun(&resposta));
         socket.send_to(&resposta, origem).await.unwrap();
     }
 }
@@ -285,6 +292,58 @@ where
 
 async fn client_socket() -> Arc<UdpSocket> {
     Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap())
+}
+
+/// Datagramas que o dono do socket não entrega à caixa de entrada, com a origem de cada um.
+type Others = mpsc::UnboundedReceiver<(SocketAddr, Vec<u8>)>;
+
+/// Faz o papel do dono do socket da partida: é o único leitor de `socket`, manda para a caixa de
+/// entrada o STUN que vem de `servidor` e todo o resto para `Others`. O contador diz quantos
+/// datagramas foram para a caixa: se for igual ao número de respostas que o servidor mandou,
+/// nenhuma resposta foi lida do socket por outra pessoa.
+fn spawn_socket_owner(
+    socket: Arc<UdpSocket>,
+    servidor: SocketAddr,
+) -> (mpsc::Receiver<Vec<u8>>, Others, Arc<AtomicU32>) {
+    let (caixa, entrada) = mpsc::channel(16);
+    let (outros, saida) = mpsc::unbounded_channel();
+    let encaminhados = Arc::new(AtomicU32::new(0));
+    let contador = Arc::clone(&encaminhados);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        loop {
+            let (n, origem) = socket
+                .recv_from(&mut buf)
+                .await
+                .expect("recv do dono do socket");
+            let dados = buf[..n].to_vec();
+            let entregue = if origem == servidor && TurnClient::is_stun(&dados) {
+                contador.fetch_add(1, Ordering::SeqCst);
+                caixa.send(dados).await.is_ok()
+            } else {
+                outros.send((origem, dados)).is_ok()
+            };
+            if !entregue {
+                return;
+            }
+        }
+    });
+    (entrada, saida, encaminhados)
+}
+
+/// Um datagrama de 16 bytes que não é STUN nem ChannelData, marcado com `i`.
+fn stray(i: u8) -> Vec<u8> {
+    let mut dados = vec![0xA5; 16];
+    dados[0] = 0xC0;
+    dados[15] = i;
+    dados
+}
+
+async fn next_other(outros: &mut Others) -> (SocketAddr, Vec<u8>) {
+    tokio::time::timeout(DEADLINE, outros.recv())
+        .await
+        .expect("datagrama de fora não chegou a outros")
+        .expect("dono do socket parou")
 }
 
 #[test]
@@ -450,4 +509,84 @@ async fn stale_nonce_is_retried_once() {
     assert_eq!(relatorio.stale, 2);
     assert_eq!(relatorio.allocations, 0);
     assert_eq!(relatorio.nonces, vec!["nonce-1", "nonce-2"]);
+}
+
+#[tokio::test]
+async fn allocate_through_an_inbox_drops_nothing_else() {
+    let (resultado, relatorio) = with_fake_turn(HONEST, |servidor| async move {
+        let socket = client_socket().await;
+        let destino = socket.local_addr().unwrap();
+        let (caixa, mut outros, encaminhados) = spawn_socket_owner(Arc::clone(&socket), servidor);
+        let terceiro = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let alocar = TurnClient::allocate_with_inbox(
+            Arc::clone(&socket),
+            caixa,
+            servidor,
+            USERNAME,
+            PASSWORD,
+            DEADLINE,
+        );
+        let intruso = async {
+            terceiro.send_to(&stray(0), destino).await.unwrap();
+        };
+        let (alocado, ()) = tokio::join!(alocar, intruso);
+        let (_, alocacao) = alocado?;
+        let recebido = next_other(&mut outros).await;
+        let origem_terceiro = terceiro.local_addr().unwrap();
+        let encaminhados = encaminhados.load(Ordering::SeqCst);
+        Ok::<_, TurnError>((servidor, alocacao, recebido, origem_terceiro, encaminhados))
+    })
+    .await;
+    let (servidor, alocacao, recebido, origem_terceiro, encaminhados) = resultado.unwrap();
+    assert_eq!(alocacao.relayed, servidor);
+    assert_eq!(alocacao.lifetime, Duration::from_secs(600));
+    assert_eq!(recebido, (origem_terceiro, stray(0)));
+    assert_eq!(relatorio.challenges, 1);
+    assert_eq!(relatorio.allocations, 1);
+    // O desafio e o sucesso passaram pelo dono do socket: o cliente não leu nada do socket.
+    assert_eq!(relatorio.stun_answers, 2);
+    assert_eq!(encaminhados, relatorio.stun_answers);
+}
+
+#[tokio::test]
+async fn refresh_through_an_inbox_while_other_traffic_flows() {
+    let (resultado, relatorio) = with_fake_turn(HONEST, |servidor| async move {
+        let socket = client_socket().await;
+        let destino = socket.local_addr().unwrap();
+        let (caixa, mut outros, encaminhados) = spawn_socket_owner(Arc::clone(&socket), servidor);
+        let (mut cliente, _) = TurnClient::allocate_with_inbox(
+            Arc::clone(&socket),
+            caixa,
+            servidor,
+            USERNAME,
+            PASSWORD,
+            DEADLINE,
+        )
+        .await?;
+        let terceiro = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let trafego = async {
+            for i in 0..20 {
+                terceiro.send_to(&stray(i), destino).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let (renovado, ()) = tokio::join!(cliente.refresh(), trafego);
+        let mut recebidos = Vec::new();
+        for _ in 0..20 {
+            recebidos.push(next_other(&mut outros).await);
+        }
+        let origem_terceiro = terceiro.local_addr().unwrap();
+        let encaminhados = encaminhados.load(Ordering::SeqCst);
+        Ok::<_, TurnError>((renovado?, recebidos, origem_terceiro, encaminhados))
+    })
+    .await;
+    let (renovado, recebidos, origem_terceiro, encaminhados) = resultado.unwrap();
+    assert_eq!(renovado, Duration::from_secs(600));
+    let esperados: Vec<_> = (0..20).map(|i| (origem_terceiro, stray(i))).collect();
+    assert_eq!(recebidos, esperados);
+    assert_eq!(relatorio.allocations, 1);
+    assert_eq!(relatorio.refreshes, 1);
+    // Desafio, alocação e Refresh passaram pelo dono do socket: o cliente não leu o socket.
+    assert_eq!(relatorio.stun_answers, 3);
+    assert_eq!(encaminhados, relatorio.stun_answers);
 }
