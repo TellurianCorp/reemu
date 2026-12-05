@@ -3,6 +3,10 @@
 //! A torneira é uma só porque o jogo é apresentado por dois caminhos (a bomba de
 //! vídeo e o `poll_frame`) e os dois precisam enxergar a mesma marca de placa de vídeo.
 
+// Ainda sem chamador; o allow sai quando o cliente passar a ser usado.
+#[allow(dead_code)]
+pub mod whip;
+
 use std::sync::OnceLock;
 
 use live_feed::FrameTap;
