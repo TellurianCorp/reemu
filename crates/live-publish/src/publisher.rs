@@ -393,6 +393,7 @@ impl NetReader {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, Once};
@@ -403,7 +404,7 @@ mod tests {
 
     use super::{run_guarded, PendingPublisher, Publisher, PublisherConfig};
     use crate::testkit::{rtp_packet, LivePeer, Peer, Received, CEILING};
-    use crate::{FailReason, PublishStats, PublisherEvent, RtpIntake, Track};
+    use crate::{FailReason, PublishError, PublishStats, PublisherEvent, RtpIntake, Track};
 
     /// Primeiro byte do payload de vídeo do FFmpeg de mentira (um NAL IDR de H.264).
     const VIDEO_TAG: u8 = 0x65;
@@ -641,12 +642,30 @@ mod tests {
                     assert_eq!(r.pt, pt);
                     assert_eq!(r.sequence, FIRST_SEQUENCE.wrapping_add(*c as u16));
                 }
-                assert!(
-                    packets.windows(2).all(|w| w[0].1 < w[1].1),
-                    "contadores fora de ordem no tipo {pt}"
+                // A ordem de chegada não conta: um datagrama perdido no loopback volta por
+                // retransmissão, depois dos seguintes.
+                let counters: HashSet<u32> = packets.iter().map(|(_, c)| *c).collect();
+                assert_eq!(
+                    counters.len(),
+                    packets.len(),
+                    "contador repetido no tipo {pt}"
                 );
             }
         });
+    }
+
+    /// `stop()` numa thread à parte, com prazo: uma regressão falha o teste em vez de travar a
+    /// suíte.
+    fn stop_within(publisher: Publisher, deadline: Duration) {
+        let (done_tx, done) = channel();
+        std::thread::spawn(move || {
+            publisher.stop();
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done.recv_timeout(deadline).is_ok(),
+            "stop() não voltou em {deadline:?}"
+        );
     }
 
     #[test]
@@ -660,7 +679,41 @@ mod tests {
             &publisher,
             |e| matches!(e, PublisherEvent::Stats(s) if s.dropped > 0 && s.video_packets > 0),
         );
-        publisher.stop();
+        // Com a mídia chegando sem pausa, o `stop()` tem de voltar no prazo.
+        stop_within(publisher, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_rejected_start_leaves_the_running_publisher_alone() {
+        let intake = RtpIntake::bind().unwrap();
+        let _encoder = FakeEncoder::start(&intake, Some(PAUSE));
+        let (first, first_peer) = publish(&intake, |answer| answer);
+        wait_connected(&first);
+        assert!(first_peer.wait_for(|r| count(r, VIDEO_TAG) >= 20 && count(r, AUDIO_TAG) >= 20));
+
+        let pending = PendingPublisher::new(config()).unwrap();
+        let candidate = offer_candidate(pending.offer_sdp());
+        assert_eq!(
+            pending.start("isto não é sdp", &intake).err(),
+            Some(PublishError::AnswerRejected)
+        );
+
+        // A mídia continua indo para o primeiro.
+        let before = first_peer.received(|r| r.len());
+        assert!(
+            first_peer.wait_for(|r| r.len() >= before + 20),
+            "o primeiro parou de receber"
+        );
+        // O soquete de rede do que falhou fechou.
+        let freeing = Instant::now();
+        loop {
+            match UdpSocket::bind(candidate) {
+                Ok(_) => break,
+                Err(e) => assert!(freeing.elapsed() < Duration::from_secs(1), "{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        first.stop();
     }
 
     #[test]
