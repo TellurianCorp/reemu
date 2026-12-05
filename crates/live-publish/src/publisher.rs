@@ -113,8 +113,8 @@ impl PendingPublisher {
     /// mexer no codificador).
     ///
     /// Erros: `AnswerRejected` se a resposta não pode ser lida ou aplicada; `NoH264` ou `NoOpus`
-    /// se o servidor não aceitou o codec; `Socket` se o soquete ou as threads não puderam ser
-    /// preparados (nesse caso nenhuma thread fica rodando e o soquete fecha).
+    /// se o servidor não aceitou o codec ou recusou a mídia; `Socket` se o soquete ou as threads
+    /// não puderam ser preparados (nesse caso nenhuma thread fica rodando e o soquete fecha).
     pub fn start(self, answer_sdp: &str, intake: &RtpIntake) -> Result<Publisher, PublishError> {
         let PendingPublisher {
             mut session,

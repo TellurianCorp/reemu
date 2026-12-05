@@ -170,8 +170,12 @@ impl Session {
 
     /// Os tipos de payload de `codec` que a resposta deixou na mídia `mid`, na ordem da
     /// resposta. Para o Opus só o `pt` interessa.
+    ///
+    /// Uma mídia que a resposta recusou (porta 0 com o `mid` fora do `a=group:BUNDLE`) não deixa
+    /// nenhum: a biblioteca a marca como desativada. Porta 0 com o `mid` dentro do grupo, para
+    /// a biblioteca, é mídia agrupada no transporte da primeira, não recusa.
     fn answered(&self, mid: Mid, codec: Codec) -> Vec<H264Answered> {
-        let Some(media) = self.rtc.media(mid) else {
+        let Some(media) = self.rtc.media(mid).filter(|m| !m.disabled()) else {
             return Vec::new();
         };
         let params = self.rtc.codec_config().params();
@@ -545,6 +549,56 @@ mod tests {
         assert_eq!(
             session.accept_answer(FIXTURE),
             Err(PublishError::AnswerRejected)
+        );
+    }
+
+    /// A resposta guardada, para a oferta dada, com a mídia `kind` recusada: porta 0 e o `mid`
+    /// fora do `a=group:BUNDLE`. Os formatos da linha ficam, como numa recusa de verdade.
+    fn refusing(kind: &str, offer: &str) -> String {
+        let answer = remap_mids(FIXTURE, offer);
+        let m_line = format!("m={kind} 9 ");
+        let mut inside = false;
+        let mut refused = None;
+        for line in answer.lines() {
+            if line.starts_with("m=") {
+                inside = line.starts_with(&m_line);
+            }
+            if let Some(mid) = line.strip_prefix("a=mid:").filter(|_| inside) {
+                refused = Some(mid.to_owned());
+            }
+        }
+        let refused = refused.unwrap();
+        let mut out = String::new();
+        for line in answer.lines() {
+            if line.starts_with(&m_line) {
+                out.push_str(&line.replacen(" 9 ", " 0 ", 1));
+            } else if let Some(mids) = line.strip_prefix("a=group:BUNDLE ") {
+                let kept: Vec<&str> = mids.split(' ').filter(|m| *m != refused).collect();
+                out.push_str("a=group:BUNDLE ");
+                out.push_str(&kept.join(" "));
+            } else {
+                out.push_str(line);
+            }
+            out.push_str("\r\n");
+        }
+        out
+    }
+
+    #[test]
+    fn an_answer_that_refuses_video_is_no_h264() {
+        let (mut session, offer) = offer();
+        assert_eq!(
+            session.accept_answer(&refusing("video", &offer)),
+            Err(PublishError::NoH264)
+        );
+    }
+
+    #[test]
+    fn an_answer_that_refuses_audio_is_no_opus() {
+        let (mut session, offer) = offer();
+        assert_eq!(
+            session.accept_answer(&refusing("audio", &offer)),
+            Err(PublishError::NoOpus)
         );
     }
 
