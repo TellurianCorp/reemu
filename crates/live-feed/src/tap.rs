@@ -4,8 +4,9 @@
 //! apresenta o jogo, haja transmissão ou não. Por isso ela custa quase nada parada (duas
 //! leituras atômicas) e, com transmissão, nunca faz essa thread esperar: a cópia vai por um
 //! canal de uma posição com `try_send`, e as travas internas só são tomadas com `try_lock`.
-//! Quando algo não cabe, o quadro é descartado e contado. A torneira também lembra se o jogo
-//! atual desenha pela placa de vídeo: esses jogos não têm quadro de CPU e não são transmitidos.
+//! Quando algo não cabe, o quadro é descartado e contado. A torneira também lembra se o último
+//! quadro oferecido veio da placa de vídeo: esses jogos não têm quadro de CPU e não são
+//! transmitidos. A marca acompanha o último quadro, então um quadro de CPU a apaga sozinho.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
@@ -62,12 +63,12 @@ impl FrameTap {
         self.offer_at(frame, Instant::now());
     }
 
-    /// Um jogo abriu ou fechou: esquece a marca de GPU.
+    /// Nenhum jogo está rodando: esquece a marca de GPU.
     pub fn reset_session(&self) {
         self.inner.gpu.store(false, Ordering::Relaxed);
     }
 
-    /// Algum quadro de GPU apareceu desde o último `reset_session`.
+    /// O último quadro oferecido veio da placa de vídeo (um quadro de CPU apaga a marca).
     pub fn gpu_session(&self) -> bool {
         self.inner.gpu.load(Ordering::Relaxed)
     }
@@ -85,7 +86,13 @@ impl FrameTap {
                 self.inner.gpu.store(true, Ordering::Relaxed);
                 false
             }
-            FrameOrigin::SoftwareRawBuffer { .. } => self.inner.attached.load(Ordering::Acquire),
+            FrameOrigin::SoftwareRawBuffer { .. } => {
+                // Só escreve quando há marca: o quadro de CPU comum custa leituras atômicas.
+                if self.inner.gpu.load(Ordering::Relaxed) {
+                    self.inner.gpu.store(false, Ordering::Relaxed);
+                }
+                self.inner.attached.load(Ordering::Acquire)
+            }
         }
     }
 
@@ -306,6 +313,27 @@ pub(crate) mod tests {
         tap.offer(&gpu_frame());
         assert!(tap.gpu_session());
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn a_cpu_frame_clears_a_stale_gpu_mark() {
+        let tap = FrameTap::new();
+        tap.offer(&gpu_frame());
+        assert!(tap.gpu_session());
+        tap.offer(&small_frame());
+        assert!(!tap.gpu_session());
+        tap.offer(&gpu_frame());
+        assert!(tap.gpu_session());
+    }
+
+    #[test]
+    fn a_cpu_frame_clears_the_mark_while_attached_and_is_copied() {
+        let tap = FrameTap::new();
+        let rx = tap.attach().unwrap();
+        tap.offer(&gpu_frame());
+        tap.offer(&small_frame());
+        assert!(!tap.gpu_session());
+        assert!(rx.try_recv().is_ok());
     }
 
     #[test]

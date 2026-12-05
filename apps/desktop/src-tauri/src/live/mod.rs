@@ -19,8 +19,9 @@ pub fn offer_frame(frame: &domain::frame_source::Frame) {
     tap().offer(frame);
 }
 
-/// Um jogo está sendo descarregado: zera a marca de placa de vídeo, para que o
-/// quadro do próximo jogo (de CPU, talvez) não herde a marca do anterior.
+/// Um jogo está sendo descarregado: zera a marca de placa de vídeo. Um quadro do jogo
+/// antigo que chegue depois é corrigido pelo primeiro quadro do jogo seguinte, porque a
+/// marca acompanha o último quadro oferecido.
 pub async fn on_game_unloaded() {
     tap().reset_session();
 }
