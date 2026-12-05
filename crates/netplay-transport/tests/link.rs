@@ -4,7 +4,8 @@
 //! um no seu runtime, como no filho, e entregam a conexão ao `quic_link`. Os de `prepare` e
 //! `connect` sobem os dois lados de verdade, cada `connect` numa thread: sem STUN nem relay eles se
 //! acham pelos endereços com rota desta máquina (o levantamento nunca publica loopback), e pelo
-//! relay eles passam pelo servidor TURN falso de `common::fake_turn`.
+//! relay eles passam pelo servidor TURN falso de `common::fake_turn`, cujos contadores ao vivo
+//! mostram o socket quente e a religação do canal.
 //!
 //! O `stop` de um link chama `Runtime::block_on`, que não roda dentro de outro runtime: os testes
 //! são `#[test]` comuns.
@@ -12,11 +13,13 @@
 pub mod common;
 
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::fake_turn::{serve, HONEST, PASSWORD, USERNAME};
+use common::fake_turn::{serve_live, Live, Options, Report, HONEST, PASSWORD, USERNAME};
 use core_ipc::{PathKind, RelayCredentials};
 use netplay::Role;
 use netplay_link::{Link, LinkError, MAX_CONTROL_BYTES};
@@ -24,7 +27,10 @@ use netplay_transport::candidates::CandidateKind;
 use netplay_transport::cert;
 use netplay_transport::link::{connect, prepare, quic_link, Connected, Prepared, BLOB_THRESHOLD};
 use netplay_transport::quic::{self, QuicPeer};
+use quinn::{Connection, ConnectionError, VarInt};
 use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 /// Prazo de cada passo que deveria ser imediato no loopback.
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -51,10 +57,12 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8 ^ seed).collect()
 }
 
-/// Um lado do link: os canais e o progresso das transferências.
+/// Um lado do link: os canais, o progresso das transferências e uma cópia da conexão QUIC, para
+/// ver como ela acabou.
 struct Side {
     link: Link,
     transfers: Receiver<(u64, u64)>,
+    conn: Connection,
 }
 
 impl Side {
@@ -88,11 +96,70 @@ fn linked_pair() -> (Side, Side) {
         .unwrap()
         .unwrap();
 
+    let conn = host.conn.clone();
     let (link, transfers) = quic_link(host, Role::Host, runtime_host).unwrap();
-    let host = Side { link, transfers };
+    let host = Side {
+        link,
+        transfers,
+        conn,
+    };
+    let conn = guest.conn.clone();
     let (link, transfers) = quic_link(guest, Role::Guest, runtime_guest).unwrap();
-    let guest = Side { link, transfers };
+    let guest = Side {
+        link,
+        transfers,
+        conn,
+    };
     (host, guest)
+}
+
+/// Espera `ready` dar verdadeiro em até `within`, olhando a cada 10 ms.
+fn wait_until(within: Duration, what: &str, mut ready: impl FnMut() -> bool) {
+    let prazo = Instant::now() + within;
+    while !ready() {
+        assert!(Instant::now() < prazo, "{what}: nada em {within:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// O servidor TURN falso num runtime próprio, com os contadores ao vivo e as credenciais dele.
+struct TurnServer {
+    runtime: Runtime,
+    live: Arc<Live>,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<Report>,
+    credentials: RelayCredentials,
+}
+
+impl TurnServer {
+    fn start(options: Options) -> Self {
+        let runtime = runtime();
+        let socket = runtime
+            .block_on(tokio::net::UdpSocket::bind("127.0.0.1:0"))
+            .unwrap();
+        let endereco = socket.local_addr().unwrap();
+        let live = Arc::new(Live::default());
+        let (stop, sinal) = oneshot::channel();
+        let task = runtime.spawn(serve_live(socket, options, Arc::clone(&live), sinal));
+        let credentials = RelayCredentials {
+            urls: vec![format!("turn:{endereco}?transport=udp")],
+            username: USERNAME.to_owned(),
+            credential: PASSWORD.to_owned(),
+        };
+        Self {
+            runtime,
+            live,
+            stop,
+            task,
+            credentials,
+        }
+    }
+
+    /// Para o servidor e devolve o relatório.
+    fn finish(self) -> Report {
+        let _ = self.stop.send(());
+        self.runtime.block_on(self.task).unwrap()
+    }
 }
 
 fn receive(rx: &Receiver<Vec<u8>>, what: &str) -> Vec<u8> {
@@ -275,32 +342,86 @@ fn prepare_and_connect_meet_through_this_machine() {
 
 #[test]
 fn relay_only_matches_play_through_the_turn_server() {
-    let servidor = runtime();
-    let socket = servidor
-        .block_on(tokio::net::UdpSocket::bind("127.0.0.1:0"))
-        .unwrap();
-    let endereco = socket.local_addr().unwrap();
-    let (parar, sinal) = tokio::sync::oneshot::channel();
-    let tarefa = servidor.spawn(serve(socket, HONEST, sinal));
-    let credenciais = RelayCredentials {
-        urls: vec![format!("turn:{endereco}?transport=udp")],
-        username: USERNAME.to_owned(),
-        credential: PASSWORD.to_owned(),
-    };
-
-    let host = prepare(&[], Some(&credenciais), true).unwrap();
-    let guest = prepare(&[], Some(&credenciais), true).unwrap();
+    let turn = TurnServer::start(HONEST);
+    let host = prepare(&[], Some(&turn.credentials), true).unwrap();
+    let guest = prepare(&[], Some(&turn.credentials), true).unwrap();
     for lado in [&host, &guest] {
         assert_eq!(lado.candidates.len(), 1, "{:?}", lado.candidates);
         assert_eq!(lado.candidates[0].kind, CandidateKind::Relay);
     }
     let (host, guest) = connect_both(host, guest);
     assert_eq!((host.path, guest.path), (PathKind::Relay, PathKind::Relay));
+
+    // A sonda liga o canal no começo dela, que pode ter sido um minuto antes: logo depois da
+    // conexão cada lado religa o canal, e a permissão volta a valer 5 minutos a partir de agora.
+    wait_until(Duration::from_secs(1), "a religação do canal", || {
+        let por_cliente = turn.live.channel_binds_per_client();
+        por_cliente.len() == 2 && por_cliente.iter().all(|&n| n >= 2)
+    });
     play_and_stop(host, guest);
 
-    let _ = parar.send(());
-    let relatorio = servidor.block_on(tarefa).unwrap();
+    let relatorio = turn.finish();
     assert_eq!(relatorio.allocations, 2);
-    assert_eq!(relatorio.channels.len(), 2);
+    assert!(relatorio.channels.len() >= 4, "{:?}", relatorio.channels);
     assert!(relatorio.relayed_out > 0 && relatorio.relayed_in > 0);
+}
+
+#[test]
+fn keep_warm_pings_the_turn_server_and_keeps_the_allocation() {
+    // A alocação vale 2 s: a renovação sai a cada 1 s (a metade).
+    let turn = TurnServer::start(Options {
+        lifetime: 2,
+        ..HONEST
+    });
+    let preparado = prepare(&[], Some(&turn.credentials), true).unwrap();
+    assert_eq!(preparado.candidates.len(), 1, "{:?}", preparado.candidates);
+
+    // Sem lista de STUN, o Binding do socket quente vai ao servidor TURN, e o primeiro sai na hora.
+    wait_until(Duration::from_secs(1), "o Binding ao servidor TURN", || {
+        turn.live.bindings.load(Ordering::SeqCst) >= 1
+    });
+    // A resposta do Binding não entra na caixa do cliente TURN: as renovações seguem respondidas
+    // (uma renovação sem resposta só tentaria de novo em 15 s, e a segunda não chegaria a tempo).
+    wait_until(Duration::from_millis(3500), "duas renovações", || {
+        turn.live.refreshes.load(Ordering::SeqCst) >= 2
+    });
+
+    drop(preparado);
+    let relatorio = turn.finish();
+    assert_eq!(relatorio.allocations, 1);
+    assert_eq!(relatorio.refusals + relatorio.stale, 0);
+}
+
+#[test]
+fn a_dropped_link_closes_the_connection_like_stop() {
+    let (host, guest) = linked_pair();
+    guest.link.ctrl_tx.send(b"ola".to_vec()).unwrap();
+    assert_eq!(receive(&host.link.ctrl_rx, "controle do convidado"), b"ola");
+
+    // O convidado solta o link sem o `stop`, como um `?` no filho.
+    let Side { link, conn, .. } = guest;
+    drop(conn);
+    let inicio = Instant::now();
+    drop(link);
+    let soltura = inicio.elapsed();
+    assert!(soltura < Duration::from_secs(1), "{soltura:?}");
+
+    // O host vê o fecho com código 0 na hora, e não a inatividade de 15 s.
+    wait_until(Duration::from_secs(1), "o fecho do convidado", || {
+        host.conn.close_reason().is_some()
+    });
+    match host.conn.close_reason() {
+        Some(ConnectionError::ApplicationClosed(fecho)) => {
+            assert_eq!(fecho.error_code, VarInt::from_u32(0));
+        }
+        outro => panic!("o host viu outro fim: {outro:?}"),
+    }
+    match host.link.errors.recv_timeout(Duration::from_millis(200)) {
+        Err(RecvTimeoutError::Timeout) => {}
+        outro => panic!("o fecho do convidado virou erro no host: {outro:?}"),
+    }
+
+    // Depois do fecho implícito do outro lado, o `stop` do host não tem o que esperar.
+    let parada = host.stop();
+    assert!(parada < Duration::from_secs(1), "{parada:?}");
 }

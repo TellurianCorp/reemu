@@ -9,6 +9,10 @@
 //! canal; um datagrama que chega ao socket de relay vindo desse par volta ao cliente como
 //! ChannelData no mesmo canal. O que chega de outra origem é descartado, e nada é ecoado.
 //!
+//! Como um servidor de verdade, responde ao Binding sem credencial (o socket quente da partida
+//! manda um a cada 15 s). Os contadores de [`Live`] valem enquanto o servidor roda, para o teste
+//! ver o que já chegou sem parar o servidor.
+//!
 //! Também traz o dono de socket dos testes de caixa de entrada: uma task que é a única leitora do
 //! socket do cliente e separa o STUN do servidor TURN do resto do tráfego.
 
@@ -17,12 +21,12 @@ use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use netplay_transport::stun::{
     decode_xor_address, encode_error_code, encode_xor_address, long_term_key, Class, Message,
     MessageBuilder, ATTR_ERROR_CODE, ATTR_MESSAGE_INTEGRITY, ATTR_NONCE, ATTR_REALM, ATTR_USERNAME,
-    ATTR_XOR_MAPPED_ADDRESS,
+    ATTR_XOR_MAPPED_ADDRESS, BINDING,
 };
 use netplay_transport::turn::{
     TurnClient, ALLOCATE, ATTR_CHANNEL_NUMBER, ATTR_LIFETIME, ATTR_REQUESTED_TRANSPORT,
@@ -47,12 +51,38 @@ pub struct Options {
     pub password: &'static str,
     /// Quantos pedidos autenticados recebem `438` com um nonce novo antes de o servidor aceitar.
     pub stale_nonces: u32,
+    /// Tempo de vida, em segundos, que o `Allocate` e o `Refresh` concedem.
+    pub lifetime: u32,
 }
 
 pub const HONEST: Options = Options {
     password: PASSWORD,
     stale_nonces: 0,
+    lifetime: GRANTED_LIFETIME,
 };
+
+/// Contadores que o teste lê com o servidor rodando.
+#[derive(Debug, Default)]
+pub struct Live {
+    /// Binding sem credencial respondidos.
+    pub bindings: AtomicU32,
+    /// `Refresh` aceitos.
+    pub refreshes: AtomicU32,
+    /// `ChannelBind` aceitos, por endereço do cliente.
+    pub channel_binds: Mutex<HashMap<SocketAddr, u32>>,
+}
+
+impl Live {
+    /// Quantos `ChannelBind` cada cliente fez até agora, sem ordem.
+    pub fn channel_binds_per_client(&self) -> Vec<u32> {
+        self.channel_binds
+            .lock()
+            .unwrap()
+            .values()
+            .copied()
+            .collect()
+    }
+}
 
 /// O que o servidor falso viu, entregue ao teste no fim.
 #[derive(Debug, Default)]
@@ -111,10 +141,11 @@ pub struct FakeTurn {
     /// Por onde as tasks dos sockets de relay entregam o que recebem.
     arrivals: mpsc::UnboundedSender<Arrival>,
     report: Report,
+    live: Arc<Live>,
 }
 
 impl FakeTurn {
-    fn new(options: Options, arrivals: mpsc::UnboundedSender<Arrival>) -> Self {
+    fn new(options: Options, arrivals: mpsc::UnboundedSender<Arrival>, live: Arc<Live>) -> Self {
         Self {
             options,
             nonce: "nonce-1".to_owned(),
@@ -123,6 +154,7 @@ impl FakeTurn {
             allocations: HashMap::new(),
             arrivals,
             report: Report::default(),
+            live,
         }
     }
 
@@ -153,6 +185,20 @@ impl FakeTurn {
 
         let pedido = Message::parse(dados).expect("pedido STUN malformado");
         assert_eq!(pedido.class, Class::Request);
+        if pedido.method == BINDING {
+            // O Binding não tem credencial nem FINGERPRINT: responde com o endereço de origem.
+            self.live.bindings.fetch_add(1, Ordering::SeqCst);
+            return Outcome::Reply(
+                MessageBuilder::new(BINDING, Class::Success, pedido.txid)
+                    .attribute(
+                        ATTR_XOR_MAPPED_ADDRESS,
+                        &encode_xor_address(origem, pedido.txid),
+                    )
+                    .fingerprint()
+                    .build()
+                    .unwrap(),
+            );
+        }
         assert!(pedido.fingerprint_matches(), "FINGERPRINT errado");
         if attribute(&pedido, ATTR_MESSAGE_INTEGRITY).is_none() {
             assert_eq!(
@@ -207,7 +253,7 @@ impl FakeTurn {
                 sucesso
                     .attribute(ATTR_XOR_RELAYED_ADDRESS, &encode_xor_address(relayed, txid))
                     .attribute(ATTR_XOR_MAPPED_ADDRESS, &encode_xor_address(origem, txid))
-                    .attribute(ATTR_LIFETIME, &GRANTED_LIFETIME.to_be_bytes())
+                    .attribute(ATTR_LIFETIME, &self.options.lifetime.to_be_bytes())
             }
             REFRESH => {
                 assert!(
@@ -215,7 +261,8 @@ impl FakeTurn {
                     "Refresh sem LIFETIME"
                 );
                 self.report.refreshes += 1;
-                sucesso.attribute(ATTR_LIFETIME, &GRANTED_LIFETIME.to_be_bytes())
+                self.live.refreshes.fetch_add(1, Ordering::SeqCst);
+                sucesso.attribute(ATTR_LIFETIME, &self.options.lifetime.to_be_bytes())
             }
             CREATE_PERMISSION => {
                 let par = peer_of(&pedido);
@@ -229,6 +276,13 @@ impl FakeTurn {
                 let canal = u16::from_be_bytes([numero[0], numero[1]]);
                 let par = peer_of(&pedido);
                 self.report.channels.push((canal, par));
+                *self
+                    .live
+                    .channel_binds
+                    .lock()
+                    .unwrap()
+                    .entry(origem)
+                    .or_default() += 1;
                 self.allocations
                     .get_mut(&origem)
                     .expect("ChannelBind de quem não tem alocação")
@@ -346,13 +400,19 @@ async fn read_relay(relay: Arc<UdpSocket>, chegadas: mpsc::UnboundedSender<Arriv
 }
 
 /// Laço do servidor falso: atende até o teste mandar parar.
-pub async fn serve(
+pub async fn serve(socket: UdpSocket, options: Options, parar: oneshot::Receiver<()>) -> Report {
+    serve_live(socket, options, Arc::default(), parar).await
+}
+
+/// Como [`serve`], contando em `live` o que chega enquanto roda.
+pub async fn serve_live(
     socket: UdpSocket,
     options: Options,
+    live: Arc<Live>,
     mut parar: oneshot::Receiver<()>,
 ) -> Report {
     let (avisos, mut chegadas) = mpsc::unbounded_channel();
-    let mut estado = FakeTurn::new(options, avisos);
+    let mut estado = FakeTurn::new(options, avisos, live);
     let mut buf = [0u8; 1500];
     loop {
         tokio::select! {
