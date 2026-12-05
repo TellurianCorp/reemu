@@ -11,6 +11,23 @@
 #[allow(dead_code)]
 mod rtp;
 
+mod error;
+
+// Ainda sem chamador fora dos testes: o primeiro chega com a sessão.
+#[allow(dead_code)]
+mod negotiate;
+
+pub use error::PublishError;
+
+/// Uma das duas trilhas de mídia que a crate publica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Track {
+    /// A trilha de vídeo (H.264).
+    Video,
+    /// A trilha de áudio (Opus).
+    Audio,
+}
+
 /// Instala o provedor de criptografia do processo (DTLS/SRTP).
 ///
 /// Pode ser chamada várias vezes: a segunda instalação é ignorada.
