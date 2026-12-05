@@ -50,7 +50,7 @@ const FAMILY_IPV6: u8 = 0x02;
 /// Intervalo fixo entre reenvios do pedido (o RTO inicial da RFC 5389, sem dobrar).
 const RETRANSMIT: Duration = Duration::from_millis(500);
 /// Buffer de recepção: um datagrama do tamanho da MTU Ethernet.
-const RECV_BUFFER: usize = 1500;
+pub(crate) const RECV_BUFFER: usize = 1500;
 /// WSAEMSGSIZE: o Windows devolve este erro quando o datagrama não coube no buffer.
 const WSAEMSGSIZE: i32 = 10040;
 
@@ -647,7 +647,7 @@ pub(crate) async fn exchange<R>(
 /// Erros de recepção que não falam desta troca: no Windows, o ICMP de porta inalcançável de um
 /// envio anterior do mesmo socket volta como `ConnectionReset` (10054), e um datagrama maior que o
 /// buffer volta como WSAEMSGSIZE (10040), já descartado pelo sistema.
-fn is_stale_receive_error(erro: &std::io::Error) -> bool {
+pub(crate) fn is_stale_receive_error(erro: &std::io::Error) -> bool {
     erro.kind() == ErrorKind::ConnectionReset || erro.raw_os_error() == Some(WSAEMSGSIZE)
 }
 

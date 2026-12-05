@@ -5,7 +5,9 @@
 //! existe, o certificado por partida e o QUIC pinado na impressão digital dele e, nas tarefas
 //! seguintes, o link.
 
+pub mod candidates;
 pub mod cert;
+pub mod probe;
 pub mod quic;
 pub mod stun;
 pub mod turn;
