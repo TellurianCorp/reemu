@@ -94,6 +94,28 @@ fn answered_senders(answer_sdp: &str) -> Senders {
     }
 }
 
+/// A origem (SSRC) de uma trilha nesta sessão: a do primeiro pacote enviado depois da
+/// conexão.
+///
+/// O número de sequência de cada pacote segue para a biblioteca como veio. Um só datagrama de
+/// outra origem com a sequência muito à frente faria o receptor descartar os legítimos seguintes
+/// por até 32.767 pacotes, sem aviso; por isso, travada a origem, pacotes de outra são
+/// descartados e contados. A trava é da sessão: uma sessão nova trava no que chegar primeiro a
+/// ela.
+#[derive(Default)]
+struct SourceLock {
+    ssrc: Option<u32>,
+    /// Já saiu o `warn` de pacote de outra origem nesta trilha.
+    warned: bool,
+}
+
+impl SourceLock {
+    /// Se um pacote de `ssrc` pode seguir: não há trava ainda, ou ela é desta origem.
+    fn admits(&self, ssrc: u32) -> bool {
+        self.ssrc.is_none_or(|locked| locked == ssrc)
+    }
+}
+
 /// Uma publicação WebRTC, do SDP ao RTP cifrado, sem E/S própria.
 pub(crate) struct Session {
     rtc: Rtc,
@@ -107,6 +129,8 @@ pub(crate) struct Session {
     audio_pt: Option<Pt>,
     video_seq: SeqExtender,
     audio_seq: SeqExtender,
+    video_source: SourceLock,
+    audio_source: SourceLock,
     /// Saída do `Rtc` já esgotada e ainda não entregue por `poll`.
     out: VecDeque<Step>,
     /// O último `Output::Timeout` do `Rtc`.
@@ -162,6 +186,8 @@ impl Session {
             audio_pt: None,
             video_seq: SeqExtender::default(),
             audio_seq: SeqExtender::default(),
+            video_source: SourceLock::default(),
+            audio_source: SourceLock::default(),
             out: VecDeque::new(),
             wake_at: now,
             connected: false,
@@ -265,7 +291,8 @@ impl Session {
     /// Pacote RTP vindo do encoder local.
     ///
     /// Um pacote de mais de `MAX_RTP_PACKET` bytes é descartado e contado em `dropped`: ele
-    /// nunca chega à biblioteca, que entra em pânico com payloads perto de 2000 bytes.
+    /// nunca chega à biblioteca, que entra em pânico com payloads perto de 2000 bytes. O mesmo
+    /// vale para um pacote de outra origem que a travada na trilha (`SourceLock`).
     pub(crate) fn push_rtp(&mut self, now: Instant, track: Track, packet: &[u8]) {
         if !self.connected || self.closing || self.failed || packet.len() > MAX_RTP_PACKET {
             self.totals.dropped += 1;
@@ -275,14 +302,35 @@ impl Session {
             self.totals.dropped += 1;
             return;
         };
-        let (mid, pt, seq) = match track {
-            Track::Video => (self.video_mid, self.video_pt, &mut self.video_seq),
-            Track::Audio => (self.audio_mid, self.audio_pt, &mut self.audio_seq),
+        let (mid, pt, seq, source) = match track {
+            Track::Video => (
+                self.video_mid,
+                self.video_pt,
+                &mut self.video_seq,
+                &mut self.video_source,
+            ),
+            Track::Audio => (
+                self.audio_mid,
+                self.audio_pt,
+                &mut self.audio_seq,
+                &mut self.audio_source,
+            ),
         };
         let Some(pt) = pt else {
             self.totals.dropped += 1;
             return;
         };
+        if !source.admits(rtp.ssrc) {
+            self.totals.dropped += 1;
+            if !source.warned {
+                source.warned = true;
+                log::warn!(
+                    "sessão: pacote de outra origem na trilha {track:?}, descartado; \
+                     só uma origem por trilha em cada sessão"
+                );
+            }
+            return;
+        }
         let seq_no = seq.extend(rtp.sequence);
         let mut api = self.rtc.direct_api();
         let Some(stream) = api.stream_tx_by_mid(mid, None) else {
@@ -293,6 +341,7 @@ impl Session {
             .marker(rtp.marker)
             .nackable(track == Track::Video);
         stream.write_rtp(write);
+        source.ssrc = Some(rtp.ssrc);
 
         let bytes = rtp.payload.len() as u64;
         match track {
@@ -647,6 +696,118 @@ mod tests {
         assert_eq!(link.peer.received.len(), received);
         assert_eq!(link.session.stats().video_packets, 0);
         assert_eq!(link.session.stats().audio_packets, 0);
+    }
+
+    /// Um pacote de mídia da origem `ssrc`, com `tag` e o contador `i` no payload.
+    fn from_source(ssrc: u32, sequence: u16, tag: u8, i: u16) -> Vec<u8> {
+        let [hi, lo] = i.to_be_bytes();
+        let timestamp = 960 * u32::from(i);
+        let mut packet = rtp_packet(96, false, sequence, timestamp, &[0x65, tag, hi, lo]);
+        packet[8..12].copy_from_slice(&ssrc.to_be_bytes());
+        packet
+    }
+
+    /// Quantos pacotes com a marca `tag` o `Peer` recebeu.
+    fn tagged(link: &Link, tag: u8) -> usize {
+        link.peer
+            .received
+            .iter()
+            .filter(|r| r.payload[1] == tag)
+            .count()
+    }
+
+    #[test]
+    fn a_stray_source_does_not_black_out_the_track() {
+        const LEGIT: u32 = 0x1111_1111;
+        const STRAY: u32 = 0x2222_2222;
+        let mut link = Link::new(SECOND);
+        link.connect();
+        link.run(10);
+
+        let mut sequence = 1000u16;
+        for i in 0..200 {
+            link.push(Track::Audio, &from_source(LEGIT, sequence, 1, i));
+            sequence = sequence.wrapping_add(1);
+            link.step();
+        }
+        let dropped = link.session.stats().dropped;
+        // Um datagrama de outra origem, 20.000 números de sequência à frente.
+        let stray = from_source(STRAY, sequence.wrapping_add(20_000), 9, 0);
+        link.push(Track::Audio, &stray);
+        link.step();
+        for i in 0..600 {
+            link.push(Track::Audio, &from_source(LEGIT, sequence, 2, i));
+            sequence = sequence.wrapping_add(1);
+            link.step();
+        }
+        link.run(50);
+
+        assert_eq!(tagged(&link, 2), 600, "legítimos depois do perdido");
+        assert_eq!(tagged(&link, 9), 0);
+        assert_eq!(link.session.stats().dropped, dropped + 1);
+        assert_eq!(link.failures(), 0);
+    }
+
+    #[test]
+    fn each_track_locks_its_own_source() {
+        const VIDEO: u32 = 0x1111_1111;
+        const AUDIO: u32 = 0x2222_2222;
+        let mut link = Link::new(SECOND);
+        link.connect();
+
+        for i in 0..20 {
+            link.push(Track::Video, &from_source(VIDEO, i, 1, i));
+            link.push(Track::Audio, &from_source(AUDIO, i, 2, i));
+            link.step();
+        }
+        let dropped = link.session.stats().dropped;
+        // A origem de uma trilha não vale na outra.
+        link.push(Track::Video, &from_source(AUDIO, 20, 3, 20));
+        link.push(Track::Audio, &from_source(VIDEO, 20, 4, 20));
+        link.step();
+        for i in 21..40 {
+            link.push(Track::Video, &from_source(VIDEO, i, 1, i));
+            link.push(Track::Audio, &from_source(AUDIO, i, 2, i));
+            link.step();
+        }
+        link.run(50);
+
+        assert_eq!(link.session.stats().dropped, dropped + 2);
+        assert_eq!((tagged(&link, 3), tagged(&link, 4)), (0, 0));
+        assert_eq!((tagged(&link, 1), tagged(&link, 2)), (39, 39));
+    }
+
+    #[test]
+    fn a_new_session_locks_onto_what_arrives_first() {
+        const OLD: u32 = 0x1111_1111;
+        const NEW: u32 = 0x2222_2222;
+        let mut first = Link::new(SECOND);
+        first.connect();
+        for i in 0..20 {
+            first.push(Track::Video, &from_source(OLD, i, 1, i));
+            first.step();
+        }
+        first.run(20);
+        assert_eq!(tagged(&first, 1), 20);
+
+        // A sessão seguinte (um codificador reiniciado, outra origem) trava na que chegar
+        // primeiro a ela, não na da sessão anterior.
+        let mut second = Link::new(SECOND);
+        second.connect();
+        for i in 0..20 {
+            second.push(Track::Video, &from_source(NEW, i, 2, i));
+            second.step();
+        }
+        let dropped = second.session.stats().dropped;
+        for i in 20..30 {
+            second.push(Track::Video, &from_source(OLD, i, 1, i));
+            second.step();
+        }
+        second.run(20);
+
+        assert_eq!(tagged(&second, 2), 20);
+        assert_eq!(tagged(&second, 1), 0);
+        assert_eq!(second.session.stats().dropped, dropped + 10);
     }
 
     /// Um pacote de vídeo com `len` bytes no total (cabeçalho de 12 incluído), marcado com

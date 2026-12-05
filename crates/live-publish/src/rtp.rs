@@ -17,6 +17,8 @@ pub(crate) struct RtpView<'a> {
     pub marker: bool,
     pub sequence: u16,
     pub timestamp: u32,
+    /// A origem do pacote (o SSRC do cabeçalho).
+    pub ssrc: u32,
     pub payload: &'a [u8],
 }
 
@@ -55,6 +57,7 @@ pub(crate) fn parse_rtp(packet: &[u8]) -> Option<RtpView<'_>> {
         marker: b1 & 0x80 != 0,
         sequence: u16::from_be_bytes([packet[2], packet[3]]),
         timestamp: u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]),
+        ssrc: u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]),
         payload: &packet[start..end],
     })
 }
@@ -105,6 +108,7 @@ mod tests {
         assert!(v.marker);
         assert_eq!(v.sequence, 0x1234);
         assert_eq!(v.timestamp, 1000);
+        assert_eq!(v.ssrc, 0xDEAD_BEEF);
         assert_eq!(v.payload, &[0xAA, 0xBB]);
     }
 

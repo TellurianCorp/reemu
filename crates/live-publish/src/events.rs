@@ -43,6 +43,7 @@ pub struct PublishStats {
     /// Pedidos de quadro-chave que o servidor fez ao vídeo.
     pub keyframe_requests: u64,
     /// Pacotes locais que não foram enviados: chegaram antes da conexão ou depois do fim da
-    /// sessão, não eram mídia, passavam de 1500 bytes ou foram recusados pela fila.
+    /// sessão, não eram mídia, passavam de 1500 bytes, vinham de outra origem que a da trilha
+    /// nesta sessão ou foram recusados pela fila.
     pub dropped: u64,
 }

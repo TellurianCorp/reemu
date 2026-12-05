@@ -13,6 +13,10 @@
 //! é um `PendingPublisher` novo no mesmo `RtpIntake`. A troca de SDP com o servidor (o POST do
 //! WHIP, RFC 9725) é de quem chama.
 //!
+//! Um remetente só por porta em cada sessão: cada trilha trava na origem (o SSRC) do primeiro
+//! pacote que envia, e os de outra origem são descartados e contados em `dropped`. Depois de
+//! reiniciar o codificador (que escolhe outra origem), abra uma sessão nova.
+//!
 //! ```text
 //! let intake = RtpIntake::bind()?;
 //! // O codificador escreve RTP em 127.0.0.1:intake.video_port() e :intake.audio_port().
