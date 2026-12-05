@@ -126,7 +126,11 @@ impl From<quinn::ClosedStream> for QuicError {
 
 impl From<CertError> for QuicError {
     fn from(erro: CertError) -> Self {
-        QuicError::Tls(erro.to_string())
+        match erro {
+            // O motivo vai sem o "tls: " do `CertError`, que o `QuicError::Tls` já põe.
+            CertError::Tls(motivo) => QuicError::Tls(motivo),
+            outro => QuicError::Tls(outro.to_string()),
+        }
     }
 }
 

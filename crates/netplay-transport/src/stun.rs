@@ -53,6 +53,9 @@ const RETRANSMIT: Duration = Duration::from_millis(500);
 pub(crate) const RECV_BUFFER: usize = 1500;
 /// WSAEMSGSIZE: o Windows devolve este erro quando o datagrama não coube no buffer.
 const WSAEMSGSIZE: i32 = 10040;
+/// WSAENETRESET: o Windows devolve este erro no UDP quando um envio anterior voltou como ICMP de
+/// TTL expirado no caminho.
+const WSAENETRESET: i32 = 10052;
 
 /// Falhas do STUN.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -361,8 +364,9 @@ pub fn long_term_key(username: &[u8], realm: &[u8], password: &[u8]) -> [u8; 16]
 }
 
 /// Valor de um ERROR-CODE: dois bytes reservados, a centena em 3 bits, o resto da divisão por
-/// 100 num byte e o motivo em UTF-8 (RFC 8489 seção 14.8).
+/// 100 num byte e o motivo em UTF-8 (RFC 8489 seção 14.8). `code` vai de 100 a 699.
 pub fn encode_error_code(code: u16, reason: &str) -> Vec<u8> {
+    debug_assert!((100..=699).contains(&code));
     // Depois do resto da divisão os dois valores cabem num byte.
     let classe = ((code / 100) % 8) as u8;
     let numero = (code % 100) as u8;
@@ -462,10 +466,10 @@ pub fn binding_request(txid: TransactionId) -> [u8; 20] {
 /// Lê o endereço mapeado de uma resposta de Binding: `XOR-MAPPED-ADDRESS`, ou `MAPPED-ADDRESS`
 /// como reserva quando o XOR não vem.
 ///
-/// Cabeçalho ou atributo fora do formato, um endereço presente mas inválido, ou uma mensagem que
-/// não é resposta de Binding são `Malformed`; outro transaction id é `WrongTransaction`; uma
-/// resposta de erro, ou de sucesso sem endereço, é `NoMappedAddress`. Atributos desconhecidos são
-/// ignorados.
+/// Cabeçalho ou atributo fora do formato, um `XOR-MAPPED-ADDRESS` inválido, um `MAPPED-ADDRESS`
+/// inválido quando o XOR não vem, ou uma mensagem que não é resposta de Binding são `Malformed`;
+/// outro transaction id é `WrongTransaction`; uma resposta de erro, ou de sucesso sem endereço, é
+/// `NoMappedAddress`. Atributos desconhecidos são ignorados.
 pub fn parse_mapped_address(response: &[u8], txid: TransactionId) -> Result<SocketAddr, StunError> {
     let mensagem = Message::parse(response)?;
     if mensagem.txid != txid {
@@ -483,13 +487,16 @@ pub fn parse_mapped_address(response: &[u8], txid: TransactionId) -> Result<Sock
             (ATTR_XOR_MAPPED_ADDRESS, valor) if xor.is_none() => {
                 xor = Some(decode_xor_address(valor, txid)?);
             }
-            (ATTR_MAPPED_ADDRESS, valor) if simples.is_none() => {
-                simples = Some(decode_address(valor)?);
-            }
+            (ATTR_MAPPED_ADDRESS, valor) if simples.is_none() => simples = Some(valor),
             _ => {}
         }
     }
-    xor.or(simples).ok_or(StunError::NoMappedAddress)
+    // O MAPPED-ADDRESS só é lido quando o XOR não vem: com o XOR presente ele nem é decodificado.
+    match (xor, simples) {
+        (Some(endereco), _) => Ok(endereco),
+        (None, Some(valor)) => decode_address(valor),
+        (None, None) => Err(StunError::NoMappedAddress),
+    }
 }
 
 /// Pergunta a `server` qual é o endereço público de `socket`, lendo a resposta do próprio socket.
@@ -499,7 +506,7 @@ pub fn parse_mapped_address(response: &[u8], txid: TransactionId) -> Result<Sock
 ///
 /// Reenvia o mesmo pedido a cada 500 ms fixos até o `timeout_total`. O intervalo não dobra como o
 /// RTO da RFC 5389 (seção 7.2.1): a janela de levantar candidatos é de no máximo 2 s, e nela o
-/// intervalo fixo faz até 4 pedidos de 20 bytes por servidor, contra 2 com a dobra.
+/// intervalo fixo faz até 4 pedidos de 20 bytes por servidor, contra 3 com a dobra.
 ///
 /// Seguem esperando, sem encerrar: datagramas de outra origem, respostas malformadas, respostas de
 /// outra transação, e os erros de recepção que o Windows entrega por envios anteriores do mesmo
@@ -645,10 +652,12 @@ pub(crate) async fn exchange<R>(
 }
 
 /// Erros de recepção que não falam desta troca: no Windows, o ICMP de porta inalcançável de um
-/// envio anterior do mesmo socket volta como `ConnectionReset` (10054), e um datagrama maior que o
-/// buffer volta como WSAEMSGSIZE (10040), já descartado pelo sistema.
+/// envio anterior do mesmo socket volta como `ConnectionReset` (10054), o ICMP de TTL expirado
+/// como WSAENETRESET (10052), e um datagrama maior que o buffer volta como WSAEMSGSIZE (10040), já
+/// descartado pelo sistema.
 pub(crate) fn is_stale_receive_error(erro: &std::io::Error) -> bool {
-    erro.kind() == ErrorKind::ConnectionReset || erro.raw_os_error() == Some(WSAEMSGSIZE)
+    erro.kind() == ErrorKind::ConnectionReset
+        || matches!(erro.raw_os_error(), Some(WSAEMSGSIZE | WSAENETRESET))
 }
 
 /// Transaction id imprevisível, tirado do gerador criptográfico do provedor `ring` do rustls.

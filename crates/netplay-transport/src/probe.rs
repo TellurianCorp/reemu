@@ -71,7 +71,8 @@ pub struct ProbeSpec {
     pub nonce: [u8; PROBE_BYTES],
     /// O host escolhe o caminho; o convidado segue a escolha dele.
     pub role: Role,
-    /// Quanto esperar pelo primeiro contato do outro lado (acima de um ano, um ano).
+    /// Quanto esperar pelo primeiro contato do outro lado. O teto de um ano só vale quando somar
+    /// a espera ao relógio transbordaria.
     pub patience: Duration,
 }
 
@@ -466,9 +467,7 @@ impl Prober<'_> {
 
     /// O host anuncia a escolha pelo caminho escolhido e marca a próxima.
     async fn announce(&mut self) {
-        self.next_choice = self
-            .next_choice
-            .map(|instante| (instante + CHOICE_INTERVAL).max(Instant::now()));
+        self.next_choice = self.next_choice.map(|_| Instant::now() + CHOICE_INTERVAL);
         let Some(escolha) = self.chosen else {
             return;
         };
