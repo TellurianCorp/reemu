@@ -39,6 +39,9 @@ pub const RING_TARGET_MS: u32 = 60;
 pub const RING_CAPACITY_MS: u32 = 120;
 /// Correção máxima de ritmo do som para seguir o anel (1%).
 pub const RATE_CORRECTION_MAX: f32 = 0.01;
+/// Ganho da parte integral da correção de ritmo do som: quanto ela anda a cada bloco
+/// por unidade de erro de enchimento do anel.
+pub const RATE_INTEGRAL_GAIN: f32 = 1.0e-4;
 /// Quantos quadros de imagem o atraso de vídeo segura.
 pub const VIDEO_DELAY_SLOTS: usize = 1;
 /// A partir deste número de pixels o quadro é "grande" e amostrado a 30 por segundo.
