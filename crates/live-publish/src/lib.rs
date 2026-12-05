@@ -13,11 +13,20 @@ mod rtp;
 
 mod error;
 
+// Ainda sem chamador fora dos testes: o primeiro chega com o publicador.
+#[allow(dead_code)]
+mod intake;
+
 // Ainda sem chamador fora dos testes: o primeiro chega com a sessão.
 #[allow(dead_code)]
 mod negotiate;
 
+// Ainda sem chamador fora dos testes: o primeiro chega com o publicador.
+#[allow(dead_code)]
+mod net;
+
 pub use error::PublishError;
+pub use intake::RtpIntake;
 
 /// Uma das duas trilhas de mídia que a crate publica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
