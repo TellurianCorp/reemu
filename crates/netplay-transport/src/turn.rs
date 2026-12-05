@@ -2,21 +2,23 @@
 //! CreatePermission, ChannelBind e ChannelData, com a autenticação de longo prazo da RFC 8489
 //! (seção 9.2).
 //!
-//! O cliente fala com o servidor pelo socket da partida. Cada pedido é uma transação STUN com
-//! reenvio a cada 500 ms, o mesmo laço do Binding. Quem usa o cliente agenda o `Refresh` na metade
-//! do tempo de vida da alocação. SASLprep fica de fora: as credenciais TURN são ASCII.
+//! O cliente envia pelo socket da partida e recebe ou do próprio socket, quando é o único leitor
+//! dele, ou de uma caixa de entrada que o dono do socket alimenta. Cada pedido é uma transação
+//! STUN com reenvio a cada 500 ms, o mesmo laço do Binding. Quem usa o cliente agenda o `Refresh`
+//! na metade do tempo de vida da alocação. SASLprep fica de fora: as credenciais TURN são ASCII.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::stun::{
     decode_error_code, decode_xor_address, encode_xor_address, exchange, has_stun_header,
-    long_term_key, new_transaction_id, Class, Message, MessageBuilder, StunError, TransactionId,
-    ATTR_ERROR_CODE, ATTR_NONCE, ATTR_REALM, ATTR_USERNAME,
+    long_term_key, new_transaction_id, Class, Inbound, Message, MessageBuilder, StunError,
+    TransactionId, ATTR_ERROR_CODE, ATTR_NONCE, ATTR_REALM, ATTR_USERNAME,
 };
 
 /// Método Allocate.
@@ -87,10 +89,26 @@ pub struct Allocation {
 
 /// Cliente de uma alocação TURN.
 ///
-/// Cada transação lê o socket enquanto espera a resposta e descarta o que não for ela, inclusive
-/// ChannelData do par que chegue no meio.
+/// O envio é sempre direto pelo socket partilhado. A recepção tem dois modos:
+///
+/// - Criado por [`TurnClient::allocate`], o cliente lê o próprio socket e descarta tudo o que não
+///   for a resposta que espera. Só serve quando ele é o único leitor do socket.
+/// - Criado por [`TurnClient::allocate_with_inbox`], o cliente nunca lê o socket: `refresh`,
+///   `create_permission` e `channel_bind` esperam a resposta na caixa de entrada.
+///
+/// Contrato do dono do socket no segundo modo: ele é o único leitor e põe na caixa de entrada todo
+/// datagrama que passa em [`TurnClient::is_stun`] e veio do endereço do servidor TURN. O
+/// ChannelData do servidor é dele, para abrir com [`TurnClient::unframe_channel_data`], e o resto
+/// também (sondas, QUIC). Na caixa, uma mensagem que não é a resposta esperada (outro txid, outro
+/// método ou classe) é descartada pela transação.
+///
+/// O dono separa por endereço de ORIGEM (servidor TURN ou par), nunca pelo primeiro byte: um
+/// pacote QUIC de cabeçalho curto começa com `0b01xxxxxx`, a mesma faixa `0x40` a `0x7F` do
+/// ChannelData.
 pub struct TurnClient {
     socket: Arc<UdpSocket>,
+    /// Caixa de entrada das respostas; `None` quando o cliente lê o próprio socket.
+    inbox: Option<mpsc::Receiver<Vec<u8>>>,
     server: SocketAddr,
     username: String,
     password: String,
@@ -143,7 +161,10 @@ impl Request {
 }
 
 impl TurnClient {
-    /// Aloca um relay UDP em `server`.
+    /// Aloca um relay UDP em `server`, lendo as respostas do próprio socket.
+    ///
+    /// Só serve quando o cliente é o único leitor do socket: o que chegar de outra origem é
+    /// descartado. Com outro leitor no mesmo socket, use [`TurnClient::allocate_with_inbox`].
     ///
     /// O primeiro Allocate vai sem credencial e volta com o desafio `401` (REALM e NONCE); o
     /// segundo leva USERNAME, REALM, NONCE, REQUESTED-TRANSPORT, LIFETIME, MESSAGE-INTEGRITY e
@@ -156,6 +177,31 @@ impl TurnClient {
         password: &str,
         timeout: Duration,
     ) -> Result<(Self, Allocation), TurnError> {
+        Self::allocate_from(socket, None, server, username, password, timeout).await
+    }
+
+    /// Como [`TurnClient::allocate`], mas as respostas chegam por `inbox`, e o cliente nunca lê o
+    /// socket, nem nesta alocação nem nas transações seguintes. O dono do socket cumpre o contrato
+    /// descrito em [`TurnClient`]. A caixa fechada encerra a transação com `Io`.
+    pub async fn allocate_with_inbox(
+        socket: Arc<UdpSocket>,
+        inbox: mpsc::Receiver<Vec<u8>>,
+        server: SocketAddr,
+        username: &str,
+        password: &str,
+        timeout: Duration,
+    ) -> Result<(Self, Allocation), TurnError> {
+        Self::allocate_from(socket, Some(inbox), server, username, password, timeout).await
+    }
+
+    async fn allocate_from(
+        socket: Arc<UdpSocket>,
+        mut inbox: Option<mpsc::Receiver<Vec<u8>>>,
+        server: SocketAddr,
+        username: &str,
+        password: &str,
+        timeout: Duration,
+    ) -> Result<(Self, Allocation), TurnError> {
         let prazo = Instant::now() + timeout;
         let txid = new_transaction_id()?;
         let pedido = MessageBuilder::new(ALLOCATE, Class::Request, txid)
@@ -163,11 +209,13 @@ impl TurnClient {
             .fingerprint()
             .build()
             .ok_or_else(too_long)?;
-        let resposta = transact(&socket, server, &pedido, txid, ALLOCATE, prazo).await?;
+        let entrada = inbound(&mut inbox);
+        let resposta = transact(&socket, entrada, server, &pedido, txid, ALLOCATE, prazo).await?;
         let (realm, nonce) = challenge(&Message::parse(&resposta)?)?;
 
         let mut cliente = Self {
             socket,
+            inbox,
             server,
             username: username.to_owned(),
             password: password.to_owned(),
@@ -258,6 +306,7 @@ impl TurnClient {
             let bytes = self.encode(pedido, txid)?;
             let resposta = transact(
                 &self.socket,
+                inbound(&mut self.inbox),
                 self.server,
                 &bytes,
                 txid,
@@ -303,16 +352,25 @@ impl TurnClient {
     }
 }
 
+/// A fonte das respostas: a caixa de entrada, se houver, ou o próprio socket.
+fn inbound(inbox: &mut Option<mpsc::Receiver<Vec<u8>>>) -> Inbound<'_> {
+    match inbox {
+        Some(caixa) => Inbound::Inbox(caixa),
+        None => Inbound::Socket,
+    }
+}
+
 /// Uma transação: devolve a cópia da primeira resposta (sucesso ou erro) de `method` com `txid`.
 async fn transact(
     socket: &UdpSocket,
+    entrada: Inbound<'_>,
     server: SocketAddr,
     pedido: &[u8],
     txid: TransactionId,
     method: u16,
     prazo: Instant,
 ) -> Result<Vec<u8>, TurnError> {
-    let resposta = exchange(socket, server, pedido, prazo, |bytes| {
+    let resposta = exchange(socket, entrada, server, pedido, prazo, |bytes| {
         let mensagem = Message::parse(bytes).ok()?;
         let e_resposta = matches!(mensagem.class, Class::Success | Class::Error);
         (e_resposta && mensagem.txid == txid && mensagem.method == method).then(|| bytes.to_vec())

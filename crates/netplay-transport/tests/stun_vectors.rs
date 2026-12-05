@@ -2,13 +2,18 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use netplay_transport::stun::{
-    binding_request, encode_xor_address, parse_mapped_address, reflexive_address, Class, Message,
-    MessageBuilder, StunError, TransactionId, ATTR_XOR_MAPPED_ADDRESS, BINDING, MAGIC_COOKIE,
+    binding_request, encode_xor_address, parse_mapped_address, reflexive_address,
+    reflexive_address_with_inbox, Class, Message, MessageBuilder, StunError, TransactionId,
+    ATTR_XOR_MAPPED_ADDRESS, BINDING, MAGIC_COOKIE,
 };
+use netplay_transport::turn::TurnClient;
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 
 const TXID: TransactionId = [
     0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
@@ -302,4 +307,69 @@ async fn reflexive_address_times_out_without_an_answer() {
     assert_eq!(resultado, Err(StunError::Timeout));
     assert!(inicio.elapsed() >= Duration::from_millis(300));
     assert!(inicio.elapsed() < Duration::from_secs(2));
+}
+
+/// Servidor STUN falso que responde um Binding com o endereço de quem perguntou.
+async fn answer_with_the_origin(servidor: UdpSocket) {
+    let mut buf = [0u8; 64];
+    let (n, origem) = servidor.recv_from(&mut buf).await.unwrap();
+    let pedido = Message::parse(&buf[..n]).unwrap();
+    assert_eq!((pedido.method, pedido.class), (BINDING, Class::Request));
+    let resposta = MessageBuilder::new(BINDING, Class::Success, pedido.txid)
+        .attribute(
+            ATTR_XOR_MAPPED_ADDRESS,
+            &encode_xor_address(origem, pedido.txid),
+        )
+        .build()
+        .unwrap();
+    servidor.send_to(&resposta, origem).await.unwrap();
+}
+
+#[tokio::test]
+async fn reflexive_address_through_an_inbox() {
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let proprio = socket.local_addr().unwrap();
+    let encaminhados = Arc::new(AtomicU32::new(0));
+    let contador = Arc::clone(&encaminhados);
+    let (primeiro, segundo) = with_fake_server(answer_with_the_origin, |a| async move {
+        with_fake_server(answer_with_the_origin, |b| async move {
+            // Um leitor só, como o dono do socket da partida: separa o STUN pela origem.
+            let (caixa_a, mut entrada_a) = mpsc::channel(8);
+            let (caixa_b, mut entrada_b) = mpsc::channel(8);
+            let leitor = Arc::clone(&socket);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1500];
+                loop {
+                    let (n, origem) = leitor.recv_from(&mut buf).await.unwrap();
+                    let dados = buf[..n].to_vec();
+                    if !TurnClient::is_stun(&dados) {
+                        continue;
+                    }
+                    let caixa = if origem == a {
+                        &caixa_a
+                    } else if origem == b {
+                        &caixa_b
+                    } else {
+                        continue;
+                    };
+                    contador.fetch_add(1, Ordering::SeqCst);
+                    if caixa.send(dados).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let prazo = Duration::from_secs(2);
+            tokio::join!(
+                reflexive_address_with_inbox(&socket, &mut entrada_a, a, prazo),
+                reflexive_address_with_inbox(&socket, &mut entrada_b, b, prazo),
+            )
+        })
+        .await
+    })
+    .await;
+    assert_eq!(primeiro, Ok(proprio));
+    assert_eq!(segundo, Ok(proprio));
+    // Cada servidor respondeu uma vez, e as duas respostas passaram pelo leitor único: nenhum
+    // Binding leu o socket por conta própria.
+    assert_eq!(encaminhados.load(Ordering::SeqCst), 2);
 }
