@@ -5,14 +5,19 @@
 //! `attach` e o codificador nunca percebe: as portas continuam as mesmas. As threads leitoras
 //! repassam cada datagrama como veio, menos os de mais de `MAX_RTP_PACKET` bytes, que descartam
 //! e contam; separar mídia de lixo é trabalho da sessão.
+//!
+//! As leitoras esperam sem limite de tempo: no Windows, uma leitura com prazo pode perder o
+//! datagrama que chega no instante em que o prazo vence. Para parar uma leitora, quem a possui
+//! levanta a bandeira de parada e manda um datagrama ao próprio soquete dela (o datagrama de
+//! despertar); a leitora olha a bandeira assim que qualquer leitura volta, antes de tratar o que
+//! leu. `stop_reader` faz essa parada, aqui e na leitora da rede do publicador.
 
-use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{Builder, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::net::bind_rtp_pair;
 use crate::rtp::MAX_RTP_PACKET;
@@ -44,8 +49,12 @@ const READ_BUF: usize = MAX_RTP_PACKET + 1;
 /// A biblioteca padrão não o traduz para um `ErrorKind` estável, então ele é reconhecido pelo
 /// código. Em outro sistema nenhum erro tem esse número.
 const WSAEMSGSIZE: i32 = 10040;
-/// Prazo de leitura: limita quanto `drop` espera a thread notar a bandeira de parada.
-const READ_TIMEOUT: Duration = Duration::from_millis(100);
+/// Quanto a parada insiste com datagramas de despertar antes de deixar a leitora para trás.
+const STOP_LIMIT: Duration = Duration::from_secs(2);
+/// Pausa entre dois datagramas de despertar.
+const WAKE_PAUSE: Duration = Duration::from_millis(5);
+/// O datagrama de despertar. O conteúdo não importa: a leitora olha a bandeira antes dos bytes.
+const WAKE: [u8; 1] = [0];
 
 type Sink = Arc<Mutex<Option<SyncSender<Msg>>>>;
 
@@ -61,7 +70,9 @@ pub struct RtpIntake {
     sink: Sink,
     stop: Arc<AtomicBool>,
     discarded: Arc<AtomicU64>,
-    readers: Vec<JoinHandle<()>>,
+    /// Cada leitora, o soquete que ela lê (o mesmo, compartilhado: é por ele que a parada a
+    /// acorda) e o nome dela no aviso de `stop_reader`.
+    readers: Vec<(JoinHandle<()>, Arc<UdpSocket>, &'static str)>,
     // As vizinhas (porta + 1) ficam ligadas e ninguém as lê: o RTCP do codificador cai nelas.
     _neighbours: [UdpSocket; 2],
 }
@@ -73,11 +84,6 @@ impl RtpIntake {
         let (audio, audio_rtcp) = bind_rtp_pair()?;
         let video_port = local_port(&video)?;
         let audio_port = local_port(&audio)?;
-        for socket in [&video, &audio] {
-            socket
-                .set_read_timeout(Some(READ_TIMEOUT))
-                .map_err(|e| PublishError::Socket(e.kind()))?;
-        }
 
         let sink: Sink = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
@@ -91,17 +97,29 @@ impl RtpIntake {
             readers: Vec::new(),
             _neighbours: [video_rtcp, audio_rtcp],
         };
-        for (socket, track, name) in [
-            (video, Track::Video, "live-publish-rtp-video"),
-            (audio, Track::Audio, "live-publish-rtp-audio"),
+        for (socket, track, thread, label) in [
+            (
+                video,
+                Track::Video,
+                "live-publish-rtp-video",
+                "entrada RTP: a leitora do vídeo",
+            ),
+            (
+                audio,
+                Track::Audio,
+                "live-publish-rtp-audio",
+                "entrada RTP: a leitora do som",
+            ),
         ] {
+            let socket = Arc::new(socket);
+            let reader = socket.clone();
             let (sink, stop, discarded) = (sink.clone(), stop.clone(), discarded.clone());
             let handle = Builder::new()
-                .name(name.to_string())
-                .spawn(move || read_loop(socket, track, sink, stop, discarded))
+                .name(thread.to_string())
+                .spawn(move || read_loop(&reader, track, &sink, &stop, &discarded))
                 // Se falhar aqui, o `drop` de `intake` para e junta a leitora já criada.
                 .map_err(|e| PublishError::Socket(e.kind()))?;
-            intake.readers.push(handle);
+            intake.readers.push((handle, socket, label));
         }
         Ok(intake)
     }
@@ -135,10 +153,41 @@ impl RtpIntake {
 
 impl Drop for RtpIntake {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        for handle in self.readers.drain(..) {
-            let _ = handle.join();
+        self.stop.store(true, Ordering::Release);
+        for (reader, socket, label) in self.readers.drain(..) {
+            stop_reader(reader, &socket, label);
         }
+    }
+}
+
+/// Para a leitora `reader`, que lê `socket` e cuja bandeira de parada já está levantada: manda
+/// o datagrama de despertar ao próprio soquete, confere se a thread terminou, faz uma pausa
+/// curta e repete. A thread que terminou é juntada. A que não termina em `STOP_LIMIT` fica para
+/// trás sem ser juntada, com um aviso no log: parar nunca trava.
+///
+/// O datagrama vai ao endereço local do soquete, o que serve a qualquer endereço em que ele
+/// esteja ligado (127.0.0.1, um endereço da máquina, IPv6). Um envio que falha (o buffer do
+/// soquete cheio, por exemplo) se repete na volta seguinte. `label` nomeia a leitora no aviso,
+/// que não leva endereço nem porta.
+pub(crate) fn stop_reader(reader: JoinHandle<()>, socket: &UdpSocket, label: &str) {
+    let target = socket.local_addr();
+    let start = Instant::now();
+    loop {
+        if reader.is_finished() {
+            let _ = reader.join();
+            return;
+        }
+        if start.elapsed() >= STOP_LIMIT {
+            log::warn!(
+                "{label} não parou {} s depois de acordada; segue sem ser esperada",
+                STOP_LIMIT.as_secs()
+            );
+            return;
+        }
+        if let Ok(to) = target {
+            let _ = socket.send_to(&WAKE, to);
+        }
+        std::thread::sleep(WAKE_PAUSE);
     }
 }
 
@@ -154,24 +203,28 @@ fn lock(sink: &Sink) -> std::sync::MutexGuard<'_, Option<SyncSender<Msg>>> {
     sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// O laço de uma leitora: espera cada datagrama sem limite de tempo e o repassa ao destino.
 fn read_loop(
-    socket: UdpSocket,
+    socket: &UdpSocket,
     track: Track,
-    sink: Sink,
-    stop: Arc<AtomicBool>,
-    discarded: Arc<AtomicU64>,
+    sink: &Sink,
+    stop: &AtomicBool,
+    discarded: &AtomicU64,
 ) {
     let mut buf = [0u8; READ_BUF];
-    while !stop.load(Ordering::Relaxed) {
-        let len = match socket.recv_from(&mut buf) {
+    while !stop.load(Ordering::Acquire) {
+        let read = socket.recv_from(&mut buf);
+        // A bandeira vem antes do que foi lido: o datagrama de despertar nunca vira mídia.
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let len = match read {
             // Uma leitura que enche o buffer passou do limite (e pode ter sido cortada).
             Ok((len, _)) if len > MAX_RTP_PACKET => {
                 discarded.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             Ok((len, _)) => len,
-            // Tempo esgotado (WouldBlock no Unix, TimedOut no Windows) é o caso ocioso normal.
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
             // O datagrama maior que o buffer, no Windows.
             Err(e) if e.raw_os_error() == Some(WSAEMSGSIZE) => {
                 discarded.fetch_add(1, Ordering::Relaxed);
@@ -184,7 +237,7 @@ fn read_loop(
                 continue;
             }
         };
-        let guard = lock(&sink);
+        let guard = lock(sink);
         if let Some(tx) = guard.as_ref() {
             if let Err(TrySendError::Full(_)) = tx.try_send(Msg::Rtp(track, buf[..len].to_vec())) {
                 discarded.fetch_add(1, Ordering::Relaxed);
@@ -202,6 +255,7 @@ mod tests {
 
     use super::{Msg, RtpIntake, QUEUE};
     use crate::rtp::MAX_RTP_PACKET;
+    use crate::testkit::rtp_packet;
     use crate::Track;
 
     const CEILING: Duration = Duration::from_secs(2);
@@ -250,7 +304,7 @@ mod tests {
         let intake = RtpIntake::bind().unwrap();
         send(intake.video_port(), b"early");
         // Pausa legítima: não há como saber que a leitora consumiu o datagrama sem destino.
-        // A leitora está bloqueada em recv, então 300 ms (3 ciclos do prazo) sobram.
+        // A leitora está bloqueada em recv e acorda com ele, então 300 ms sobram.
         std::thread::sleep(Duration::from_millis(300));
         let (tx, rx) = sync_channel(QUEUE);
         intake.attach(tx);
@@ -356,6 +410,280 @@ mod tests {
         // No Windows a contagem depende do código de erro do sistema (ver
         // `RtpIntake::discarded`).
         assert_eq!(discarded.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn the_rtp_sockets_have_no_read_timeout() {
+        let intake = RtpIntake::bind().unwrap();
+        assert_eq!(intake.readers.len(), 2);
+        for (_, socket, label) in &intake.readers {
+            assert_eq!(socket.read_timeout().unwrap(), None, "{label}");
+        }
+    }
+
+    /// Solta `intake` numa thread à parte e diz se o `drop` voltou dentro de `deadline`: uma
+    /// regressão falha o teste em vez de travar a suíte.
+    fn drop_within(intake: RtpIntake, deadline: Duration) -> bool {
+        let (done_tx, done) = sync_channel(1);
+        std::thread::spawn(move || {
+            drop(intake);
+            let _ = done_tx.send(());
+        });
+        done.recv_timeout(deadline).is_ok()
+    }
+
+    #[test]
+    fn drop_returns_when_no_packet_ever_arrived() {
+        let intake = RtpIntake::bind().unwrap();
+        assert!(drop_within(intake, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn drop_returns_while_packets_arrive() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let intake = RtpIntake::bind().unwrap();
+        let ports = [intake.video_port(), intake.audio_port()];
+        let stop = Arc::new(AtomicBool::new(false));
+        let flowing = Arc::new(AtomicBool::new(false));
+        let sending = {
+            let (stop, flowing) = (stop.clone(), flowing.clone());
+            std::thread::spawn(move || {
+                let from = sender();
+                while !stop.load(Ordering::Relaxed) {
+                    for port in ports {
+                        let _ = from.send_to(b"media", (Ipv4Addr::LOCALHOST, port));
+                    }
+                    flowing.store(true, Ordering::Relaxed);
+                }
+            })
+        };
+        let start = Instant::now();
+        while !flowing.load(Ordering::Relaxed) && start.elapsed() < CEILING {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let returned = drop_within(intake, Duration::from_secs(1));
+        stop.store(true, Ordering::Relaxed);
+        sending.join().unwrap();
+        assert!(returned);
+    }
+
+    #[test]
+    fn the_wake_datagram_is_not_delivered() {
+        let intake = RtpIntake::bind().unwrap();
+        let (tx, rx) = sync_channel(QUEUE);
+        intake.attach(tx);
+        assert!(drop_within(intake, Duration::from_secs(1)));
+        // Sem o intake o destino fechou: o que estivesse nele sairia antes do erro.
+        assert!(rx.recv().is_err(), "o destino recebeu algo");
+    }
+
+    /// Uma leitora de teste bloqueada em `socket` como as de verdade (lê até a bandeira subir).
+    fn blocked_reader(
+        socket: std::sync::Arc<UdpSocket>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            while !stop.load(Ordering::Acquire) {
+                let _ = socket.recv_from(&mut buf);
+            }
+        })
+    }
+
+    /// Para uma leitora bloqueada num soquete ligado a `ip` e diz quanto a parada levou.
+    fn time_to_stop_a_reader_on(ip: std::net::IpAddr) -> Duration {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let socket = Arc::new(UdpSocket::bind((ip, 0)).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = blocked_reader(socket.clone(), stop.clone());
+        stop.store(true, Ordering::Release);
+        let start = Instant::now();
+        super::stop_reader(reader, &socket, "teste");
+        start.elapsed()
+    }
+
+    #[test]
+    fn the_wake_reaches_a_reader_on_loopback_and_on_a_routed_address() {
+        use std::net::{IpAddr, Ipv6Addr};
+
+        let mut addresses = vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ];
+        // O endereço da máquina por onde sai o tráfego para fora (192.0.2.1 é de documentação:
+        // nada é enviado). Numa máquina sem rota para fora, sobra só o loopback.
+        if let Ok(routed) = crate::net::local_ip_for(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))) {
+            addresses.push(routed);
+        }
+        for ip in addresses {
+            let took = time_to_stop_a_reader_on(ip);
+            assert!(took < Duration::from_secs(1), "{ip}: {took:?}");
+        }
+    }
+
+    #[test]
+    fn a_reader_that_does_not_end_is_left_behind() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc::channel;
+        use std::sync::Arc;
+
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // Uma thread que não olha o soquete: só sai quando o teste mandar.
+        let (release, held) = channel::<()>();
+        let ended = Arc::new(AtomicBool::new(false));
+        let stuck = {
+            let ended = ended.clone();
+            std::thread::spawn(move || {
+                let _ = held.recv();
+                ended.store(true, Ordering::Release);
+            })
+        };
+
+        let start = Instant::now();
+        super::stop_reader(stuck, &socket, "teste");
+        let took = start.elapsed();
+        assert!(took >= super::STOP_LIMIT, "{took:?}");
+        assert!(
+            took < super::STOP_LIMIT + Duration::from_secs(1),
+            "{took:?}"
+        );
+        assert!(!ended.load(Ordering::Acquire));
+
+        // A thread deixada para trás sai assim que liberada.
+        drop(release);
+        let waiting = Instant::now();
+        while !ended.load(Ordering::Acquire) && waiting.elapsed() < CEILING {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ended.load(Ordering::Acquire));
+    }
+
+    /// Um gerador pseudoaleatório pequeno (xorshift64), para as pausas do teste longo.
+    struct Xorshift(u64);
+
+    impl Xorshift {
+        fn seeded(index: u64) -> Xorshift {
+            let clock = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64;
+            Xorshift((clock ^ index.wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1)
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    #[test]
+    #[ignore = "tempo real: cerca de 60 s com a máquina carregada"]
+    fn a_pause_of_about_a_tenth_of_a_second_loses_nothing() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::sync::Arc;
+
+        const INTAKES: usize = 12;
+        const RUN: Duration = Duration::from_secs(60);
+
+        // Carga: duas threads ocupadas por núcleo, durante o teste inteiro.
+        let busy_stop = Arc::new(AtomicBool::new(false));
+        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let busy: Vec<_> = (0..parallelism * 2)
+            .map(|_| {
+                let stop = busy_stop.clone();
+                std::thread::spawn(move || {
+                    let mut x = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+                    }
+                })
+            })
+            .collect();
+
+        let intakes: Vec<RtpIntake> = (0..INTAKES).map(|_| RtpIntake::bind().unwrap()).collect();
+        // Um destino por intake e uma thread que o esvazia contando o que chega.
+        let delivered: Vec<Arc<AtomicU64>> = intakes
+            .iter()
+            .map(|intake| {
+                let (tx, rx) = sync_channel(QUEUE);
+                intake.attach(tx);
+                let count = Arc::new(AtomicU64::new(0));
+                let counting = count.clone();
+                std::thread::spawn(move || {
+                    // Termina quando o intake sai de escopo e o destino fecha.
+                    for msg in rx.iter() {
+                        if matches!(msg, Msg::Rtp(..)) {
+                            counting.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+                count
+            })
+            .collect();
+
+        // Um remetente por porta: RTP válido, sequência crescente, pausa de 100 a 118 ms.
+        let deadline = Instant::now() + RUN;
+        let senders: Vec<_> = intakes
+            .iter()
+            .flat_map(|intake| [intake.video_port(), intake.audio_port()])
+            .enumerate()
+            .map(|(index, port)| {
+                std::thread::spawn(move || {
+                    let mut random = Xorshift::seeded(index as u64);
+                    let socket = sender();
+                    let mut sequence = random.next() as u16;
+                    let mut sent = 0u64;
+                    while Instant::now() < deadline {
+                        let packet = rtp_packet(96, false, sequence, sent as u32, &[0x65; 200]);
+                        socket
+                            .send_to(&packet, (Ipv4Addr::LOCALHOST, port))
+                            .unwrap();
+                        sent += 1;
+                        sequence = sequence.wrapping_add(1);
+                        let pause = 100 + random.next() % 19;
+                        std::thread::sleep(Duration::from_millis(pause));
+                    }
+                    sent
+                })
+            })
+            .collect();
+        let sent_per_port: Vec<u64> = senders.into_iter().map(|s| s.join().unwrap()).collect();
+        busy_stop.store(true, Ordering::Relaxed);
+        for thread in busy {
+            thread.join().unwrap();
+        }
+
+        // Cada intake recebe de dois remetentes (vídeo e som).
+        let sent: Vec<u64> = sent_per_port.chunks(2).map(|c| c[0] + c[1]).collect();
+        let all_in = || {
+            delivered
+                .iter()
+                .zip(&sent)
+                .all(|(d, s)| d.load(Ordering::Relaxed) >= *s)
+        };
+        let waiting = Instant::now();
+        while !all_in() && waiting.elapsed() < CEILING {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let got: Vec<u64> = delivered
+            .iter()
+            .map(|d| d.load(Ordering::Relaxed))
+            .collect();
+        let total_sent: u64 = sent.iter().sum();
+        let total_got: u64 = got.iter().sum();
+        assert_eq!(
+            got,
+            sent,
+            "enviados {total_sent}, entregues {total_got}, perdidos {}",
+            total_sent.saturating_sub(total_got)
+        );
     }
 
     #[test]

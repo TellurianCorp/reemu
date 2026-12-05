@@ -13,6 +13,12 @@
 //! a cada volta, e o laço então fecha a sessão, envia o que ela tiver a enviar naquele momento
 //! e termina, sem esperar a biblioteca dar o fechamento por concluído.
 //!
+//! A leitora da rede espera sem limite de tempo: no Windows, uma leitura com prazo pode perder o
+//! datagrama que chega no instante em que o prazo vence. Para pará-la, a parada manda um
+//! datagrama ao próprio soquete de rede (o datagrama de despertar, ver `intake::stop_reader`),
+//! e a leitora olha a bandeira assim que a leitura volta, antes de pôr o que leu na fila. Isso
+//! vale também quando o laço já acabou sozinho (uma sessão que falhou) e nada mais chega da rede.
+//!
 //! O laço roda dentro de `run_guarded`: um pânico (da biblioteca, por exemplo) não mata a
 //! thread em silêncio, sai como `Failed(Engine)`.
 //!
@@ -20,7 +26,6 @@
 //! `PendingPublisher` e `Publisher` não derivam `Debug`. O log diz só números e nomes de
 //! eventos.
 
-use std::io::ErrorKind;
 use std::net::{IpAddr, UdpSocket};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,15 +34,13 @@ use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::intake::{Msg, QUEUE};
+use crate::intake::{stop_reader, Msg, QUEUE};
 use crate::net::local_ip_for;
 use crate::session::{Session, Step};
 use crate::{FailReason, PublishError, PublisherEvent, RtpIntake};
 
 /// Intervalo das estatísticas de `PublisherConfig::new`.
 const DEFAULT_STATS_INTERVAL: Duration = Duration::from_secs(10);
-/// Prazo de leitura do soquete de rede: limita quanto a parada espera a leitora notar a bandeira.
-const READ_TIMEOUT: Duration = Duration::from_millis(100);
 /// Espera máxima do laço na fila: a bandeira de parada é vista pelo menos com esta frequência.
 const MAX_WAIT: Duration = Duration::from_millis(100);
 /// Espera mínima do laço na fila, para não girar em falso quando a hora pedida já passou.
@@ -122,9 +125,18 @@ impl PendingPublisher {
             ..
         } = self;
         session.accept_answer(answer_sdp)?;
-        socket
-            .set_read_timeout(Some(READ_TIMEOUT))
-            .map_err(socket_error)?;
+        Publisher::launch(session, socket, intake)
+    }
+}
+
+impl Publisher {
+    /// Liga `session` (com a resposta já aceita) ao soquete de rede e a `intake`: as duas
+    /// threads começam e, por último, a mídia do `intake` passa a vir para esta publicação.
+    fn launch(
+        session: Session,
+        socket: UdpSocket,
+        intake: &RtpIntake,
+    ) -> Result<Publisher, PublishError> {
         let socket = Arc::new(socket);
         let payload_types = (session.video_pt(), session.audio_pt());
 
@@ -150,7 +162,9 @@ impl PendingPublisher {
             events,
             wake: queue.clone(),
             stop: stop.clone(),
-            threads: vec![main],
+            main: Some(main),
+            net: None,
+            socket: socket.clone(),
         };
 
         let reader = NetReader {
@@ -163,7 +177,7 @@ impl PendingPublisher {
             .name("live-publish-net".to_string())
             .spawn(move || reader.run())
             .map_err(socket_error)?;
-        publisher.threads.push(net);
+        publisher.net = Some(net);
 
         // Por último: até aqui uma falha não tira a mídia de uma publicação anterior.
         intake.attach(queue);
@@ -196,7 +210,13 @@ pub struct Publisher {
     /// Para acordar o laço na parada; a parada não depende dele (ver `shutdown`).
     wake: SyncSender<Msg>,
     stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
+    /// A thread do laço (`live-publish-loop`), até ser juntada.
+    main: Option<JoinHandle<()>>,
+    /// A leitora da rede (`live-publish-net`), até ser juntada ou deixada para trás.
+    net: Option<JoinHandle<()>>,
+    /// O soquete de rede, o mesmo que a leitora lê: é por ele que a parada a acorda, também
+    /// depois que o laço acabou sozinho e soltou a parte dele.
+    socket: Arc<UdpSocket>,
 }
 
 impl Publisher {
@@ -210,8 +230,11 @@ impl Publisher {
     }
 
     /// Encerra a publicação: avisa o servidor se a conexão estava de pé, espera as duas
-    /// threads e fecha o soquete de rede. Volta em pouco tempo (por volta de 100 ms) mesmo
-    /// sem rede. Soltar o `Publisher` sem chamar `stop` faz o mesmo.
+    /// threads e fecha o soquete de rede. Volta em pouco tempo mesmo sem rede: o laço vê o
+    /// pedido na hora (com a fila cheia, em até 100 ms) e a leitora da rede é acordada por um
+    /// datagrama ao próprio soquete. Uma leitora que não termina em 2 s fica para trás, com um
+    /// aviso no log, e `stop` volta assim mesmo. Soltar o `Publisher` sem chamar `stop` faz o
+    /// mesmo.
     ///
     /// A mídia que chegar ao `RtpIntake` depois disso é descartada, até outra publicação
     /// começar nele.
@@ -224,8 +247,14 @@ impl Publisher {
         // Só para acordar o laço mais cedo. Com a fila cheia de mídia o envio falha, e a
         // bandeira basta: o laço a olha a cada volta.
         let _ = self.wake.try_send(Msg::Stop);
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
+        if let Some(main) = self.main.take() {
+            let _ = main.join();
+        }
+        // Com o laço terminado a fila fechou: uma leitora presa no envio à fila já saiu. Presa
+        // no soquete, ela só volta com o datagrama de despertar, também quando o laço acabou
+        // sozinho muito antes e nada mais chega da rede.
+        if let Some(net) = self.net.take() {
+            stop_reader(net, &self.socket, "publicador: a leitora da rede");
         }
     }
 }
@@ -360,18 +389,19 @@ struct NetReader {
 }
 
 impl NetReader {
+    /// Espera cada datagrama da rede sem limite de tempo e o põe na fila.
     fn run(self) {
         let mut buf = vec![0u8; READ_BUF];
         while !self.stop.load(Ordering::Acquire) {
-            let (len, from) = match self.socket.recv_from(&mut buf) {
+            let read = self.socket.recv_from(&mut buf);
+            // A bandeira vem antes do que foi lido: o datagrama de despertar não vai à sessão.
+            if self.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let (len, from) = match read {
                 Ok(read) => read,
-                // Tempo esgotado (WouldBlock no Unix, TimedOut no Windows) é o caso ocioso.
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    continue
-                }
-                // Qualquer outro erro de leitura não encerra a leitora: no Windows, um envio
-                // anterior a um candidato morto faz a leitura seguinte falhar com "conexão
-                // reiniciada".
+                // Um erro de leitura não encerra a leitora: no Windows, um envio anterior a um
+                // candidato morto faz a leitura seguinte falhar com "conexão reiniciada".
                 Err(_) => {
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
@@ -400,10 +430,10 @@ mod tests {
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
-    use std::sync::mpsc::channel;
+    use std::sync::mpsc::{channel, RecvTimeoutError};
 
     use super::{run_guarded, PendingPublisher, Publisher, PublisherConfig};
-    use crate::testkit::{rtp_packet, LivePeer, Peer, Received, CEILING};
+    use crate::testkit::{rtp_packet, Link, LivePeer, Peer, Received, CEILING};
     use crate::{FailReason, PublishError, PublishStats, PublisherEvent, RtpIntake, Track};
 
     /// Primeiro byte do payload de vídeo do FFmpeg de mentira (um NAL IDR de H.264).
@@ -665,6 +695,79 @@ mod tests {
         assert!(
             done.recv_timeout(deadline).is_ok(),
             "stop() não voltou em {deadline:?}"
+        );
+    }
+
+    #[test]
+    fn the_network_socket_has_no_read_timeout() {
+        let intake = RtpIntake::bind().unwrap();
+        let (publisher, _peer) = publish(&intake, |answer| answer);
+        assert_eq!(publisher.socket.read_timeout().unwrap(), None);
+        publisher.stop();
+    }
+
+    #[test]
+    fn stop_returns_when_the_server_is_silent() {
+        let intake = RtpIntake::bind().unwrap();
+        let pending = PendingPublisher::new(config()).unwrap();
+        let mut peer = Peer::on_socket();
+        let server = peer.addr();
+        let answer = peer.answer(pending.offer_sdp());
+        let peer = peer.serve();
+        let publisher = pending.start(&answer, &intake).unwrap();
+        wait_connected(&publisher);
+
+        // O `Peer` para de vez e um soquete mudo toma o endereço dele: o que o publicador envia
+        // chega a algum lugar (sem o aviso de porta inalcançável, que no Windows faria a
+        // leitura voltar com erro), e nada volta.
+        drop(peer);
+        let freeing = Instant::now();
+        let _silent = loop {
+            match UdpSocket::bind(server) {
+                Ok(socket) => break socket,
+                Err(e) => assert!(freeing.elapsed() < Duration::from_secs(1), "{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // Pausa legítima: o cenário é o de um servidor calado, e não há sinal de que a leitora
+        // está parada no soquete; 200 ms sem nada chegar a deixam lá.
+        std::thread::sleep(Duration::from_millis(200));
+        stop_within(publisher, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn drop_returns_after_the_loop_ended_by_itself() {
+        let intake = RtpIntake::bind().unwrap();
+        // A sessão falha como em `peer_closing_reports_failed_closed`: o servidor a encerra.
+        let mut link = Link::new(Duration::from_secs(1));
+        link.connect();
+        link.peer.close();
+        link.run(50);
+        assert_eq!(link.count(&PublisherEvent::Failed(FailReason::Closed)), 1);
+        let Link { session, .. } = link;
+        // Um soquete de rede a que nada chega.
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let publisher = Publisher::launch(session, socket, &intake).unwrap();
+
+        // O laço acaba sozinho e fecha o canal de eventos; a leitora da rede segue bloqueada.
+        let deadline = Instant::now() + CEILING;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match publisher.events().recv_timeout(left) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!("o laço não acabou sozinho"),
+            }
+        }
+
+        let (done_tx, done) = channel();
+        std::thread::spawn(move || {
+            drop(publisher);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done.recv_timeout(Duration::from_secs(1)).is_ok(),
+            "soltar o Publisher não voltou em 1 s"
         );
     }
 
