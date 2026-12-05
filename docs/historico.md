@@ -646,7 +646,28 @@ Infra:
         primeiro no ar, os dois no mesmo par de portas locais: o servidor
         aceitou o segundo (201) e encerrou o primeiro, que informou
         `Failed(Closed)`; o segundo conectou e o caminho continuou pronto.
-  - O que as próximas camadas precisam saber (medido):
+      - Quem assistia durante essa troca não sobreviveu: o Chrome congelou
+        no instante da troca, marcou `disconnected` cerca de 7 s depois e
+        não voltou sozinho nos 16 s seguintes. Uma sessão nova de leitura,
+        aberta depois da troca, tocou normalmente (30 quadros por segundo).
+      - Um datagrama de 2040 bytes enviado à porta local de vídeo foi
+        descartado e contado (`dropped: 1`); a transmissão seguiu e quem
+        assistia não percebeu. Antes da correção da revisão final a thread
+        do laço morria em pânico dentro da biblioteca e a transmissão parava
+        sem nenhum evento.
+      - Três datagramas de outra origem (SSRC) enviados à porta local de
+        áudio foram descartados e contados (`dropped: 3`), com 0 perdas para
+        quem assistia. Antes da correção eram repassados ao servidor.
+      - Servidor de teste configurado para anunciar um nome de host no lugar
+        do IP: ele mesmo resolve o nome e a resposta só traz candidatos com
+        IP (IPv4 e IPv6); a crate conectou e a mídia chegou.
+      - A rodada de 45 s, o encerramento pelo servidor e a troca de
+        publicador foram repetidos depois das correções da revisão final,
+        com os mesmos resultados. Nas cinco execuções desse dia o `Connected`
+        saiu de 7 a 203 ms depois de enviada a oferta, com o POST do WHIP
+        levando de 3 a 7 ms.
+  - O que as próximas camadas precisam saber (medido contra o servidor de
+    teste, salvo onde o item diz outra coisa):
     - Rede que fica muda só vira `Disconnected` após cerca de 21 s (tempos
       padrão do STUN da biblioteca: 250 ms inicial, 3 s no máximo, 9
       retransmissões). A conexão volta sozinha só se o servidor continuar
@@ -659,10 +680,16 @@ Infra:
       deve responder a cada pedido com um quadro-chave forçado.
     - Depois do `stop()` o servidor já derrubou a sessão (recebeu o nosso
       fechamento), então o DELETE do WHIP responde 404.
+    - Trocar de sessão no mesmo caminho derruba a sessão anterior e quem
+      assiste: o servidor de teste encerra o publicador antigo assim que
+      chega o POST do novo (o `Failed(Closed)` do antigo durante uma troca é
+      esperado) e os leitores só voltam abrindo uma sessão nova de leitura.
     - Antes de aceita a resposta, nada da rede chega à biblioteca. Depois, um
       datagrama só chega se ela o reconhece como desta sessão: STUN com as
       credenciais da sessão; qualquer outro tráfego, só de um endereço que o
-      ICE já validou. O resto é ignorado, sem contar e sem log.
+      ICE já validou. O resto é ignorado, sem contar e sem log. Estabelecido
+      pelos testes da crate e pela leitura da biblioteca; contra o servidor
+      de teste só o caminho normal rodou.
     - Pacotes que chegam às portas locais antes da conexão são descartados e
       contados (`dropped`).
     - Um remetente só por porta em cada sessão: cada trilha trava na origem
@@ -673,23 +700,28 @@ Infra:
     - Canal de eventos fechado quer dizer que a publicação acabou: trate como
       um `Failed`.
     - O app nunca deve ligar o TRACE dos alvos de log `str0m` e `is`: esses
-      registros levam as credenciais do ICE.
+      registros levam as credenciais do ICE. Lido no código da biblioteca,
+      não medido.
     - Um pânico da biblioteca na thread do laço sai como `Failed(Engine)`.
+      Coberto por teste da crate; nunca provocado contra um servidor.
   - Não verificado:
     - Cliente atrás de roteador doméstico contra o servidor de mídia de
       produção: tudo acima rodou numa máquina só, por loopback.
     - Linux fora do CI: os testes de soquete e thread rodaram dez vezes
       seguidas só no Windows; no Linux rodam uma vez por execução do CI.
-    - Se quem assiste (leitor WHEP) sobrevive à troca quando um segundo
-      publicador toma o caminho, e se o servidor de mídia de produção se
-      comporta do mesmo modo nessa troca (aceitar o segundo publicador no
-      mesmo caminho).
+    - Se o servidor de mídia de produção se comporta do mesmo modo na troca
+      de publicador (aceitar o segundo no mesmo caminho e cortar quem
+      assiste).
     - Se o `str0m` tenta primeiro um candidato remoto morto de prioridade
       maior no Linux (no Windows tenta, e o leitor sobrevive ao erro de
       leitura resultante).
     - O provedor de criptografia usado fora do Windows (`rust-crypto`) nunca
       falou com um servidor de mídia real: a execução ponta a ponta foi só no
       Windows.
+    - Uma resposta com nome de host literal numa linha de candidato: o
+      servidor de teste nunca produz uma.
+    - Sincronia de áudio e vídeo para quem assiste: as duas faixas saem com
+      identificadores de fluxo separados; medir com jogo de verdade no PR 2.
   - Documentação oficial usada: RTP, RFC 3550 seção 5.1 (cabeçalho) e 5.3.1
     (extensão); separação de RTP e RTCP pelo tipo de payload, RFC 5761 seção
     4; H.264 em RTP, RFC 6184 seção 8.1 (`profile-level-id`,
