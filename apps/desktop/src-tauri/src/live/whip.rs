@@ -9,6 +9,9 @@ use std::time::Duration;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use reqwest::StatusCode;
 
+/// Tamanho máximo aceito para o SDP de resposta (o real tem poucos KB).
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
+
 /// Resposta do servidor à oferta. Guarda o SDP, por isso não deriva `Debug`.
 pub struct WhipAnswer {
     pub sdp: String,
@@ -72,14 +75,36 @@ pub async fn post_offer(
         .headers()
         .get(LOCATION)
         .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|loc| !loc.is_empty())
         .and_then(|loc| base.join(loc).ok())
         .filter(|target| target.origin() == base.origin())
         .map(String::from);
-    let sdp = resp.text().await.map_err(|_| WhipError::Network)?;
-    if sdp.trim().is_empty() {
+    let sdp = read_answer(resp).await?;
+    Ok(WhipAnswer { sdp, resource })
+}
+
+/// Lê o corpo da resposta até `MAX_ANSWER_BYTES`, parando ao passar do limite, e só
+/// aceita um SDP (começa com `v=0`, ignorando espaço no início).
+async fn read_answer(mut resp: reqwest::Response) -> Result<String, WhipError> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_ANSWER_BYTES as u64)
+    {
         return Err(WhipError::BadAnswer);
     }
-    Ok(WhipAnswer { sdp, resource })
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| WhipError::Network)? {
+        if body.len() + chunk.len() > MAX_ANSWER_BYTES {
+            return Err(WhipError::BadAnswer);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let sdp = String::from_utf8(body).map_err(|_| WhipError::BadAnswer)?;
+    if !sdp.trim_start().starts_with("v=0") {
+        return Err(WhipError::BadAnswer);
+    }
+    Ok(sdp)
 }
 
 /// Encerra a sessão. Aceita 200, 204 e 404: depois de parar o publicador o servidor
@@ -229,6 +254,53 @@ mod tests {
             assert_eq!(answer.resource, None, "{loc}");
         }
     }
+
+    #[tokio::test]
+    async fn an_oversized_answer_is_refused() {
+        let server = MockServer::start().await;
+        let body = format!("v=0\r\n{}", "a".repeat(MAX_ANSWER_BYTES + 1));
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).set_body_string(body))
+            .mount(&server)
+            .await;
+        let err = post_offer(&http_client().unwrap(), &whip_url(&server), None, OFFER)
+            .await
+            .unwrap_err();
+        assert_eq!(err, WhipError::BadAnswer);
+    }
+
+    #[tokio::test]
+    async fn a_non_sdp_answer_is_refused() {
+        let http = http_client().unwrap();
+        for body in ["<html>erro</html>", "{\"error\":\"x\"}"] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(201).set_body_string(body))
+                .mount(&server)
+                .await;
+            let err = post_offer(&http, &whip_url(&server), None, OFFER)
+                .await
+                .unwrap_err();
+            assert_eq!(err, WhipError::BadAnswer, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blank_location_is_absent() {
+        let http = http_client().unwrap();
+        for loc in ["", "   "] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(created(Some(loc)))
+                .mount(&server)
+                .await;
+            let answer = post_offer(&http, &whip_url(&server), None, OFFER)
+                .await
+                .unwrap();
+            assert_eq!(answer.resource, None, "{loc:?}");
+        }
+    }
+
     #[tokio::test]
     async fn refusals_keep_the_code() {
         let http = http_client().unwrap();
