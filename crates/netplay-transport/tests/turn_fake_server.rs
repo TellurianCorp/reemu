@@ -222,8 +222,8 @@ fn channel_data_by_number_pads_and_refuses_oversize() {
 #[tokio::test]
 async fn stale_nonce_is_retried_once() {
     let uma_vez = Options {
-        password: PASSWORD,
         stale_nonces: 1,
+        ..HONEST
     };
     let (resultado, relatorio) = with_fake_turn(uma_vez, |servidor| async move {
         TurnClient::allocate(
@@ -245,8 +245,8 @@ async fn stale_nonce_is_retried_once() {
 
     // Vencido duas vezes seguidas: o cliente repete uma vez só e desiste com o 438.
     let duas_vezes = Options {
-        password: PASSWORD,
         stale_nonces: 2,
+        ..HONEST
     };
     let (resultado, relatorio) = with_fake_turn(duas_vezes, |servidor| async move {
         TurnClient::allocate(

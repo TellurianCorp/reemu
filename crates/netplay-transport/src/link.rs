@@ -5,9 +5,11 @@
 //! `IPV6_V6ONLY` desligado (sem IPv6, `0.0.0.0:0`), e levanta os candidatos em até 2 s. Lista de
 //! STUN vazia quer dizer sem STUN. Do preparo ao `connect` podem passar minutos (o código da
 //! partida vai de mão em mão pelo chat), e nesse meio tempo uma task mantém o socket quente e é a
-//! leitora única dele: a cada 15 s manda um Binding ao primeiro servidor STUN e descarta a
-//! resposta, para o mapeamento do NAT não expirar; entrega à caixa de entrada do cliente TURN o
-//! STUN que vem do servidor TURN; renova a alocação na metade do tempo de vida; e descarta o resto.
+//! leitora única dele: manda um Binding ao primeiro servidor STUN e, com relay, ao servidor TURN,
+//! na hora e depois a cada 15 s, e descarta as respostas, para os mapeamentos do NAT não expirarem
+//! (sem o do servidor TURN, a alocação fica presa a um mapeamento morto); entrega à caixa de
+//! entrada do cliente TURN o STUN que vem do servidor TURN; renova a alocação na metade do tempo
+//! de vida; e descarta o resto.
 //!
 //! **Conexão** ([`connect`]): para a task quente e espera ela soltar o socket. A sonda escolhe o
 //! caminho com o nonce derivado das duas impressões digitais ([`probe_nonce`]), esperando o outro
@@ -18,7 +20,8 @@
 //! do host já é o leitor do socket. No caminho direto o QUIC fica com o próprio socket da partida,
 //! e a alocação TURN, se havia, expira sozinha no servidor. Pelo relay, o QUIC usa o socket de
 //! relay (`relay_socket.rs`) e uma task, dona única do cliente TURN, renova a alocação na metade do
-//! tempo de vida e religa o canal a cada 4 minutos (a permissão que a ligação instala vive 5).
+//! tempo de vida e religa o canal logo depois da conexão e a cada 4 minutos (a permissão que a
+//! ligação instala vive 5, e a da sonda pode ter um minuto ou mais).
 //!
 //! **Link** ([`quic_link`]): o [`Link`] do motor sobre a conexão. Os datagramas vão e vêm como
 //! datagramas QUIC. O controle vai num stream bidirecional que o convidado abre e o host aceita (só
@@ -39,11 +42,11 @@
 //! **Fim**: o `stop` do link espera as duas threads, dá ao controle que estava na fila até 500 ms
 //! para sair e ser confirmado, fecha a conexão com código 0 e derruba o runtime sem esperar o pool
 //! bloqueante (`shutdown_background`), e volta em pouco mais de meio segundo. Soltar o [`Link`] sem
-//! o `stop` derruba o runtime na hora, sem o fecho: o outro lado vê o silêncio. Do outro lado, um
-//! fim limpo da conexão (código 0, ou o fim do stream de controle) e a inatividade de 15 s do QUIC
-//! não são erro do link: as leituras param e seguram os canais abertos, e quem decide que o par
-//! saiu ou sumiu é o motor (`Bye`, ou os 15 s de silêncio que dão `PeerLost`). Qualquer outra queda
-//! vira um único [`LinkError::Io`].
+//! o `stop` faz o mesmo fecho, uma vez só: o `stop` e o `Drop` passam pelo mesmo caminho. Do outro
+//! lado, um fim limpo da conexão (código 0, ou o fim do stream de controle) e a inatividade de 15 s
+//! do QUIC não são erro do link: as leituras param e seguram os canais abertos, e quem decide que o
+//! par saiu ou sumiu é o motor (`Bye`, ou os 15 s de silêncio que dão `PeerLost`). Qualquer outra
+//! queda vira um único [`LinkError::Io`].
 
 use std::future::Future;
 use std::io;
@@ -59,7 +62,9 @@ use bytes::Bytes;
 use core_ipc::{PathKind, RelayCredentials};
 use netplay::Role;
 use netplay_link::{Link, LinkError, MAX_CONTROL_BYTES};
-use quinn::{AsyncUdpSocket, Connection, ConnectionError, RecvStream, SendStream, VarInt};
+use quinn::{
+    AsyncUdpSocket, Connection, ConnectionError, Endpoint, RecvStream, SendStream, VarInt,
+};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
@@ -87,18 +92,20 @@ pub const BLOB_THRESHOLD: usize = 64 * 1024;
 
 /// Orçamento do levantamento de candidatos no preparo, resolução de nomes incluída.
 const GATHER_BUDGET: Duration = Duration::from_secs(2);
-/// Intervalo dos Binding que mantêm o mapeamento do NAT entre o preparo e o `connect`; também é
-/// a espera antes de tentar de novo um `Refresh` ou uma religação que falhou.
+/// Intervalo dos Binding que mantêm os mapeamentos do NAT entre o preparo e o `connect` (o
+/// primeiro sai na hora); também é a espera antes de tentar de novo um `Refresh` ou uma religação
+/// que falhou.
 const KEEP_WARM_EVERY: Duration = Duration::from_secs(15);
 /// Prazo do handshake QUIC depois da sonda.
 const QUIC_HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
-/// Quanto o `stop` dá ao controle na fila para sair e ser confirmado.
+/// Quanto o fecho do link dá ao controle na fila para sair e ser confirmado.
 const STOP_LINGER: Duration = Duration::from_millis(500);
-/// Quanto o `stop` espera o fecho da conexão sair antes de derrubar o runtime.
+/// Quanto o fecho do link espera o fecho da conexão sair antes de derrubar o runtime.
 const CLOSE_FLUSH: Duration = Duration::from_millis(100);
 /// Intervalo em que as threads da ponte olham o pedido de fim.
 const BRIDGE_POLL: Duration = Duration::from_millis(20);
-/// Intervalo da religação do canal no relay: a permissão que ela renova vive 5 minutos.
+/// Intervalo da religação do canal no relay, depois da primeira, logo após a conexão: a
+/// permissão que ela renova vive 5 minutos.
 const REBIND_EVERY: Duration = Duration::from_secs(240);
 /// Menor intervalo entre dois `Refresh`, para um tempo de vida curto não virar uma rajada.
 const MIN_REFRESH: Duration = Duration::from_secs(1);
@@ -408,8 +415,9 @@ struct Warmed {
 type Refreshing = Pin<Box<dyn Future<Output = (TurnClient, Result<Duration, TurnError>)> + Send>>;
 
 /// A task quente do preparo, leitora única do socket até `stop` (um envio ou o `Sender` caído):
-/// a cada `every` um Binding ao servidor `stun` (`host:porta`, resolvido uma vez), com a resposta
-/// descartada; o STUN do servidor TURN, menos as respostas de Binding, vai para a caixa de entrada
+/// um Binding ao servidor `stun` (`host:porta`, resolvido uma vez) e, com `relay`, ao servidor
+/// TURN, cada um assim que o endereço é conhecido e depois a cada `every`, com as respostas
+/// descartadas; o STUN do servidor TURN, menos as respostas de Binding, vai para a caixa de entrada
 /// do cliente; a alocação é renovada na metade do tempo de vida (falhou, de novo em `every`); o
 /// resto é descartado. Um `Refresh` em andamento termina antes de a task devolver o socket.
 async fn keep_warm(
@@ -432,6 +440,11 @@ async fn keep_warm(
     let mut resolve = pin!(resolve_stun(stun, local));
     let mut resolved = false;
     let mut target = None;
+    // O servidor TURN como o socket o alcança: o mapeamento até ele é o da alocação.
+    let turn = route.as_ref().map(|route| route.server);
+    if let Some(turn) = turn {
+        send_binding(&socket, turn).await;
+    }
     let mut ticks = interval_at(Instant::now() + every, every);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut stopping = false;
@@ -443,10 +456,13 @@ async fn keep_warm(
             found = &mut resolve, if !resolved => {
                 resolved = true;
                 target = found;
-            }
-            _ = ticks.tick(), if !stopping => {
                 if let Some(target) = target {
                     send_binding(&socket, target).await;
+                }
+            }
+            _ = ticks.tick(), if !stopping => {
+                for alvo in target.into_iter().chain(turn) {
+                    send_binding(&socket, alvo).await;
                 }
             }
             () = sleep_until(refresh_at), if client.is_some() && !stopping => {
@@ -594,11 +610,12 @@ fn over_relay(
 }
 
 /// Dona única do cliente TURN durante a partida pelo relay: renova a alocação na metade do tempo
-/// de vida e religa o canal a `peer` a cada [`REBIND_EVERY`], o que renova a permissão; uma falha
+/// de vida e religa o canal a `peer` na hora e depois a cada [`REBIND_EVERY`], o que renova a
+/// permissão (a sonda ligou o canal no começo dela, que pode ter sido um minuto antes); uma falha
 /// tenta de novo em [`KEEP_WARM_EVERY`]. As respostas chegam pela caixa de entrada, que o socket
 /// de relay alimenta. Cai com o runtime.
 async fn keep_allocation(mut client: TurnClient, peer: SocketAddr, mut refresh_at: Instant) {
-    let mut rebind_at = Instant::now() + REBIND_EVERY;
+    let mut rebind_at = Instant::now();
     loop {
         if refresh_at <= rebind_at {
             sleep_until(refresh_at).await;
@@ -706,18 +723,13 @@ fn link_over(
         }
     };
 
-    let stop = move || {
-        let deadline = std::time::Instant::now() + STOP_LINGER;
-        closing.store(true, Ordering::Release);
-        let _ = dgram_thread.join();
-        let _ = ctrl_thread.join();
-        // O escritor solta o `written` quando o par confirmou todo o controle, ou quando desiste.
-        let _ = written.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
-        conn.close(VarInt::from_u32(0), b"");
-        let _ = runtime
-            .handle()
-            .block_on(async { timeout(CLOSE_FLUSH, endpoint.wait_idle()).await });
-        drop(runtime);
+    let mut closer = Closer {
+        closing,
+        threads: vec![dgram_thread, ctrl_thread],
+        written,
+        conn,
+        endpoint,
+        runtime: Some(runtime),
     };
     let link = Link {
         dgram_tx,
@@ -725,9 +737,55 @@ fn link_over(
         ctrl_tx,
         ctrl_rx,
         errors,
-        stop: Box::new(stop),
+        stop: Box::new(move || closer.close()),
     };
     Ok((link, transfers))
+}
+
+/// O que o `stop` do link guarda. O fecho roda no `stop` e, se o link cai sem ele (um `?` no
+/// filho), no `Drop`; o primeiro que rodar fecha, o segundo não faz nada.
+struct Closer {
+    closing: Arc<AtomicBool>,
+    threads: Vec<thread::JoinHandle<()>>,
+    written: Receiver<()>,
+    conn: Connection,
+    endpoint: Endpoint,
+    /// `None` depois do fecho.
+    runtime: Option<BackgroundRuntime>,
+}
+
+impl Closer {
+    /// Espera as threads da ponte, dá ao controle na fila até [`STOP_LINGER`], fecha a conexão
+    /// com código 0, espera o fecho sair por até [`CLOSE_FLUSH`] e derruba o runtime.
+    fn close(&mut self) {
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + STOP_LINGER;
+        self.closing.store(true, Ordering::Release);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        // O escritor solta o `written` quando o par confirmou todo o controle, ou quando desiste.
+        let _ = self
+            .written
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+        self.conn.close(VarInt::from_u32(0), b"");
+        // `block_on` não roda dentro de outro runtime: ali o fecho sai sem a espera.
+        if Handle::try_current().is_err() {
+            let endpoint = &self.endpoint;
+            let _ = runtime
+                .handle()
+                .block_on(async { timeout(CLOSE_FLUSH, endpoint.wait_idle()).await });
+        }
+        drop(runtime);
+    }
+}
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 /// Thread `netplay-quic-dgram`: cada datagrama do motor vai direto pela conexão. Sem garantia de
@@ -1025,7 +1083,7 @@ mod tests {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let proprio = socket.local_addr().unwrap();
         let (parar, parado) = oneshot::channel();
-        let intervalo = Duration::from_millis(50);
+        let intervalo = Duration::from_millis(200);
         let inicio = Instant::now();
         let tarefa = tokio::spawn(keep_warm(
             Arc::clone(&socket),
@@ -1036,19 +1094,20 @@ mod tests {
         ));
 
         let mut buf = [0u8; RECV_BUFFER];
+        let mut chegadas = Vec::new();
         for _ in 0..3 {
             let (n, origem) = timeout(Duration::from_secs(2), servidor.recv_from(&mut buf))
                 .await
                 .expect("o Binding não chegou")
                 .unwrap();
+            chegadas.push(inicio.elapsed());
             assert_eq!(origem, proprio);
             let mensagem = Message::parse(&buf[..n]).unwrap();
             assert_eq!(mensagem.method, BINDING);
         }
-        assert!(
-            inicio.elapsed() >= intervalo * 3,
-            "o primeiro Binding espera um intervalo"
-        );
+        // O primeiro sai assim que o nome resolve; os seguintes, a cada intervalo.
+        assert!(chegadas[0] < intervalo, "{chegadas:?}");
+        assert!(chegadas[2] >= intervalo * 2, "{chegadas:?}");
 
         parar.send(()).unwrap();
         let devolvido = timeout(Duration::from_secs(2), tarefa)
