@@ -13,12 +13,16 @@
 //! a cada volta, e o laço então fecha a sessão, envia o que ela tiver a enviar naquele momento
 //! e termina, sem esperar a biblioteca dar o fechamento por concluído.
 //!
+//! O laço roda dentro de `run_guarded`: um pânico (da biblioteca, por exemplo) não mata a
+//! thread em silêncio, sai como `Failed(Engine)`.
+//!
 //! O SDP leva as credenciais do ICE: nada deste módulo o escreve em log ou erro, e
 //! `PendingPublisher` e `Publisher` não derivam `Debug`. O log diz só números e nomes de
 //! eventos.
 
 use std::io::ErrorKind;
 use std::net::{IpAddr, UdpSocket};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::Arc;
@@ -28,7 +32,7 @@ use std::time::{Duration, Instant};
 use crate::intake::{Msg, QUEUE};
 use crate::net::local_ip_for;
 use crate::session::{Session, Step};
-use crate::{PublishError, PublisherEvent, RtpIntake};
+use crate::{FailReason, PublishError, PublisherEvent, RtpIntake};
 
 /// Intervalo das estatísticas de `PublisherConfig::new`.
 const DEFAULT_STATS_INTERVAL: Duration = Duration::from_secs(10);
@@ -128,6 +132,7 @@ impl PendingPublisher {
         let (events_tx, events) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let discarded = intake.discarded();
+        let guard_events = events_tx.clone();
         let driver = Driver {
             session,
             socket: socket.clone(),
@@ -139,7 +144,7 @@ impl PendingPublisher {
         };
         let main = Builder::new()
             .name("live-publish-loop".to_string())
-            .spawn(move || driver.run())
+            .spawn(move || run_guarded(&guard_events, move || driver.run()))
             .map_err(socket_error)?;
         let mut publisher = Publisher {
             events,
@@ -197,6 +202,9 @@ pub struct Publisher {
 impl Publisher {
     /// Os eventos da publicação, na ordem em que aconteceram: `Connected`, `Disconnected`,
     /// `Failed` e, a cada `stats_interval` desde o `start` (também antes da conexão), `Stats`.
+    ///
+    /// Um canal fechado (`recv` devolve erro) quer dizer que a publicação acabou: a thread do
+    /// laço terminou, e nada mais vai ser enviado nem relatado. Trate como um `Failed`.
     pub fn events(&self) -> &Receiver<PublisherEvent> {
         &self.events
     }
@@ -230,6 +238,18 @@ impl Drop for Publisher {
 
 fn socket_error(e: std::io::Error) -> PublishError {
     PublishError::Socket(e.kind())
+}
+
+/// Roda `body` (o laço da publicação) e não deixa um pânico dele terminar a thread em silêncio:
+/// o pânico vira um `Failed(Engine)` em `events` e um `warn` sem nada do pânico. O que `body`
+/// possuía (a sessão, a fila, o soquete) é solto no desenrolar, e a publicação termina como
+/// qualquer outra que falhou: `stop` e `Drop` continuam voltando logo.
+fn run_guarded(events: &Sender<PublisherEvent>, body: impl FnOnce()) {
+    if panic::catch_unwind(AssertUnwindSafe(body)).is_err() {
+        log::warn!("publicador: o laço parou num pânico; publicação encerrada");
+        // Um envio que falha (ninguém mais lê os eventos) é ignorado.
+        let _ = events.send(PublisherEvent::Failed(FailReason::Engine));
+    }
 }
 
 /// O que a thread `live-publish-loop` possui.
@@ -379,9 +399,11 @@ mod tests {
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
-    use super::{PendingPublisher, Publisher, PublisherConfig};
+    use std::sync::mpsc::channel;
+
+    use super::{run_guarded, PendingPublisher, Publisher, PublisherConfig};
     use crate::testkit::{rtp_packet, LivePeer, Peer, Received, CEILING};
-    use crate::{PublishStats, PublisherEvent, RtpIntake, Track};
+    use crate::{FailReason, PublishStats, PublisherEvent, RtpIntake, Track};
 
     /// Primeiro byte do payload de vídeo do FFmpeg de mentira (um NAL IDR de H.264).
     const VIDEO_TAG: u8 = 0x65;
@@ -570,6 +592,20 @@ mod tests {
             .unwrap();
         let fields: Vec<&str> = line.split_whitespace().collect();
         SocketAddr::new(fields[4].parse().unwrap(), fields[5].parse().unwrap())
+    }
+
+    #[test]
+    fn a_panic_in_the_loop_is_reported_as_failed_engine() {
+        let (events_tx, events) = channel();
+        let thread = std::thread::Builder::new()
+            .name("live-publish-loop".to_string())
+            .spawn(move || run_guarded(&events_tx, || panic!("pânico de teste")))
+            .unwrap();
+
+        assert!(thread.join().is_ok(), "o pânico saiu da thread do laço");
+        // O remetente morreu com a thread: o canal fecha depois do que foi enviado.
+        let seen: Vec<PublisherEvent> = events.iter().collect();
+        assert_eq!(seen, [PublisherEvent::Failed(FailReason::Engine)]);
     }
 
     #[test]
