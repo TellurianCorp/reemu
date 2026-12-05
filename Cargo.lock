@@ -3804,6 +3804,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
 
 [[package]]
+name = "live-feed"
+version = "0.1.20"
+dependencies = [
+ "audio-desktop",
+ "domain",
+ "live-publish",
+ "log",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "live-publish"
 version = "0.1.20"
 dependencies = [
