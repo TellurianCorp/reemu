@@ -49,7 +49,7 @@
 //! 3. `REEMU_NETPLAY_RELAY_ONLY=1` com `REEMU_NETPLAY_TURN_*` nos dois:
 //!    esperar `Relay`.
 //!
-//! Anotar, por cenário: `rtt_ms` (do `PathSelected`), `rollback_avg`,
+//! Anotar, por cenário: `rtt_ms` (do `PathSelected`), `rollback_frames_avg`,
 //! `rollback_max` e `stalls` (do `Stats`) e, no painel da Cloudflare, os GB do
 //! relay. Se o Windows pedir permissão de firewall, anotar (a spec não
 //! espera: os dois lados mandam primeiro).
