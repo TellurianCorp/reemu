@@ -15,7 +15,7 @@
 //! `Session` não deriva `Debug`.
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use str0m::change::{SdpAnswer, SdpPendingOffer};
@@ -39,10 +39,67 @@ pub(crate) enum Step {
     Idle { until: Instant },
 }
 
+/// De quem `handle_net` aceita datagramas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Senders {
+    /// Antes da resposta aceita: ainda não há outro lado.
+    Nobody,
+    /// Qualquer origem: a resposta não deixou montar a lista (ver `answered_senders`).
+    Anyone,
+    /// Só os IPs dos candidatos da resposta, na forma canônica.
+    Only(Vec<IpAddr>),
+}
+
+impl Senders {
+    /// Se um datagrama vindo de `ip` pode chegar à biblioteca. Um IPv6 mapeado de IPv4 vale
+    /// como o IPv4 que ele carrega.
+    fn admits(&self, ip: IpAddr) -> bool {
+        match self {
+            Senders::Nobody => false,
+            Senders::Anyone => true,
+            Senders::Only(ips) => ips.contains(&ip.to_canonical()),
+        }
+    }
+}
+
+/// Os IPs dos candidatos remotos que a resposta anuncia.
+///
+/// Cada linha `a=candidate:` traz `foundation component transport priority connection-address
+/// port typ ...` (RFC 8839, seção 5.1): o endereço é o quinto campo. Candidatos UDP e TCP
+/// contam, e a porta fica de fora de propósito: uma resposta legítima vem sempre de um endereço
+/// a que mandamos verificação, e um servidor atrás de um NAT que troca a porta mantém o IP.
+///
+/// O filtro se desliga em vez de bloquear um servidor legítimo: se a resposta não tem nenhuma
+/// linha `a=candidate`, ou se algum endereço não é um IP (um nome de máquina, que a gramática
+/// da seção 5.1 admite, ou um nome mDNS), qualquer origem vale.
+fn answered_senders(answer_sdp: &str) -> Senders {
+    let mut ips = Vec::new();
+    for line in answer_sdp.lines() {
+        let Some(fields) = line.trim_end().strip_prefix("a=candidate:") else {
+            continue;
+        };
+        let address = fields.split_whitespace().nth(4);
+        let Some(ip) = address.and_then(|a| a.parse::<IpAddr>().ok()) else {
+            return Senders::Anyone;
+        };
+        let ip = ip.to_canonical();
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    if ips.is_empty() {
+        Senders::Anyone
+    } else {
+        Senders::Only(ips)
+    }
+}
+
 /// Uma publicação WebRTC, do SDP ao RTP cifrado, sem E/S própria.
 pub(crate) struct Session {
     rtc: Rtc,
     local: SocketAddr,
+    /// Quem pode falar com a sessão pela rede; `Nobody` até a resposta ser aceita.
+    senders: Senders,
     video_mid: Mid,
     audio_mid: Mid,
     pending: Option<SdpPendingOffer>,
@@ -97,6 +154,7 @@ impl Session {
         let mut session = Session {
             rtc,
             local,
+            senders: Senders::Nobody,
             video_mid,
             audio_mid,
             pending: Some(pending),
@@ -138,7 +196,15 @@ impl Session {
         self.video_pt = Some(Pt::from(video_pt));
         self.audio_pt = Some(Pt::from(audio_pt));
         self.answered = true;
-        log::debug!("sessão: resposta aceita, vídeo pt {video_pt}, áudio pt {audio_pt}");
+        self.senders = answered_senders(answer_sdp);
+        let origins = match &self.senders {
+            Senders::Only(ips) => ips.len(),
+            Senders::Nobody | Senders::Anyone => 0,
+        };
+        log::debug!(
+            "sessão: resposta aceita, vídeo pt {video_pt}, áudio pt {audio_pt}, \
+             IPs de origem aceitos: {origins} (0 = qualquer)"
+        );
         Ok(())
     }
 
@@ -172,7 +238,15 @@ impl Session {
     }
 
     /// Datagrama vindo da rede (ICE, DTLS, SRTP, RTCP).
+    ///
+    /// Só chega à biblioteca o que vem de um IP que a resposta anunciou (`answered_senders`):
+    /// no `str0m` 0.26, um ClientHello forjado por outro endereço antes do aperto de mão trava
+    /// a conexão sem evento nenhum. O que fica no filtro não conta em `dropped`, que é sobre a
+    /// mídia local, e não vai para o log.
     pub(crate) fn handle_net(&mut self, now: Instant, from: SocketAddr, data: &[u8]) {
+        if !self.senders.admits(from.ip()) {
+            return;
+        }
         // O que não é STUN, DTLS, RTP nem RTCP não é nosso: fica de fora sem encerrar nada.
         let Ok(datagram) = Receive::new(Protocol::Udp, from, self.local, data) else {
             return;
@@ -396,10 +470,10 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
+    use std::net::{IpAddr, SocketAddr};
     use std::time::{Duration, Instant};
 
-    use super::{Session, Step};
+    use super::{answered_senders, Senders, Session, Step};
     use crate::testkit::{remap_mids, rtp_packet, Link, LOCAL};
     use crate::{FailReason, PublishError, PublishStats, PublisherEvent, Track};
 
@@ -659,13 +733,55 @@ mod tests {
     }
 
     #[test]
+    fn engine_failure_is_reported_once_and_ends_the_session() {
+        let mut link = Link::new(SECOND);
+        link.connect();
+        let before_failure = link.events.len();
+        link.session.fail_engine();
+
+        // O `Failed` ainda está na fila: a sessão não acabou para quem a conduz.
+        assert!(!link.session.is_finished());
+        assert!(matches!(
+            link.session.poll(link.now),
+            Step::Event(PublisherEvent::Failed(FailReason::Engine))
+        ));
+        assert!(link.session.is_finished());
+        link.run(50);
+        // Nada sai depois do `Failed`: nem outro `Failed`, nem `Stats`.
+        assert_eq!(link.events.len(), before_failure);
+        assert!(matches!(link.session.poll(link.now), Step::Idle { until } if until > link.now));
+
+        let before = link.session.stats();
+        link.push(Track::Video, &video(0));
+        let after = link.session.stats();
+        assert_eq!(after.dropped, before.dropped + 1);
+        assert_eq!(
+            PublishStats {
+                dropped: before.dropped,
+                ..after
+            },
+            before
+        );
+
+        link.session.close();
+        link.run(10);
+        assert_eq!(link.events.len(), before_failure);
+        assert!(link.session.is_finished());
+    }
+
+    #[test]
     fn stray_datagrams_from_the_network_are_ignored() {
         let mut link = Link::new(SECOND);
-        let stranger: SocketAddr = "127.0.0.1:6000".parse().unwrap();
+        // Mesmo IP do `Peer`, outra porta: passa pelo filtro de origem e chega à biblioteca.
+        let peer_ip_other_port: SocketAddr = "127.0.0.1:6000".parse().unwrap();
+        // IP que a resposta não anunciou: fica no filtro de origem.
+        let stranger: SocketAddr = "192.0.2.1:6000".parse().unwrap();
         let strays = |link: &mut Link| {
             let (now, peer) = (link.now, link.peer.addr());
             link.session.handle_net(now, peer, &[]);
             link.session.handle_net(now, peer, &[0xff; 20]);
+            link.session
+                .handle_net(now, peer_ip_other_port, &[0x80, 0x60, 0x00]);
             link.session.handle_net(now, stranger, &[0x80, 0x60, 0x00]);
         };
 
@@ -677,6 +793,70 @@ mod tests {
             link.step();
         }
 
+        assert_eq!(link.failures(), 0);
+        assert!(
+            link.peer.received.len() >= 20,
+            "recebido: {}",
+            link.peer.received.len()
+        );
+    }
+
+    #[test]
+    fn candidate_ips_are_read_from_the_answer() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let stranger: IpAddr = "192.0.2.1".parse().unwrap();
+
+        let fixture = answered_senders(FIXTURE);
+        assert!(matches!(&fixture, Senders::Only(ips) if ips.contains(&loopback)));
+        assert!(fixture.admits(loopback));
+        assert!(fixture.admits(mapped));
+        assert!(!fixture.admits(stranger));
+
+        let named = "a=candidate:1 1 udp 2130706431 192.0.2.10 8189 typ host\r\n\
+                     a=candidate:2 1 udp 2130706431 media.example.com 8189 typ host\r\n";
+        assert_eq!(answered_senders(named), Senders::Anyone);
+
+        let without: String = FIXTURE
+            .lines()
+            .filter(|l| !l.starts_with("a=candidate"))
+            .map(|l| format!("{}\r\n", l.trim_end()))
+            .collect();
+        assert_eq!(answered_senders(&without), Senders::Anyone);
+        assert!(Senders::Anyone.admits(stranger));
+        assert!(!Senders::Nobody.admits(loopback));
+    }
+
+    /// Um ClientHello de DTLS bem formado com versão não suportada (1.0), copiado de
+    /// `tests/dtls-error-readiness.rs` do `str0m` 0.26.
+    fn unsupported_client_hello() -> Vec<u8> {
+        let mut body = vec![0xfe, 0xff];
+        body.extend_from_slice(&[0; 32]);
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(&[0, 2, 0xc0, 0x2b]);
+        body.extend_from_slice(&[1, 0]);
+        body.extend_from_slice(&[0, 0]);
+        let len = body.len() as u8;
+        let mut handshake = vec![1, 0, 0, len, 0, 0, 0, 0, 0, 0, 0, len];
+        handshake.extend_from_slice(&body);
+        let mut packet = vec![22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0];
+        packet.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        packet.extend_from_slice(&handshake);
+        packet
+    }
+
+    #[test]
+    fn a_forged_hello_from_a_stranger_does_not_stall_the_session() {
+        let mut link = Link::new(SECOND);
+        let stranger: SocketAddr = "192.0.2.1:5002".parse().unwrap();
+        link.session
+            .handle_net(link.now, stranger, &unsupported_client_hello());
+
+        link.connect();
+        for i in 0..40 {
+            link.push(Track::Video, &video(i));
+            link.step();
+        }
         assert_eq!(link.failures(), 0);
         assert!(
             link.peer.received.len() >= 20,
