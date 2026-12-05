@@ -46,4 +46,8 @@ pub struct PublishStats {
     /// sessão, não eram mídia, passavam de 1500 bytes, vinham de outra origem que a da trilha
     /// nesta sessão ou foram recusados pela fila.
     pub dropped: u64,
+    /// Pacotes que o codificador numerou e que nunca chegaram à leitura local: os buracos na
+    /// sequência RTP de cada trilha na entrada, as duas trilhas somadas. Deve ficar em zero;
+    /// acima de zero quer dizer perda entre o codificador e esta biblioteca.
+    pub missing: u64,
 }

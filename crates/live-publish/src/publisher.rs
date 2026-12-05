@@ -143,7 +143,6 @@ impl Publisher {
         let (queue, inbox) = sync_channel(QUEUE);
         let (events_tx, events) = channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let discarded = intake.discarded();
         let guard_events = events_tx.clone();
         let driver = Driver {
             session,
@@ -151,8 +150,8 @@ impl Publisher {
             inbox,
             events: events_tx,
             stop: stop.clone(),
-            discarded_seen: discarded.load(Ordering::Relaxed),
-            discarded,
+            discarded: IntakeCounter::from_now(intake.discarded()),
+            missing: IntakeCounter::from_now(intake.missing()),
         };
         let main = Builder::new()
             .name("live-publish-loop".to_string())
@@ -290,10 +289,34 @@ struct Driver {
     inbox: Receiver<Msg>,
     events: Sender<PublisherEvent>,
     stop: Arc<AtomicBool>,
-    /// O contador de pacotes que o `RtpIntake` descartou (`RtpIntake::discarded`: fila cheia ou
-    /// pacote grande demais) e o valor dele na última olhada.
-    discarded: Arc<AtomicU64>,
-    discarded_seen: u64,
+    /// Os pacotes que o `RtpIntake` descartou (`RtpIntake::discarded`: fila cheia ou pacote
+    /// grande demais).
+    discarded: IntakeCounter,
+    /// Os pacotes que faltaram no `RtpIntake` (`RtpIntake::missing`: buracos na sequência).
+    missing: IntakeCounter,
+}
+
+/// Um contador do `RtpIntake` e o valor dele na última olhada.
+struct IntakeCounter {
+    total: Arc<AtomicU64>,
+    seen: u64,
+}
+
+impl IntakeCounter {
+    /// Começa a olhar o contador a partir do valor de agora: o que veio antes (de uma sessão
+    /// anterior no mesmo `RtpIntake`) não é desta publicação.
+    fn from_now(total: Arc<AtomicU64>) -> IntakeCounter {
+        let seen = total.load(Ordering::Relaxed);
+        IntakeCounter { total, seen }
+    }
+
+    /// Quanto o contador andou desde a última olhada.
+    fn take_new(&mut self) -> u64 {
+        let total = self.total.load(Ordering::Relaxed);
+        let new = total.saturating_sub(self.seen);
+        self.seen = total;
+        new
+    }
 }
 
 impl Driver {
@@ -322,17 +345,18 @@ impl Driver {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            self.count_intake_discards();
+            self.count_intake();
         }
-        self.count_intake_discards();
+        self.count_intake();
         let totals = self.session.stats();
         log::info!(
             "publicador: encerrado; vídeo {} pacotes, áudio {} pacotes, {} bytes, \
-             {} descartados, {} pedidos de quadro-chave",
+             {} descartados, {} faltando, {} pedidos de quadro-chave",
             totals.video_packets,
             totals.audio_packets,
             totals.bytes,
             totals.dropped,
+            totals.missing,
             totals.keyframe_requests
         );
     }
@@ -370,13 +394,16 @@ impl Driver {
         let _ = self.events.send(event);
     }
 
-    /// Soma ao `dropped` da sessão o que o `RtpIntake` descartou desde a última olhada.
-    fn count_intake_discards(&mut self) {
-        let total = self.discarded.load(Ordering::Relaxed);
-        let new = total.saturating_sub(self.discarded_seen);
-        if new > 0 {
-            self.session.note_dropped(new);
-            self.discarded_seen = total;
+    /// Soma à sessão o que o `RtpIntake` descartou (em `dropped`) e o que faltou nele (em
+    /// `missing`) desde a última olhada.
+    fn count_intake(&mut self) {
+        let dropped = self.discarded.take_new();
+        if dropped > 0 {
+            self.session.note_dropped(dropped);
+        }
+        let missing = self.missing.take_new();
+        if missing > 0 {
+            self.session.note_missing(missing);
         }
     }
 }
@@ -943,6 +970,32 @@ mod tests {
         publisher.stop();
         assert!(
             matches!(stats, PublisherEvent::Stats(s) if s.dropped == 7),
+            "{stats:?}"
+        );
+    }
+
+    #[test]
+    fn missing_reaches_the_statistics() {
+        let intake = RtpIntake::bind().unwrap();
+        let pending = PendingPublisher::new(config()).unwrap();
+        let mut peer = Peer::new(Instant::now());
+        let answer = with_candidate(&peer.answer(pending.offer_sdp()), &dead_candidate(), false);
+        let publisher = pending.start(&answer, &intake).unwrap();
+
+        // Um buraco de dois pacotes na sequência do vídeo.
+        let from = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        for sequence in [100, 101, 104] {
+            let packet = rtp_packet(96, true, sequence, 0, &[VIDEO_TAG]);
+            from.send_to(&packet, (Ipv4Addr::LOCALHOST, intake.video_port()))
+                .unwrap();
+        }
+        let stats = wait_event(
+            &publisher,
+            |e| matches!(e, PublisherEvent::Stats(s) if s.missing > 0),
+        );
+        publisher.stop();
+        assert!(
+            matches!(stats, PublisherEvent::Stats(s) if s.missing == 2),
             "{stats:?}"
         );
     }

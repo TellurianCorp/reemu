@@ -199,7 +199,8 @@ fn stats_line(publish: &PublishStats, feed: &FeedStats) -> String {
     format!(
         "transmissão: {} kbps; pacotes de vídeo {}, de som {}; quadros entregues {}, \
          repetidos {}, misturados {}, descartados {}; som: silêncio {} quadros, descartes {}; \
-         atraso do codificador {} ms; pedidos de quadro-chave {}",
+         atraso do codificador {} ms; pedidos de quadro-chave {}; \
+         pacotes locais descartados {}, faltando {}",
         publish.kbps,
         publish.video_packets,
         publish.audio_packets,
@@ -211,6 +212,8 @@ fn stats_line(publish: &PublishStats, feed: &FeedStats) -> String {
         feed.sound.dropped_frames,
         feed.backlog_ms,
         publish.keyframe_requests,
+        publish.dropped,
+        publish.missing,
     )
 }
 
@@ -337,6 +340,20 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stats_line_shows_dropped_and_missing() {
+        let publish = PublishStats {
+            dropped: 28,
+            missing: 3,
+            ..PublishStats::default()
+        };
+        let line = stats_line(&publish, &FeedStats::default());
+        assert!(
+            line.ends_with("; pacotes locais descartados 28, faltando 3"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn dev_trigger_needs_a_debug_build_and_a_url() {

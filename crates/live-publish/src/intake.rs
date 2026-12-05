@@ -11,6 +11,11 @@
 //! levanta a bandeira de parada e manda um datagrama ao próprio soquete dela (o datagrama de
 //! despertar); a leitora olha a bandeira assim que qualquer leitura volta, antes de tratar o que
 //! leu. `stop_reader` faz essa parada, aqui e na leitora da rede do publicador.
+//!
+//! As leitoras também acompanham a sequência RTP de cada trilha e contam os buracos
+//! (`RtpIntake::missing`): pacotes que o codificador numerou e que nunca chegaram à leitura.
+//! A contagem vem antes de qualquer descarte, para que um pacote lido e descartado não conte
+//! também como faltando.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,6 +54,8 @@ const READ_BUF: usize = MAX_RTP_PACKET + 1;
 /// A biblioteca padrão não o traduz para um `ErrorKind` estável, então ele é reconhecido pelo
 /// código. Em outro sistema nenhum erro tem esse número.
 const WSAEMSGSIZE: i32 = 10040;
+/// O cabeçalho fixo do RTP. Um datagrama menor que ele não entra na contagem de buracos.
+const RTP_HEADER: usize = 12;
 /// Quanto a parada insiste com datagramas de despertar antes de deixar a leitora para trás.
 const STOP_LIMIT: Duration = Duration::from_secs(2);
 /// Pausa entre dois datagramas de despertar.
@@ -70,6 +77,7 @@ pub struct RtpIntake {
     sink: Sink,
     stop: Arc<AtomicBool>,
     discarded: Arc<AtomicU64>,
+    missing: Arc<AtomicU64>,
     /// Cada leitora, o soquete que ela lê (o mesmo, compartilhado: é por ele que a parada a
     /// acorda) e o nome dela no aviso de `stop_reader`.
     readers: Vec<(JoinHandle<()>, Arc<UdpSocket>, &'static str)>,
@@ -88,12 +96,14 @@ impl RtpIntake {
         let sink: Sink = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let discarded = Arc::new(AtomicU64::new(0));
+        let missing = Arc::new(AtomicU64::new(0));
         let mut intake = RtpIntake {
             video_port,
             audio_port,
             sink: sink.clone(),
             stop: stop.clone(),
             discarded: discarded.clone(),
+            missing: missing.clone(),
             readers: Vec::new(),
             _neighbours: [video_rtcp, audio_rtcp],
         };
@@ -112,11 +122,17 @@ impl RtpIntake {
             ),
         ] {
             let socket = Arc::new(socket);
-            let reader = socket.clone();
-            let (sink, stop, discarded) = (sink.clone(), stop.clone(), discarded.clone());
+            let reader = Reader {
+                socket: socket.clone(),
+                track,
+                sink: sink.clone(),
+                stop: stop.clone(),
+                discarded: discarded.clone(),
+                missing: missing.clone(),
+            };
             let handle = Builder::new()
                 .name(thread.to_string())
-                .spawn(move || read_loop(&reader, track, &sink, &stop, &discarded))
+                .spawn(move || reader.run())
                 // Se falhar aqui, o `drop` de `intake` para e junta a leitora já criada.
                 .map_err(|e| PublishError::Socket(e.kind()))?;
             intake.readers.push((handle, socket, label));
@@ -148,6 +164,16 @@ impl RtpIntake {
     /// contado por melhor esforço, pelo código desse erro (`WSAEMSGSIZE`).
     pub(crate) fn discarded(&self) -> Arc<AtomicU64> {
         self.discarded.clone()
+    }
+
+    /// Pacotes que faltaram neste `RtpIntake` desde o `bind`: os buracos na sequência RTP de
+    /// cada trilha, as duas somadas (ver `SequenceGaps`).
+    ///
+    /// No Windows, um datagrama maior que o buffer de leitura chega como erro, sem os bytes: ele
+    /// conta em `discarded` e, se trazia RTP, deixa também um buraco aqui. O codificador nunca
+    /// manda pacotes desse tamanho.
+    pub(crate) fn missing(&self) -> Arc<AtomicU64> {
+        self.missing.clone()
     }
 }
 
@@ -203,44 +229,91 @@ fn lock(sink: &Sink) -> std::sync::MutexGuard<'_, Option<SyncSender<Msg>>> {
     sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// O laço de uma leitora: espera cada datagrama sem limite de tempo e o repassa ao destino.
-fn read_loop(
-    socket: &UdpSocket,
-    track: Track,
-    sink: &Sink,
-    stop: &AtomicBool,
-    discarded: &AtomicU64,
-) {
-    let mut buf = [0u8; READ_BUF];
-    while !stop.load(Ordering::Acquire) {
-        let read = socket.recv_from(&mut buf);
-        // A bandeira vem antes do que foi lido: o datagrama de despertar nunca vira mídia.
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-        let len = match read {
-            // Uma leitura que enche o buffer passou do limite (e pode ter sido cortada).
-            Ok((len, _)) if len > MAX_RTP_PACKET => {
-                discarded.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            Ok((len, _)) => len,
-            // O datagrama maior que o buffer, no Windows.
-            Err(e) if e.raw_os_error() == Some(WSAEMSGSIZE) => {
-                discarded.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            // Qualquer outro erro (o aviso de porta inalcançável no Windows, por exemplo) é
-            // ignorado: só a bandeira encerra a leitora.
-            Err(_) => {
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
-            }
+/// Os buracos na sequência RTP de uma trilha, olhando cada pacote na ordem em que chega.
+///
+/// O primeiro pacote, e o primeiro de uma origem diferente da anterior (um processo novo do
+/// codificador numera a partir de outro começo aleatório), só marcam a referência. Depois, com
+/// `d` = número do pacote menos o da referência (em 16 bits, com volta): `d == 1` é o normal;
+/// de 2 a 0x7fff faltaram `d - 1` pacotes; `d == 0` ou de 0x8000 em diante é um pacote repetido
+/// ou do passado, que não conta nada nem move a referência.
+#[derive(Default)]
+struct SequenceGaps {
+    /// A origem e o número do último pacote que moveu a referência.
+    last: Option<(SocketAddr, u16)>,
+}
+
+impl SequenceGaps {
+    /// Registra o pacote de número `sequence` vindo de `from` e devolve quantos faltaram antes
+    /// dele.
+    fn note(&mut self, from: SocketAddr, sequence: u16) -> u64 {
+        let Some((source, previous)) = self.last.filter(|(source, _)| *source == from) else {
+            self.last = Some((from, sequence));
+            return 0;
         };
-        let guard = lock(sink);
-        if let Some(tx) = guard.as_ref() {
-            if let Err(TrySendError::Full(_)) = tx.try_send(Msg::Rtp(track, buf[..len].to_vec())) {
-                discarded.fetch_add(1, Ordering::Relaxed);
+        let d = sequence.wrapping_sub(previous);
+        if d == 0 || d >= 0x8000 {
+            return 0;
+        }
+        self.last = Some((source, sequence));
+        u64::from(d - 1)
+    }
+}
+
+/// O que a thread de uma leitora de RTP possui.
+struct Reader {
+    socket: Arc<UdpSocket>,
+    track: Track,
+    sink: Sink,
+    stop: Arc<AtomicBool>,
+    discarded: Arc<AtomicU64>,
+    missing: Arc<AtomicU64>,
+}
+
+impl Reader {
+    /// Espera cada datagrama sem limite de tempo, conta os buracos da sequência e repassa o
+    /// datagrama ao destino.
+    fn run(self) {
+        let mut buf = [0u8; READ_BUF];
+        let mut gaps = SequenceGaps::default();
+        while !self.stop.load(Ordering::Acquire) {
+            let read = self.socket.recv_from(&mut buf);
+            // A bandeira vem antes do que foi lido: o datagrama de despertar nunca vira mídia.
+            if self.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let (len, from) = match read {
+                Ok(read) => read,
+                // O datagrama maior que o buffer, no Windows (sem os bytes, nada a contar como
+                // sequência).
+                Err(e) if e.raw_os_error() == Some(WSAEMSGSIZE) => {
+                    self.discarded.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                // Qualquer outro erro (o aviso de porta inalcançável no Windows, por exemplo) é
+                // ignorado: só a bandeira encerra a leitora.
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+            };
+            // Antes de qualquer descarte: o que chegou aqui não faltou.
+            if len >= RTP_HEADER {
+                let holes = gaps.note(from, u16::from_be_bytes([buf[2], buf[3]]));
+                if holes > 0 {
+                    self.missing.fetch_add(holes, Ordering::Relaxed);
+                }
+            }
+            // Uma leitura que enche o buffer passou do limite (e pode ter sido cortada).
+            if len > MAX_RTP_PACKET {
+                self.discarded.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let guard = lock(&self.sink);
+            if let Some(tx) = guard.as_ref() {
+                let msg = Msg::Rtp(self.track, buf[..len].to_vec());
+                if let Err(TrySendError::Full(_)) = tx.try_send(msg) {
+                    self.discarded.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -410,6 +483,95 @@ mod tests {
         // No Windows a contagem depende do código de erro do sistema (ver
         // `RtpIntake::discarded`).
         assert_eq!(discarded.load(Ordering::Relaxed), 1);
+    }
+
+    /// Um `RtpIntake` com destino.
+    fn intake_with_destination() -> (RtpIntake, Receiver<Msg>) {
+        let intake = RtpIntake::bind().unwrap();
+        let (tx, rx) = sync_channel(QUEUE);
+        intake.attach(tx);
+        (intake, rx)
+    }
+
+    /// Manda de `from` à porta `port` um pacote RTP com cada número de `sequences`, na ordem, e
+    /// espera cada um chegar a `rx` antes do seguinte: a contagem acontece antes do repasse.
+    fn send_sequence(from: &UdpSocket, port: u16, sequences: &[u16], rx: &Receiver<Msg>) {
+        for &sequence in sequences {
+            let packet = rtp_packet(96, false, sequence, 0, &[0x65]);
+            from.send_to(&packet, (Ipv4Addr::LOCALHOST, port)).unwrap();
+            assert!(matches!(rx.recv_timeout(CEILING).unwrap(), Msg::Rtp(..)));
+        }
+    }
+
+    #[test]
+    fn a_hole_in_the_sequence_counts_as_missing() {
+        let (intake, rx) = intake_with_destination();
+        let missing = intake.missing();
+        let from = sender();
+        send_sequence(&from, intake.video_port(), &[10, 11, 13], &rx);
+        assert_eq!(missing.load(Ordering::Relaxed), 1);
+        send_sequence(&from, intake.video_port(), &[16], &rx);
+        assert_eq!(missing.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn the_sequence_wrapping_is_not_a_hole() {
+        let (intake, rx) = intake_with_destination();
+        let missing = intake.missing();
+        send_sequence(&sender(), intake.video_port(), &[65534, 65535, 0, 1], &rx);
+        assert_eq!(missing.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_repeat_or_a_packet_from_the_past_is_not_a_hole() {
+        let (intake, rx) = intake_with_destination();
+        let missing = intake.missing();
+        send_sequence(&sender(), intake.audio_port(), &[20, 21, 21, 19, 22], &rx);
+        assert_eq!(missing.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_new_source_starts_a_new_sequence() {
+        let (intake, rx) = intake_with_destination();
+        let missing = intake.missing();
+        let (a, b) = (sender(), sender());
+        send_sequence(&a, intake.video_port(), &[100, 101], &rx);
+        send_sequence(&b, intake.video_port(), &[5000, 5001], &rx);
+        assert_eq!(missing.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_two_tracks_count_apart() {
+        let (intake, rx) = intake_with_destination();
+        let missing = intake.missing();
+        // O mesmo remetente nas duas portas: só a trilha separa as duas sequências.
+        let from = sender();
+        for (video, audio) in [(1, 7), (2, 8), (4, 9)] {
+            send_sequence(&from, intake.video_port(), &[video], &rx);
+            send_sequence(&from, intake.audio_port(), &[audio], &rx);
+        }
+        assert_eq!(missing.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_packet_the_queue_refuses_is_not_missing() {
+        let intake = RtpIntake::bind().unwrap();
+        let (discarded, missing) = (intake.discarded(), intake.missing());
+        // Uma vaga só, e ninguém lê: do segundo pacote em diante a fila recusa.
+        let (tx, _rx) = sync_channel(1);
+        intake.attach(tx);
+        let from = sender();
+        for sequence in 0..20u16 {
+            let packet = rtp_packet(96, false, sequence, 0, &[0x65]);
+            from.send_to(&packet, (Ipv4Addr::LOCALHOST, intake.video_port()))
+                .unwrap();
+        }
+        let start = Instant::now();
+        while discarded.load(Ordering::Relaxed) < 19 && start.elapsed() < CEILING {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(discarded.load(Ordering::Relaxed), 19);
+        assert_eq!(missing.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -608,6 +770,7 @@ mod tests {
             .collect();
 
         let intakes: Vec<RtpIntake> = (0..INTAKES).map(|_| RtpIntake::bind().unwrap()).collect();
+        let missing: Vec<Arc<AtomicU64>> = intakes.iter().map(RtpIntake::missing).collect();
         // Um destino por intake e uma thread que o esvazia contando o que chega.
         let delivered: Vec<Arc<AtomicU64>> = intakes
             .iter()
@@ -684,6 +847,8 @@ mod tests {
             "enviados {total_sent}, entregues {total_got}, perdidos {}",
             total_sent.saturating_sub(total_got)
         );
+        let missing: Vec<u64> = missing.iter().map(|m| m.load(Ordering::Relaxed)).collect();
+        assert!(missing.iter().all(|m| *m == 0), "faltando: {missing:?}");
     }
 
     #[test]

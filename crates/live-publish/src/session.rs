@@ -359,6 +359,12 @@ impl Session {
         self.totals.dropped += count;
     }
 
+    /// Soma ao `missing` `count` pacotes que faltaram na entrada (os buracos na sequência RTP
+    /// que o `RtpIntake` contou).
+    pub(crate) fn note_missing(&mut self, count: u64) {
+        self.totals.missing += count;
+    }
+
     /// Esgota a saída do `Rtc` na fila, até o `Output::Timeout`.
     fn drain(&mut self) {
         loop {
@@ -1316,5 +1322,13 @@ mod tests {
         session.note_dropped(5);
         session.note_dropped(2);
         assert_eq!(session.stats().dropped, 7);
+    }
+
+    #[test]
+    fn note_missing_adds_to_the_counter() {
+        let (mut session, _) = offer();
+        session.note_missing(3);
+        session.note_missing(4);
+        assert_eq!(session.stats().missing, 7);
     }
 }
