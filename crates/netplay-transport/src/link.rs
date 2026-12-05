@@ -152,12 +152,23 @@ pub struct Connected {
     pub transfers: Receiver<(u64, u64)>,
 }
 
+/// As opções do [`prepare`].
+///
+/// - `relay_only`: só o relay é publicado (a opção "nunca expor meu IP").
+/// - `ipv4_only`: variável de teste do teste de campo (`REEMU_NETPLAY_NO_V6`): o socket nasce em
+///   `0.0.0.0:0` e nenhum candidato IPv6 é publicado, como numa rede sem IPv6.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrepareOptions {
+    pub relay_only: bool,
+    pub ipv4_only: bool,
+}
+
 /// Prepara a partida: certificado, runtime, socket e candidatos ([`gather`]), e a task quente que
 /// guarda o socket até o [`connect`]. Bloqueia por até 2 s.
 pub fn prepare(
     stun_servers: &[String],
     relay: Option<&RelayCredentials>,
-    relay_only: bool,
+    options: PrepareOptions,
 ) -> Result<Prepared, TransportError> {
     let cert = cert::generate()?;
     let runtime = BackgroundRuntime::new(
@@ -168,7 +179,8 @@ pub fn prepare(
             .enable_time()
             .build()?,
     );
-    let socket = bind_match_socket()?;
+    let relay_only = options.relay_only;
+    let socket = bind_match_socket(options.ipv4_only)?;
     let handle = runtime.handle().clone();
     let (socket, gathered) = handle.block_on(async {
         let socket = Arc::new(UdpSocket::from_std(socket)?);
@@ -370,9 +382,17 @@ impl Drop for BackgroundRuntime {
     }
 }
 
-/// O socket da partida: dual-stack `[::]:0` com `IPV6_V6ONLY` desligado ou, sem IPv6, `0.0.0.0:0`;
-/// não bloqueante.
-fn bind_match_socket() -> io::Result<std::net::UdpSocket> {
+/// O socket da partida: dual-stack `[::]:0` com `IPV6_V6ONLY` desligado ou, sem IPv6 (ou com
+/// `ipv4_only`), `0.0.0.0:0`; não bloqueante.
+fn bind_match_socket(ipv4_only: bool) -> io::Result<std::net::UdpSocket> {
+    let ipv4 = || -> io::Result<std::net::UdpSocket> {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        socket.set_nonblocking(true)?;
+        Ok(socket)
+    };
+    if ipv4_only {
+        return ipv4();
+    }
     let dual_stack = || -> io::Result<std::net::UdpSocket> {
         let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_only_v6(false)?;
@@ -382,9 +402,7 @@ fn bind_match_socket() -> io::Result<std::net::UdpSocket> {
     };
     dual_stack().or_else(|erro| {
         log::info!("netplay: sem socket IPv6 ({erro}); a partida fica no IPv4");
-        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        socket.set_nonblocking(true)?;
-        Ok(socket)
+        ipv4()
     })
 }
 
