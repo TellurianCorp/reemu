@@ -20,6 +20,7 @@ pub struct Rect {
 }
 
 /// Onde o jogo cabe no quadro de saída. `src_w` e `src_h` são do quadro antes de girar.
+/// Com saída de largura ou altura zero devolve o retângulo vazio `(0, 0, 0, 0)`.
 pub fn fit_rect(
     src_w: u32,
     src_h: u32,
@@ -28,6 +29,14 @@ pub fn fit_rect(
     out_w: u32,
     out_h: u32,
 ) -> Rect {
+    if out_w == 0 || out_h == 0 {
+        return Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
+    }
     let mut a = if aspect.is_finite() && aspect > 0.0 {
         aspect
     } else {
@@ -307,16 +316,21 @@ mod tests {
 
     #[test]
     fn quarter_turn_swaps_the_shape() {
-        let f = frame(2, 1, 2.0, 90, vec![77; 2 * 4]);
-        let (mut dst, mut scratch) = (Vec::new(), Vec::new());
-        assert!(fit_frame(&mut dst, &mut scratch, &f, 4, 4));
-        for y in 0..4 {
-            for x in [1, 2] {
-                let p = px(&dst, 4, x, y);
-                assert_eq!(&p[..3], &[77, 77, 77], "x={x} y={y}");
-            }
-            for x in [0, 3] {
-                assert_eq!(px(&dst, 4, x, y), BLACK, "x={x} y={y}");
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        // Quadro 2x1, vermelho à esquerda e azul à direita. Giro anti-horário de 90:
+        // a coluna da direita sobe, então azul em cima. Em 270 a ordem é a oposta.
+        for (rotation, top, bottom) in [(90, blue, red), (270, red, blue)] {
+            let f = frame(2, 1, 2.0, rotation, [red, blue].concat());
+            let (mut dst, mut scratch) = (Vec::new(), Vec::new());
+            assert!(fit_frame(&mut dst, &mut scratch, &f, 4, 4));
+            for y in 0..4 {
+                let want = if y < 2 { top } else { bottom };
+                for x in [1, 2] {
+                    assert_eq!(px(&dst, 4, x, y), want, "rot={rotation} x={x} y={y}");
+                }
+                for x in [0, 3] {
+                    assert_eq!(px(&dst, 4, x, y), BLACK, "rot={rotation} x={x} y={y}");
+                }
             }
         }
     }
@@ -337,5 +351,34 @@ mod tests {
         let (mut dst, mut scratch) = (Vec::new(), Vec::new());
         assert!(fit_frame(&mut dst, &mut scratch, &f, 8, 4));
         assert_eq!(dst.len(), 8 * 4 * 4);
+        // Com menos bytes que a primeira linha, a conversão zera o quadro todo
+        // (inclusive o alfa): dentro do retângulo (colunas 2 a 5) sai tudo zero e
+        // nas barras o preto opaco.
+        for y in 0..4 {
+            for x in 0..8 {
+                let want = if (2..6).contains(&x) {
+                    [0, 0, 0, 0]
+                } else {
+                    BLACK
+                };
+                assert_eq!(px(&dst, 8, x, y), want, "x={x} y={y}");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_output_is_an_empty_rect() {
+        let empty = Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
+        for (ow, oh) in [(0, 720), (1280, 0), (0, 0)] {
+            assert_eq!(fit_rect(256, 224, 4.0 / 3.0, 0, ow, oh), empty);
+        }
+        let mut dst: Vec<u8> = Vec::new();
+        blit_fit(&mut dst, 0, 0, &[1, 2, 3, 4], 1, 1, empty);
+        assert!(dst.is_empty());
     }
 }
