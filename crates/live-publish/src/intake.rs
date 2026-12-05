@@ -3,7 +3,8 @@
 //! O codificador escreve RTP em duas portas UDP de 127.0.0.1 e não sabe nada da sessão. Quando
 //! a sessão cai e outra a substitui (reconexão), a nova é anexada ao mesmo `RtpIntake` com
 //! `attach` e o codificador nunca percebe: as portas continuam as mesmas. As threads leitoras
-//! repassam cada datagrama como veio; separar mídia de lixo é trabalho da sessão.
+//! repassam cada datagrama como veio, menos os de mais de `MAX_RTP_PACKET` bytes, que descartam
+//! e contam; separar mídia de lixo é trabalho da sessão.
 
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
@@ -14,10 +15,15 @@ use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
 
 use crate::net::bind_rtp_pair;
+use crate::rtp::MAX_RTP_PACKET;
 use crate::{PublishError, Track};
 
 /// Mensagem entregue à fila da sessão.
-#[derive(Debug, PartialEq, Eq)]
+///
+/// Só os testes derivam `Debug`: a mensagem leva bytes crus da rede, e o STUN carrega o
+/// `ice-ufrag`.
+#[derive(PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub(crate) enum Msg {
     /// Datagrama de rede vindo do servidor de mídia.
     Net(SocketAddr, Vec<u8>),
@@ -30,8 +36,14 @@ pub(crate) enum Msg {
 /// Capacidade da fila de cada sessão.
 pub(crate) const QUEUE: usize = 2048;
 
-/// Tamanho do buffer de leitura: maior que qualquer pacote RTP de payload do tamanho da MTU.
-const READ_BUF: usize = 2048;
+/// Tamanho do buffer de leitura: um byte além do maior pacote aceito, para que uma leitura que
+/// o enche (um pacote grande demais, talvez cortado) seja reconhecida e descartada.
+const READ_BUF: usize = MAX_RTP_PACKET + 1;
+/// O erro do Windows para um datagrama maior que o buffer de leitura (WSAEMSGSIZE, "Message too
+/// long"; <https://learn.microsoft.com/windows/win32/winsock/windows-sockets-error-codes-2>).
+/// A biblioteca padrão não o traduz para um `ErrorKind` estável, então ele é reconhecido pelo
+/// código. Em outro sistema nenhum erro tem esse número.
+const WSAEMSGSIZE: i32 = 10040;
 /// Prazo de leitura: limita quanto `drop` espera a thread notar a bandeira de parada.
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
 
@@ -43,7 +55,7 @@ pub struct RtpIntake {
     audio_port: u16,
     sink: Sink,
     stop: Arc<AtomicBool>,
-    drops: Arc<AtomicU64>,
+    discarded: Arc<AtomicU64>,
     readers: Vec<JoinHandle<()>>,
     // As vizinhas (porta + 1) ficam ligadas e ninguém as lê: o RTCP do codificador cai nelas.
     _neighbours: [UdpSocket; 2],
@@ -64,13 +76,13 @@ impl RtpIntake {
 
         let sink: Sink = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let drops = Arc::new(AtomicU64::new(0));
+        let discarded = Arc::new(AtomicU64::new(0));
         let mut intake = RtpIntake {
             video_port,
             audio_port,
             sink: sink.clone(),
             stop: stop.clone(),
-            drops: drops.clone(),
+            discarded: discarded.clone(),
             readers: Vec::new(),
             _neighbours: [video_rtcp, audio_rtcp],
         };
@@ -78,10 +90,10 @@ impl RtpIntake {
             (video, Track::Video, "live-publish-rtp-video"),
             (audio, Track::Audio, "live-publish-rtp-audio"),
         ] {
-            let (sink, stop, drops) = (sink.clone(), stop.clone(), drops.clone());
+            let (sink, stop, discarded) = (sink.clone(), stop.clone(), discarded.clone());
             let handle = Builder::new()
                 .name(name.to_string())
-                .spawn(move || read_loop(socket, track, sink, stop, drops))
+                .spawn(move || read_loop(socket, track, sink, stop, discarded))
                 // Se falhar aqui, o `drop` de `intake` para e junta a leitora já criada.
                 .map_err(|e| PublishError::Socket(e.kind()))?;
             intake.readers.push(handle);
@@ -104,9 +116,15 @@ impl RtpIntake {
         *lock(&self.sink) = Some(sink);
     }
 
-    /// Pacotes que a fila do destino recusou por estar cheia, desde o `bind`.
-    pub(crate) fn queue_drops(&self) -> Arc<AtomicU64> {
-        self.drops.clone()
+    /// Pacotes que este `RtpIntake` descartou desde o `bind`: os que a fila do destino recusou
+    /// por estar cheia e os grandes demais (mais de `MAX_RTP_PACKET` bytes), que nunca são
+    /// repassados.
+    ///
+    /// Um datagrama maior que o buffer de leitura chega como leitura cortada no Linux, e é
+    /// contado como qualquer outro grande demais; no Windows chega como erro de leitura, e é
+    /// contado por melhor esforço, pelo código desse erro (`WSAEMSGSIZE`).
+    pub(crate) fn discarded(&self) -> Arc<AtomicU64> {
+        self.discarded.clone()
     }
 }
 
@@ -136,16 +154,26 @@ fn read_loop(
     track: Track,
     sink: Sink,
     stop: Arc<AtomicBool>,
-    drops: Arc<AtomicU64>,
+    discarded: Arc<AtomicU64>,
 ) {
     let mut buf = [0u8; READ_BUF];
     while !stop.load(Ordering::Relaxed) {
         let len = match socket.recv_from(&mut buf) {
+            // Uma leitura que enche o buffer passou do limite (e pode ter sido cortada).
+            Ok((len, _)) if len > MAX_RTP_PACKET => {
+                discarded.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             Ok((len, _)) => len,
             // Tempo esgotado (WouldBlock no Unix, TimedOut no Windows) é o caso ocioso normal.
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
-            // Qualquer outro erro (datagrama grande demais, aviso de porta inalcançável no
-            // Windows) é ignorado: só a bandeira encerra a leitora.
+            // O datagrama maior que o buffer, no Windows.
+            Err(e) if e.raw_os_error() == Some(WSAEMSGSIZE) => {
+                discarded.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            // Qualquer outro erro (o aviso de porta inalcançável no Windows, por exemplo) é
+            // ignorado: só a bandeira encerra a leitora.
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
@@ -154,7 +182,7 @@ fn read_loop(
         let guard = lock(&sink);
         if let Some(tx) = guard.as_ref() {
             if let Err(TrySendError::Full(_)) = tx.try_send(Msg::Rtp(track, buf[..len].to_vec())) {
-                drops.fetch_add(1, Ordering::Relaxed);
+                discarded.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -164,10 +192,11 @@ fn read_loop(
 mod tests {
     use std::net::{Ipv4Addr, UdpSocket};
     use std::sync::atomic::Ordering;
-    use std::sync::mpsc::sync_channel;
+    use std::sync::mpsc::{sync_channel, Receiver};
     use std::time::{Duration, Instant};
 
     use super::{Msg, RtpIntake, QUEUE};
+    use crate::rtp::MAX_RTP_PACKET;
     use crate::Track;
 
     const CEILING: Duration = Duration::from_secs(2);
@@ -256,7 +285,7 @@ mod tests {
     #[test]
     fn full_queue_is_counted() {
         let intake = RtpIntake::bind().unwrap();
-        let drops = intake.queue_drops();
+        let drops = intake.discarded();
         let (tx, _rx) = sync_channel(1);
         intake.attach(tx);
         let from = sender();
@@ -271,6 +300,57 @@ mod tests {
         let counted = drops.load(Ordering::Relaxed);
         assert!(counted > 0);
         assert!(counted < 50);
+    }
+
+    /// O próximo datagrama da fila: trilha, tamanho e o byte de que ele é feito (cada datagrama
+    /// destes testes repete um byte só).
+    fn next_datagram(rx: &Receiver<Msg>) -> (Track, usize, u8) {
+        match rx.recv_timeout(CEILING).unwrap() {
+            Msg::Rtp(track, bytes) => {
+                assert!(bytes.iter().all(|b| *b == bytes[0]), "datagrama misturado");
+                (track, bytes.len(), bytes[0])
+            }
+            other => panic!("esperava RTP, veio {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_datagram_over_the_limit_is_counted_not_forwarded() {
+        let intake = RtpIntake::bind().unwrap();
+        let discarded = intake.discarded();
+        let (tx, rx) = sync_channel(QUEUE);
+        intake.attach(tx);
+        let from = sender();
+        let video = (Ipv4Addr::LOCALHOST, intake.video_port());
+
+        from.send_to(&[1; MAX_RTP_PACKET + 1], video).unwrap();
+        from.send_to(&[2; MAX_RTP_PACKET], video).unwrap();
+
+        // O do limite exato chega inteiro, e é o primeiro a chegar.
+        assert_eq!(next_datagram(&rx), (Track::Video, MAX_RTP_PACKET, 2));
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        // A leitora conta o descarte antes de ler o datagrama seguinte.
+        assert_eq!(discarded.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_datagram_larger_than_the_buffer_is_not_forwarded() {
+        let intake = RtpIntake::bind().unwrap();
+        let discarded = intake.discarded();
+        let (tx, rx) = sync_channel(QUEUE);
+        intake.attach(tx);
+        let from = sender();
+        let audio = (Ipv4Addr::LOCALHOST, intake.audio_port());
+
+        // Maior que o buffer de leitura: erro de leitura no Windows, leitura cortada no Linux.
+        from.send_to(&[3; 2000], audio).unwrap();
+        from.send_to(&[4; MAX_RTP_PACKET], audio).unwrap();
+
+        assert_eq!(next_datagram(&rx), (Track::Audio, MAX_RTP_PACKET, 4));
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        // No Windows a contagem depende do código de erro do sistema (ver
+        // `RtpIntake::discarded`).
+        assert_eq!(discarded.load(Ordering::Relaxed), 1);
     }
 
     #[test]

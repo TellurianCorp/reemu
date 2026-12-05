@@ -4,6 +4,14 @@
 //! tipo de payload de 64 a 95 é reservado ao RTCP quando RTP e RTCP dividem a porta
 //! (RFC 5761, seção 4), então não é mídia.
 
+/// O maior pacote RTP local, em bytes com o cabeçalho, que a crate aceita do codificador.
+///
+/// O `str0m` 0.26 monta cada datagrama num buffer de 2000 bytes (`DATAGRAM_MAX_PACKET_SIZE`,
+/// `src/io/mod.rs`) e entra em pânico com um payload de 1973 bytes ou mais
+/// (`src/streams/send.rs`). 1500 fica acima de tudo o que o alimentador manda (pacotes de 1200)
+/// e bem abaixo desse ponto; o que passar disso é descartado e contado em `dropped`.
+pub(crate) const MAX_RTP_PACKET: usize = 1500;
+
 /// O que importa de um pacote RTP de mídia, emprestando o payload do pacote original.
 pub(crate) struct RtpView<'a> {
     pub marker: bool,

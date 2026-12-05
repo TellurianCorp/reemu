@@ -30,17 +30,19 @@ pub enum FailReason {
 /// Contadores da publicação desde o começo da sessão.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PublishStats {
-    /// Pacotes de vídeo enviados ao servidor.
+    /// Pacotes de vídeo entregues à rede. Não há confirmação de que chegaram ao servidor: com
+    /// a rede muda o número continua crescendo, antes e depois do `Disconnected`.
     pub video_packets: u64,
-    /// Pacotes de áudio enviados ao servidor.
+    /// Pacotes de áudio entregues à rede, sem confirmação de chegada (como `video_packets`).
     pub audio_packets: u64,
-    /// Bytes de payload RTP enviados desde o começo da sessão (sem cabeçalhos).
+    /// Bytes de payload RTP entregues à rede desde o começo da sessão (sem cabeçalhos), sem
+    /// confirmação de chegada (como `video_packets`).
     pub bytes: u64,
     /// Taxa de payload no último intervalo de estatísticas, em kbit/s (0 antes do primeiro).
     pub kbps: u32,
     /// Pedidos de quadro-chave que o servidor fez ao vídeo.
     pub keyframe_requests: u64,
     /// Pacotes locais que não foram enviados: chegaram antes da conexão ou depois do fim da
-    /// sessão, não eram mídia ou foram recusados pela fila.
+    /// sessão, não eram mídia, passavam de 1500 bytes ou foram recusados pela fila.
     pub dropped: u64,
 }

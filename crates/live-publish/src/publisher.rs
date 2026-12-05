@@ -38,8 +38,10 @@ const READ_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_WAIT: Duration = Duration::from_millis(100);
 /// Espera mínima do laço na fila, para não girar em falso quando a hora pedida já passou.
 const MIN_WAIT: Duration = Duration::from_millis(1);
-/// Buffer de leitura da rede: cabe qualquer datagrama UDP.
-const READ_BUF: usize = 65_535;
+/// Buffer de leitura da rede. Nada legítimo do servidor passa de cerca de 1500 bytes, e o
+/// `str0m` 0.26 trabalha com datagramas de até 2000 (`DATAGRAM_MAX_PACKET_SIZE`). Um buffer de
+/// 64 KB faria a fila (`QUEUE` mensagens) poder segurar uns 134 MB numa enxurrada.
+const READ_BUF: usize = 2000;
 
 /// Como a publicação se liga ao servidor de mídia.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,15 +127,15 @@ impl PendingPublisher {
         let (queue, inbox) = sync_channel(QUEUE);
         let (events_tx, events) = channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let drops = intake.queue_drops();
+        let discarded = intake.discarded();
         let driver = Driver {
             session,
             socket: socket.clone(),
             inbox,
             events: events_tx,
             stop: stop.clone(),
-            drops_seen: drops.load(Ordering::Relaxed),
-            drops,
+            discarded_seen: discarded.load(Ordering::Relaxed),
+            discarded,
         };
         let main = Builder::new()
             .name("live-publish-loop".to_string())
@@ -239,10 +241,10 @@ struct Driver {
     inbox: Receiver<Msg>,
     events: Sender<PublisherEvent>,
     stop: Arc<AtomicBool>,
-    /// O contador de pacotes que a fila cheia recusou (`RtpIntake::queue_drops`) e o valor
-    /// dele na última olhada.
-    drops: Arc<AtomicU64>,
-    drops_seen: u64,
+    /// O contador de pacotes que o `RtpIntake` descartou (`RtpIntake::discarded`: fila cheia ou
+    /// pacote grande demais) e o valor dele na última olhada.
+    discarded: Arc<AtomicU64>,
+    discarded_seen: u64,
 }
 
 impl Driver {
@@ -271,9 +273,9 @@ impl Driver {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            self.count_queue_drops();
+            self.count_intake_discards();
         }
-        self.count_queue_drops();
+        self.count_intake_discards();
         let totals = self.session.stats();
         log::info!(
             "publicador: encerrado; vídeo {} pacotes, áudio {} pacotes, {} bytes, \
@@ -319,13 +321,13 @@ impl Driver {
         let _ = self.events.send(event);
     }
 
-    /// Soma ao `dropped` da sessão o que a fila cheia recusou desde a última olhada.
-    fn count_queue_drops(&mut self) {
-        let total = self.drops.load(Ordering::Relaxed);
-        let new = total.saturating_sub(self.drops_seen);
+    /// Soma ao `dropped` da sessão o que o `RtpIntake` descartou desde a última olhada.
+    fn count_intake_discards(&mut self) {
+        let total = self.discarded.load(Ordering::Relaxed);
+        let new = total.saturating_sub(self.discarded_seen);
         if new > 0 {
             self.session.note_dropped(new);
-            self.drops_seen = total;
+            self.discarded_seen = total;
         }
     }
 }
@@ -732,16 +734,16 @@ mod tests {
     }
 
     #[test]
-    fn queue_drops_since_start_are_counted() {
+    fn intake_discards_since_start_are_counted() {
         let intake = RtpIntake::bind().unwrap();
         // Descartes de antes do `start` (de uma sessão anterior) não são desta publicação.
-        let drops = intake.queue_drops();
-        drops.fetch_add(1000, Ordering::Relaxed);
+        let discarded = intake.discarded();
+        discarded.fetch_add(1000, Ordering::Relaxed);
         let (publisher, _peer) = publish(&intake, |answer| answer);
         wait_connected(&publisher);
 
-        // Sem mídia, a sessão não descarta nada: todo `dropped` vem da fila cheia.
-        drops.fetch_add(7, Ordering::Relaxed);
+        // Sem mídia, a sessão não descarta nada: todo `dropped` vem do `RtpIntake`.
+        discarded.fetch_add(7, Ordering::Relaxed);
         let stats = wait_event(
             &publisher,
             |e| matches!(e, PublisherEvent::Stats(s) if s.dropped > 0),

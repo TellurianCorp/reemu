@@ -26,7 +26,7 @@ use str0m::rtp::RtpWrite;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::negotiate::{pick_h264, H264Answered};
-use crate::rtp::{parse_rtp, SeqExtender};
+use crate::rtp::{parse_rtp, SeqExtender, MAX_RTP_PACKET};
 use crate::{FailReason, PublishError, PublishStats, PublisherEvent, Track};
 
 /// O próximo passo que a sessão pede a quem a conduz.
@@ -263,8 +263,11 @@ impl Session {
     }
 
     /// Pacote RTP vindo do encoder local.
+    ///
+    /// Um pacote de mais de `MAX_RTP_PACKET` bytes é descartado e contado em `dropped`: ele
+    /// nunca chega à biblioteca, que entra em pânico com payloads perto de 2000 bytes.
     pub(crate) fn push_rtp(&mut self, now: Instant, track: Track, packet: &[u8]) {
-        if !self.connected || self.closing || self.failed {
+        if !self.connected || self.closing || self.failed || packet.len() > MAX_RTP_PACKET {
             self.totals.dropped += 1;
             return;
         }
@@ -358,7 +361,8 @@ impl Session {
         self.totals
     }
 
-    /// Soma `count` pacotes descartados fora da sessão (a fila local cheia) ao `dropped`.
+    /// Soma ao `dropped` `count` pacotes descartados fora da sessão (pelo `RtpIntake`: fila
+    /// cheia ou pacote grande demais).
     pub(crate) fn note_dropped(&mut self, count: u64) {
         self.totals.dropped += count;
     }
@@ -643,6 +647,55 @@ mod tests {
         assert_eq!(link.peer.received.len(), received);
         assert_eq!(link.session.stats().video_packets, 0);
         assert_eq!(link.session.stats().audio_packets, 0);
+    }
+
+    /// Um pacote de vídeo com `len` bytes no total (cabeçalho de 12 incluído), marcado com
+    /// `tag` no segundo byte do payload.
+    fn video_of_len(tag: u8, len: usize) -> Vec<u8> {
+        let mut payload = vec![0x65; len - 12];
+        payload[1] = tag;
+        let sequence = 100 + u16::from(tag);
+        rtp_packet(96, true, sequence, 3000 * u32::from(tag), &payload)
+    }
+
+    #[test]
+    fn oversized_packets_are_dropped_and_counted() {
+        let mut link = Link::new(SECOND);
+        link.connect();
+        link.run(5);
+        let dropped = link.session.stats().dropped;
+
+        // (marca, tamanho): 1501 e 2042 passam do limite; 1500 é o limite exato.
+        let sizes = [
+            (0, 200),
+            (1, 1501),
+            (2, 200),
+            (3, 2042),
+            (4, 200),
+            (5, 1500),
+            (6, 200),
+        ];
+        for (tag, len) in sizes {
+            let packet = video_of_len(tag, len);
+            assert_eq!(packet.len(), len);
+            link.push(Track::Video, &packet);
+            link.step();
+        }
+        link.run(50);
+
+        assert_eq!(link.session.stats().dropped, dropped + 2);
+        assert_eq!(link.session.stats().video_packets, 5);
+        let mut tags: Vec<u8> = link.peer.received.iter().map(|r| r.payload[1]).collect();
+        tags.sort_unstable();
+        assert_eq!(tags, [0, 2, 4, 5, 6]);
+        let whole = link
+            .peer
+            .received
+            .iter()
+            .find(|r| r.payload[1] == 5)
+            .unwrap();
+        assert_eq!(whole.payload.len(), 1500 - 12);
+        assert_eq!(link.failures(), 0);
     }
 
     #[test]
