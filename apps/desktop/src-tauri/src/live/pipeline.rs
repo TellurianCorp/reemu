@@ -180,7 +180,7 @@ impl Pipeline {
         });
         match launched {
             Ok(running) => {
-                info!("transmissão iniciada");
+                info!(target: "live", "transmissão iniciada");
                 Ok(Pipeline {
                     events: running.events,
                     hook,
@@ -369,7 +369,8 @@ impl Owner {
         feeder.stop();
         drop(intake);
         if let Some(end) = end {
-            warn!("transmissão encerrada: {end:?}");
+            // A única linha que diz por que uma transmissão acabou sozinha.
+            warn!(target: "live", "transmissão encerrada: {end:?}");
             // Ninguém lendo (a `Pipeline` já foi solta): nada a fazer.
             let _ = events.send(PipelineEvent::Ended(end));
         }
@@ -424,7 +425,7 @@ impl WhipSession {
     /// Melhor esforço: um 404 (sessão já solta pelo servidor) conta como feito.
     async fn delete(self) {
         if let Err(e) = whip::delete(&self.http, &self.resource, self.bearer.as_deref()).await {
-            warn!("transmissão: o recurso WHIP não foi apagado ({e})");
+            warn!(target: "live", "transmissão: o recurso WHIP não foi apagado ({e})");
         }
     }
 }

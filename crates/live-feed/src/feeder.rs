@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use log::{debug, info, warn};
+use log::{debug, info};
 
 use crate::encoder::{check_codecs, spawn_encoder, Encoder, EncoderIo};
 use crate::{
@@ -620,7 +620,8 @@ impl Supervisor {
                     return;
                 }
                 self.shared.halt();
-                warn!("transmissão encerrada: {end:?}");
+                // Quem usa o alimentador recebe o `Ended` e é quem relata o fim.
+                debug!("alimentador encerrado: {end:?}");
                 let _ = self.events.send(FeedEvent::Ended(end));
                 // Soltar `self.events` aqui fecha o canal.
                 return;

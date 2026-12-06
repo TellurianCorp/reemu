@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use emu_session::SessionState;
 use live_feed::{FeedParams, FeedStats};
 use live_publish::PublishStats;
-use log::{info, warn};
+use log::{debug, info, warn};
 use tauri::Manager;
 
 use super::pipeline::{Pipeline, PipelineConfig, PipelineEvent};
@@ -121,7 +121,8 @@ async fn report_events() -> bool {
                 info!(target: "live", "{}", stats_line(&publish, &feed))
             }
             PipelineEvent::Ended(end) => {
-                warn!(target: "live", "transmissão de desenvolvimento acabou: {end:?}");
+                // O motivo já está na linha da `Pipeline`.
+                debug!(target: "live", "transmissão de desenvolvimento acabou: {end:?}");
                 finished = true;
                 break;
             }
