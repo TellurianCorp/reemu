@@ -777,6 +777,8 @@ mod tests {
         first_read: bool,
         /// O teste soltou a conexão do som (modo `HoldsZero`).
         released: bool,
+        /// O teste pediu para fechar o lado de leitura do cano da imagem, com o processo vivo.
+        drop_picture: bool,
     }
 
     #[derive(Default)]
@@ -847,7 +849,12 @@ mod tests {
         /// Lê o primeiro quadro e só conecta na porta do som quando o teste solta: segura o
         /// tempo zero.
         HoldsZero,
+        /// Lê o primeiro quadro e sai com o código 3, sem conectar na porta do som.
+        DiesBeforeConnecting,
     }
+
+    /// O código de saída do modo `DiesBeforeConnecting`.
+    const EARLY_EXIT_CODE: i32 = 3;
 
     #[derive(Debug, Clone, Copy)]
     struct Snapshot {
@@ -925,6 +932,12 @@ mod tests {
             self.0.with(|s| s.released = true);
         }
 
+        /// Fecha o lado de leitura do cano da imagem depois do próximo quadro lido, sem sair:
+        /// a escrita seguinte do alimentador falha com o processo vivo.
+        fn drop_picture(&self) {
+            self.0.with(|s| s.drop_picture = true);
+        }
+
         /// Outra ponta do mesmo codificador de mentira, para outra thread do teste.
         fn share(&self) -> FakeEncoder {
             FakeEncoder(Arc::clone(&self.0))
@@ -964,6 +977,12 @@ mod tests {
             fake.wait_exit();
             return close_picture(&fake, pipe);
         }
+        if mode == Mode::DiesBeforeConnecting {
+            fake.with(|s| {
+                s.exit.get_or_insert(Some(EARLY_EXIT_CODE));
+            });
+            return close_picture(&fake, pipe);
+        }
         if mode == Mode::HoldsZero && !fake.wait_release() {
             return close_picture(&fake, pipe);
         }
@@ -982,7 +1001,7 @@ mod tests {
         }
         fake.with(|s| s.picture_bytes += rest as u64);
         let centre = ((H / 2 * W + W / 2) * 4) as usize;
-        while fake.gate() {
+        while fake.gate() && !fake.with(|s| s.drop_picture) {
             if pipe.read_exact(&mut buf[..FRAME_LEN]).is_err() {
                 break;
             }
@@ -1344,6 +1363,54 @@ mod tests {
         let took = began.elapsed();
         assert_eq!(quiet, Err(RecvTimeoutError::Timeout));
         assert!(took < Duration::from_secs(1), "stop levou {took:?}");
+        assert!(fake.killed(), "o codificador não foi morto");
+        assert!(tap.attach().is_ok(), "a torneira ficou presa");
+    }
+
+    #[test]
+    fn a_write_error_with_the_process_alive_ends_as_io() {
+        let tap = FrameTap::new();
+        let (fake, feeder) = started(&tap, timing());
+        let asked = Instant::now();
+        fake.drop_picture();
+        let end = end_within(&feeder, Duration::from_secs(3));
+        let took = asked.elapsed();
+        // O fim já soltou a torneira, antes de o `Ended` sair.
+        let free = tap.attach().is_ok();
+        feeder.stop();
+        assert_eq!(end, Some(FeedEnd::Io));
+        assert!(took >= EXIT_GRACE, "acabou em {took:?}, antes da espera");
+        assert!(fake.picture_closed(), "o cano da imagem não fechou");
+        assert!(free, "a torneira ficou presa");
+    }
+
+    #[test]
+    fn a_write_error_followed_by_the_exit_ends_as_encoder_exited() {
+        let tap = FrameTap::new();
+        let (fake, feeder) = started(&tap, timing());
+        fake.drop_picture();
+        let failed = wait_for(Duration::from_secs(1), || feeder.shared.video.failed());
+        // O processo sai cerca de 100 ms depois do erro de escrita, dentro da espera.
+        thread::sleep(Duration::from_millis(100));
+        fake.die(1);
+        let end = end_within(&feeder, Duration::from_secs(2));
+        feeder.stop();
+        assert!(failed, "a escrita da imagem não falhou");
+        assert_eq!(end, Some(FeedEnd::EncoderExited(Some(1))));
+    }
+
+    #[test]
+    fn a_process_that_dies_before_connecting_fails_the_start() {
+        let tap = FrameTap::new();
+        let (fake, io) = FakeEncoder::start(Mode::DiesBeforeConnecting);
+        let began = Instant::now();
+        let result = run(io, params(), timing(), &tap).err();
+        let took = began.elapsed();
+        assert_eq!(
+            result,
+            Some(FeedError::EncoderExited(Some(EARLY_EXIT_CODE)))
+        );
+        assert!(took < Duration::from_secs(1), "desistiu em {took:?}");
         assert!(fake.killed(), "o codificador não foi morto");
         assert!(tap.attach().is_ok(), "a torneira ficou presa");
     }

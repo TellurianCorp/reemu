@@ -121,7 +121,8 @@ pub fn encoder_args(
 pub(crate) trait Encoder: Send {
     /// `Some(código)` quando o processo já saiu.
     fn exited(&mut self) -> Option<Option<i32>>;
-    /// Mata o processo e o recolhe.
+    /// Mata o processo e o recolhe. Nunca espera sem limite: quem chama pode segurar a trava
+    /// do processo.
     fn kill(&mut self);
 }
 
@@ -149,10 +150,19 @@ impl Encoder for FfmpegProcess {
         }
     }
 
+    /// Com o processo morto (ou já encerrado, o que não é erro), espera o fim dele, que vem
+    /// logo. Se o sistema recusa matar, não espera: um `wait` aí poderia não voltar nunca,
+    /// com a trava do processo segura. Só recolhe, com `try_wait`, um processo que já tenha
+    /// saído; um que continue vivo fica sem ser recolhido.
     fn kill(&mut self) {
-        // Já ter saído não é erro: o que importa é não deixar processo para trás.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match self.child.kill() {
+            Ok(()) => {
+                let _ = self.child.wait();
+            }
+            Err(_) => {
+                let _ = self.child.try_wait();
+            }
+        }
     }
 }
 

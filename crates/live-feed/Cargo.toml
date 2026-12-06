@@ -13,3 +13,8 @@ audio-desktop = { path = "../audio-desktop" }
 
 [dev-dependencies]
 live-publish = { path = "../live-publish" }
+
+# Os testes do exemplo rodam com os da crate.
+[[example]]
+name = "pattern"
+test = true
