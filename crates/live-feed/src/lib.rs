@@ -50,6 +50,13 @@ pub const RATE_INTEGRAL_GAIN: f32 = 1.0e-4;
 pub const VIDEO_DELAY_SLOTS: usize = 1;
 /// A partir deste número de pixels o quadro é "grande" e amostrado a 30 por segundo.
 pub const LARGE_FRAME_PIXELS: u64 = 1280 * 720;
+/// Quantos quadros de CPU seguidos, sem nenhum da placa de vídeo no meio, apagam a marca de
+/// placa de vídeo da torneira. São cerca de 1,5 s de quadros a 60 por segundo e 1,8 s a 50:
+/// longo o bastante para que um quadro de CPU avulso entre duas texturas nunca apague a marca, e
+/// curto o bastante para que um quadro de placa de vídeo atrasado do jogo anterior, oferecido
+/// depois do zerar, deixe de recusar o jogo seguinte antes que acabe a espera de 2 s do gatilho
+/// de desenvolvimento.
+pub const GPU_MARK_HEAL_FRAMES: u32 = 90;
 /// Atraso acumulado além do qual o alimentador desiste de recuperar.
 pub const BACKLOG_LIMIT: Duration = Duration::from_secs(2);
 /// Prazo para o FFmpeg abrir as entradas depois de iniciado.

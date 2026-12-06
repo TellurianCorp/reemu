@@ -54,7 +54,8 @@ pub enum FeedEnd {
     EncoderExited(Option<i32>),
     /// O FFmpeg deixou de ler e um escritor ficou atrás da agenda além do limite.
     EncoderStalled,
-    /// O jogo passou a desenhar pela placa de vídeo: não há mais quadro de CPU.
+    /// O jogo passou a desenhar pela placa de vídeo: a torneira ligou a marca e não copia mais
+    /// quadros de CPU.
     GpuFrame,
     /// Uma escrita falhou com o FFmpeg ainda vivo.
     Io,

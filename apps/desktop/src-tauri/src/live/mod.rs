@@ -30,8 +30,10 @@ pub fn offer_frame(frame: &domain::frame_source::Frame) {
 }
 
 /// Um jogo está sendo descarregado: encerra a transmissão de desenvolvimento, se houver, e
-/// zera a marca de placa de vídeo. Um quadro do jogo antigo que chegue depois é corrigido
-/// pelo primeiro quadro do jogo seguinte, porque a marca acompanha o último quadro oferecido.
+/// zera a marca de placa de vídeo. Um quadro de placa de vídeo do jogo antigo que chegue
+/// depois liga a marca de novo; ela se desfaz sozinha depois de
+/// `live_feed::GPU_MARK_HEAL_FRAMES` quadros de CPU seguidos do jogo seguinte (cerca de 1,5 s
+/// a 60 quadros por segundo).
 pub async fn on_game_unloaded() {
     dev::stop_if_running().await;
     tap().reset_session();

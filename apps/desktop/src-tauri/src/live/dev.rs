@@ -4,9 +4,9 @@
 //! verdade antes de haver interface. Num build de lançamento a variável é ignorada.
 //!
 //! Um vigia olha a sessão a cada meio segundo. Quando o jogo está há 2 s fora de `Idle` (tempo
-//! para quadros de verdade terem passado pela torneira) e o último quadro não veio da placa de
-//! vídeo, ele começa a transmissão; depois de uma falha ou de um fim, só tenta de novo no jogo
-//! seguinte. As duas esperas da conexão, que a `Pipeline` deixa para quem chama, são dele: sem
+//! para quadros de verdade terem passado pela torneira) e a torneira não marca a sessão como de
+//! placa de vídeo, ele começa a transmissão; depois de uma falha ou de um fim, só tenta de novo
+//! no jogo seguinte. As duas esperas da conexão, que a `Pipeline` deixa para quem chama, são dele: sem
 //! o primeiro `Connected` em 15 s, ou sem um novo `Connected` 10 s depois de um `Disconnected`,
 //! ele encerra a transmissão. O endereço pode levar a credencial de publicação: nunca vai para
 //! o log.
@@ -82,7 +82,8 @@ async fn watch(app: tauri::AppHandle, url: String) {
             None => true,
         };
         let game = GAME.load(Ordering::SeqCst);
-        // A marca é lida na hora de decidir: ela acompanha o último quadro oferecido.
+        // A marca é lida na hora de decidir: ela vale para a sessão e só se desfaz sozinha
+        // depois de uma sequência longa de quadros de CPU (`live_feed::GPU_MARK_HEAL_FRAMES`).
         let gpu = super::tap().gpu_session();
         match watch.step(Instant::now(), game, idle, gpu, streaming) {
             Step::Wait => {}

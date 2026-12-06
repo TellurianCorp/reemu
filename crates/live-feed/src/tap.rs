@@ -4,18 +4,24 @@
 //! apresenta o jogo, haja transmissão ou não. Por isso ela custa quase nada parada (duas
 //! leituras atômicas) e, com transmissão, nunca faz essa thread esperar: a cópia vai por um
 //! canal de uma posição com `try_send`, e as travas internas só são tomadas com `try_lock`.
-//! Quando algo não cabe, o quadro é descartado e contado. A torneira também lembra se o último
-//! quadro oferecido veio da placa de vídeo: esses jogos não têm quadro de CPU e não são
-//! transmitidos. A marca acompanha o último quadro, então um quadro de CPU a apaga sozinho.
+//! Quando algo não cabe, o quadro é descartado e contado.
+//!
+//! A torneira também marca o jogo que desenha pela placa de vídeo: esses jogos não são
+//! transmitidos. Um quadro da placa de vídeo liga a marca, e ela vale para a sessão: os caminhos
+//! de quadro do app entregam um quadro de CPU avulso entre duas texturas (a leitura de reserva
+//! quando o anel de quadros compartilhados está cheio), e esse quadro não pode apagá-la. Com a
+//! marca ligada, nenhum quadro de CPU é copiado. A marca se desfaz de dois jeitos: `reset_session`
+//! (nenhum jogo rodando) ou `GPU_MARK_HEAL_FRAMES` quadros de CPU seguidos, sem nenhum da placa
+//! de vídeo no meio.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use domain::frame_source::{Frame, FrameOrigin};
 
-use crate::{CapturedFrame, FeedError, LARGE_FRAME_PIXELS};
+use crate::{CapturedFrame, FeedError, GPU_MARK_HEAL_FRAMES, LARGE_FRAME_PIXELS};
 
 /// Intervalo mínimo entre cópias de quadros grandes (1/30 s).
 const LARGE_FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
@@ -26,8 +32,16 @@ struct Slot {
     last_large: Option<Instant>,
 }
 
+/// A marca de placa de vídeo e a contagem que a desfaz, num valor só: zero é sem marca; `1 + n`
+/// é marca ligada com `n` quadros de CPU vistos desde o último quadro da placa de vídeo. Por
+/// serem um valor só, zerar apaga as duas coisas juntas, e nunca sobra contagem sem marca.
+const NO_MARK: u32 = 0;
+/// A marca acabou de ser ligada: nenhum quadro de CPU desde o último da placa de vídeo.
+const FRESH_MARK: u32 = 1;
+
 struct Inner {
-    gpu: AtomicBool,
+    /// Marca de placa de vídeo e contagem (ver `NO_MARK`).
+    gpu: AtomicU32,
     attached: AtomicBool,
     dropped: AtomicU64,
     slot: Mutex<Slot>,
@@ -40,11 +54,11 @@ pub struct FrameTap {
 }
 
 impl FrameTap {
-    /// Cria uma torneira ociosa, sem transmissão e sem marca de GPU.
+    /// Cria uma torneira ociosa, sem transmissão e sem marca de placa de vídeo.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Inner {
-                gpu: AtomicBool::new(false),
+                gpu: AtomicU32::new(NO_MARK),
                 attached: AtomicBool::new(false),
                 dropped: AtomicU64::new(0),
                 slot: Mutex::new(Slot {
@@ -57,20 +71,20 @@ impl FrameTap {
 
     /// Chamado nos dois pontos de captura, a cada quadro, na thread que apresenta o jogo.
     pub fn offer(&self, frame: &Frame) {
-        if !self.marks_or_wants(frame) {
-            return;
+        if self.marks_or_wants(frame) {
+            self.copy_at(frame, Instant::now());
         }
-        self.offer_at(frame, Instant::now());
     }
 
-    /// Nenhum jogo está rodando: esquece a marca de GPU.
+    /// Nenhum jogo está rodando: esquece a marca de placa de vídeo e a contagem que a desfaz.
     pub fn reset_session(&self) {
-        self.inner.gpu.store(false, Ordering::Relaxed);
+        self.inner.gpu.store(NO_MARK, Ordering::Relaxed);
     }
 
-    /// O último quadro oferecido veio da placa de vídeo (um quadro de CPU apaga a marca).
+    /// Esta sessão desenha pela placa de vídeo: um quadro dela chegou desde o último
+    /// `reset_session`, e depois dele não vieram `GPU_MARK_HEAL_FRAMES` quadros de CPU seguidos.
     pub fn gpu_session(&self) -> bool {
-        self.inner.gpu.load(Ordering::Relaxed)
+        self.inner.gpu.load(Ordering::Relaxed) != NO_MARK
     }
 
     /// Quadros que não couberam na entrega de uma posição.
@@ -83,23 +97,50 @@ impl FrameTap {
     fn marks_or_wants(&self, frame: &Frame) -> bool {
         match frame.origin {
             FrameOrigin::HardwareTexture(_) | FrameOrigin::HardwareVulkanImage(_) => {
-                self.inner.gpu.store(true, Ordering::Relaxed);
+                // Liga a marca e zera a contagem de quadros de CPU. Nunca é copiado.
+                self.inner.gpu.store(FRESH_MARK, Ordering::Relaxed);
                 false
             }
             FrameOrigin::SoftwareRawBuffer { .. } => {
-                // Só escreve quando há marca: o quadro de CPU comum custa leituras atômicas.
-                if self.inner.gpu.load(Ordering::Relaxed) {
-                    self.inner.gpu.store(false, Ordering::Relaxed);
+                // Sem marca (o jogo comum), uma leitura atômica e segue como sempre.
+                let mark = self.inner.gpu.load(Ordering::Relaxed);
+                if mark == NO_MARK {
+                    return self.inner.attached.load(Ordering::Acquire);
                 }
-                self.inner.attached.load(Ordering::Acquire)
+                // Com marca, o quadro não é copiado nem contado como descartado, inclusive o
+                // que completa a contagem e apaga a marca. `cpu_frames` conta os quadros de CPU
+                // desde o último da placa de vídeo, este incluído.
+                let cpu_frames = mark - FRESH_MARK + 1;
+                let next = if cpu_frames >= GPU_MARK_HEAL_FRAMES {
+                    NO_MARK
+                } else {
+                    mark + 1
+                };
+                // A troca só vale a partir do valor lido: se um `reset_session` ou um quadro da
+                // placa de vídeo mudou o valor no meio, ela falha e não escreve nada, sem tentar
+                // de novo (a thread do jogo não espera). Assim um zerar atrasado nunca é
+                // desfeito, e uma contagem velha nunca cai sobre uma marca nova.
+                let _ = self.inner.gpu.compare_exchange(
+                    mark,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                false
             }
         }
     }
 
-    pub(crate) fn offer_at(&self, frame: &Frame, now: Instant) {
-        if !self.marks_or_wants(frame) {
-            return;
+    /// Como `offer`, com a hora dada: os testes de quadro grande controlam o relógio.
+    #[cfg(test)]
+    fn offer_at(&self, frame: &Frame, now: Instant) {
+        if self.marks_or_wants(frame) {
+            self.copy_at(frame, now);
         }
+    }
+
+    /// Copia o quadro de CPU e o entrega, sem nunca esperar.
+    fn copy_at(&self, frame: &Frame, now: Instant) {
         let FrameOrigin::SoftwareRawBuffer {
             data,
             pitch,
@@ -315,25 +356,92 @@ pub(crate) mod tests {
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
+    /// Oferece `n` quadros de CPU pequenos.
+    fn offer_cpu_frames(tap: &FrameTap, n: u32) {
+        for _ in 0..n {
+            tap.offer(&small_frame());
+        }
+    }
+
     #[test]
-    fn a_cpu_frame_clears_a_stale_gpu_mark() {
+    fn one_cpu_frame_between_gpu_frames_keeps_the_mark() {
+        let tap = FrameTap::new();
+        for frame in [gpu_frame(), small_frame(), gpu_frame(), small_frame()] {
+            tap.offer(&frame);
+            assert!(tap.gpu_session());
+        }
+    }
+
+    #[test]
+    fn a_run_of_cpu_frames_clears_the_mark() {
         let tap = FrameTap::new();
         tap.offer(&gpu_frame());
+        offer_cpu_frames(&tap, crate::GPU_MARK_HEAL_FRAMES - 1);
         assert!(tap.gpu_session());
         tap.offer(&small_frame());
         assert!(!tap.gpu_session());
+    }
+
+    #[test]
+    fn a_gpu_frame_restarts_the_count() {
+        let tap = FrameTap::new();
         tap.offer(&gpu_frame());
+        offer_cpu_frames(&tap, crate::GPU_MARK_HEAL_FRAMES - 1);
+        tap.offer(&gpu_frame());
+        offer_cpu_frames(&tap, crate::GPU_MARK_HEAL_FRAMES - 1);
         assert!(tap.gpu_session());
     }
 
     #[test]
-    fn a_cpu_frame_clears_the_mark_while_attached_and_is_copied() {
+    fn a_cpu_frame_is_not_copied_while_the_mark_is_set() {
         let tap = FrameTap::new();
         let rx = tap.attach().unwrap();
         tap.offer(&gpu_frame());
         tap.offer(&small_frame());
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(tap.dropped(), 0);
+    }
+
+    #[test]
+    fn the_cpu_frame_that_clears_the_mark_is_not_copied() {
+        let tap = FrameTap::new();
+        let rx = tap.attach().unwrap();
+        tap.offer(&gpu_frame());
+        offer_cpu_frames(&tap, crate::GPU_MARK_HEAL_FRAMES);
         assert!(!tap.gpu_session());
-        assert!(rx.try_recv().is_ok());
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(tap.dropped(), 0);
+    }
+
+    #[test]
+    fn cpu_frames_are_copied_again_after_the_mark_heals() {
+        let tap = FrameTap::new();
+        let rx = tap.attach().unwrap();
+        tap.offer(&gpu_frame());
+        offer_cpu_frames(&tap, crate::GPU_MARK_HEAL_FRAMES);
+        tap.offer(&cpu_frame(vec![7; 12], 2, 2, 6));
+        assert_eq!(rx.try_recv().unwrap().data, vec![7; 12]);
+    }
+
+    #[test]
+    fn reset_forgets_the_mark_and_the_count() {
+        let tap = FrameTap::new();
+        tap.offer(&gpu_frame());
+        offer_cpu_frames(&tap, crate::GPU_MARK_HEAL_FRAMES - 1);
+        tap.reset_session();
+        tap.offer(&gpu_frame());
+        offer_cpu_frames(&tap, crate::GPU_MARK_HEAL_FRAMES - 1);
+        assert!(tap.gpu_session());
+    }
+
+    #[test]
+    fn a_cpu_frame_after_the_reset_does_not_bring_the_mark_back() {
+        let tap = FrameTap::new();
+        tap.offer(&gpu_frame());
+        tap.offer(&small_frame());
+        tap.reset_session();
+        tap.offer(&small_frame());
+        assert!(!tap.gpu_session());
     }
 
     #[test]
