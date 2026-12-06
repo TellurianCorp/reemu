@@ -2,11 +2,12 @@
 //! resposta SDP e URL do recurso) e a encerra (DELETE do recurso).
 //! A URL do WHIP carrega a credencial de publicação, então nenhum erro, log, `Display`
 //! ou `Debug` deste módulo pode conter a URL, o bearer ou o SDP: os erros são só códigos
-//! e nunca repassam o texto do `reqwest`, cuja mensagem inclui a URL.
+//! e nunca repassam o texto do `reqwest`, cuja mensagem inclui a URL. O cabeçalho
+//! `Authorization` é montado antes do pedido e marcado como sensível.
 
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
+use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use reqwest::StatusCode;
 
 /// Tamanho máximo aceito para o SDP de resposta (o real tem poucos KB).
@@ -15,7 +16,8 @@ const MAX_ANSWER_BYTES: usize = 64 * 1024;
 /// Resposta do servidor à oferta. Guarda o SDP, por isso não deriva `Debug`.
 pub struct WhipAnswer {
     pub sdp: String,
-    /// URL do recurso (cabeçalho `Location`), já absoluta. É o alvo do DELETE.
+    /// URL do recurso (cabeçalho `Location`), já absoluta e sem usuário nem senha. É o alvo
+    /// do DELETE.
     pub resource: Option<String>,
 }
 
@@ -48,7 +50,9 @@ pub fn http_client() -> Result<reqwest::Client, WhipError> {
 }
 
 /// Envia a oferta e devolve a resposta SDP. Só o 201 é sucesso. Um `Location` de outra
-/// origem é descartado (`resource` fica `None`): a credencial não sai da origem da oferta.
+/// origem é descartado (`resource` fica `None`): a credencial não sai da origem da oferta. O
+/// recurso guardado nunca leva usuário nem senha. Uma credencial que não é valor de cabeçalho
+/// válido é `BadAnswer`, sem pedido nenhum.
 pub async fn post_offer(
     http: &reqwest::Client,
     url: &str,
@@ -56,12 +60,13 @@ pub async fn post_offer(
     offer: &str,
 ) -> Result<WhipAnswer, WhipError> {
     let base = url::Url::parse(url).map_err(|_| WhipError::BadAnswer)?;
+    let auth = authorization(bearer)?;
     let mut req = http
         .post(base.clone())
         .header(CONTENT_TYPE, "application/sdp")
         .body(offer.to_owned());
-    if let Some(token) = bearer {
-        req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(value) = auth {
+        req = req.header(AUTHORIZATION, value);
     }
     let resp = req.send().await.map_err(|_| WhipError::Network)?;
     let status = resp.status();
@@ -75,13 +80,40 @@ pub async fn post_offer(
         .headers()
         .get(LOCATION)
         .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|loc| !loc.is_empty())
-        .and_then(|loc| base.join(loc).ok())
-        .filter(|target| target.origin() == base.origin())
-        .map(String::from);
+        .and_then(|loc| resource_from(&base, loc));
     let sdp = read_answer(resp).await?;
     Ok(WhipAnswer { sdp, resource })
+}
+
+/// O recurso a guardar a partir do cabeçalho `Location`, resolvido contra a URL do POST.
+/// `None` quando o cabeçalho está em branco, não resolve ou aponta para outra origem
+/// (esquema, host ou porta diferentes).
+fn resource_from(base: &url::Url, location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return None;
+    }
+    let mut target = base.join(location).ok()?;
+    if target.origin() != base.origin() {
+        return None;
+    }
+    // O recurso guardado nunca leva usuário nem senha.
+    target.set_username("").ok()?;
+    target.set_password(None).ok()?;
+    Some(target.into())
+}
+
+/// O valor do cabeçalho `Authorization`, montado antes de qualquer pedido e marcado como
+/// sensível. Uma credencial que não é valor de cabeçalho válido (uma quebra de linha, por
+/// exemplo) é `BadAnswer`, e nenhum pedido sai.
+fn authorization(bearer: Option<&str>) -> Result<Option<HeaderValue>, WhipError> {
+    let Some(token) = bearer else {
+        return Ok(None);
+    };
+    let mut value =
+        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| WhipError::BadAnswer)?;
+    value.set_sensitive(true);
+    Ok(Some(value))
 }
 
 /// Lê o corpo da resposta até `MAX_ANSWER_BYTES`, parando ao passar do limite, e só
@@ -108,16 +140,18 @@ async fn read_answer(mut resp: reqwest::Response) -> Result<String, WhipError> {
 }
 
 /// Encerra a sessão. Aceita 200, 204 e 404: depois de parar o publicador o servidor
-/// já pode ter soltado a sessão.
+/// já pode ter soltado a sessão. Uma credencial que não é valor de cabeçalho válido é
+/// `BadAnswer`, sem pedido nenhum.
 pub async fn delete(
     http: &reqwest::Client,
     resource: &str,
     bearer: Option<&str>,
 ) -> Result<(), WhipError> {
     let target = url::Url::parse(resource).map_err(|_| WhipError::BadAnswer)?;
+    let auth = authorization(bearer)?;
     let mut req = http.delete(target);
-    if let Some(token) = bearer {
-        req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(value) = auth {
+        req = req.header(AUTHORIZATION, value);
     }
     let resp = req.send().await.map_err(|_| WhipError::Network)?;
     match resp.status().as_u16() {
@@ -417,23 +451,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_illegal_bearer_fails_before_any_request() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(created(None))
+            .mount(&server)
+            .await;
+        let http = http_client().unwrap();
+        let bearer = Some("abc\r\nX-Outro: def");
+        let posted = post_offer(&http, &whip_url(&server), bearer, OFFER).await;
+        let deleted = delete(&http, &format!("{}/res/1", server.uri()), bearer).await;
+        assert_eq!(posted.unwrap_err(), WhipError::BadAnswer);
+        assert_eq!(deleted, Err(WhipError::BadAnswer));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    fn base(url: &str) -> url::Url {
+        url::Url::parse(url).unwrap()
+    }
+
+    #[test]
+    fn a_location_with_user_and_password_loses_them() {
+        let resource = resource_from(&base("http://host/x"), "http://user:pass@host/r");
+        assert_eq!(resource.as_deref(), Some("http://host/r"));
+    }
+
+    #[test]
+    fn a_location_on_another_scheme_is_dropped() {
+        assert_eq!(resource_from(&base("http://h/x"), "https://h/r"), None);
+    }
+
+    #[test]
+    fn a_location_with_the_explicit_default_port_is_the_same_origin() {
+        let resource = resource_from(&base("http://h/x"), "http://h:80/r");
+        assert_eq!(resource.as_deref(), Some("http://h/r"));
+    }
+
+    /// Um servidor de mentira que responde `answer` a todo pedido.
+    async fn answering(answer: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
     async fn errors_carry_no_secret() {
         let http = http_client().unwrap();
-        let server = MockServer::start().await;
-        let addr = server.address().to_string();
+        // Cada erro com o endereço do servidor a que aquele pedido foi.
         let mut errors = Vec::new();
+        let post = |server: &MockServer| format!("{}/live/abc/whip", server.uri());
         for code in [401u16, 403, 404, 503, 307, 200] {
-            let s = MockServer::start().await;
-            Mock::given(method("POST"))
-                .respond_with(ResponseTemplate::new(code).set_body_string(SDP))
-                .mount(&s)
-                .await;
-            let url = format!("{}/live/abc/whip", s.uri());
-            let e = post_offer(&http, &url, Some("abc"), OFFER)
+            let s = answering(ResponseTemplate::new(code).set_body_string(SDP)).await;
+            let e = post_offer(&http, &post(&s), Some("abc"), OFFER)
                 .await
                 .unwrap_err();
             errors.push((e, s.address().to_string()));
         }
+        // Um 201 cujo corpo não é SDP, e um cujo corpo passa do limite.
+        let oversized = format!("v=0\r\nabc{}", "a".repeat(MAX_ANSWER_BYTES));
+        for body in ["<html>abc</html>".to_string(), oversized] {
+            let s = answering(ResponseTemplate::new(201).set_body_string(body)).await;
+            let e = post_offer(&http, &post(&s), Some("abc"), OFFER)
+                .await
+                .unwrap_err();
+            errors.push((e, s.address().to_string()));
+        }
+        // Um DELETE respondido com erro.
+        let s = answering(ResponseTemplate::new(500)).await;
+        let e = delete(&http, &format!("{}/live/abc/whip/1", s.uri()), Some("abc"))
+            .await
+            .unwrap_err();
+        errors.push((e, s.address().to_string()));
+        // Uma credencial que não é valor de cabeçalho: nenhum pedido sai.
+        let s = answering(created(None)).await;
+        let illegal = Some("abc\r\nX-Outro: abc");
+        let e = post_offer(&http, &post(&s), illegal, OFFER)
+            .await
+            .unwrap_err();
+        errors.push((e, s.address().to_string()));
+        let e = delete(&http, &post(&s), illegal).await.unwrap_err();
+        errors.push((e, s.address().to_string()));
+        // Uma URL inválida: o "endereço" é a própria URL.
+        let invalid = "http://abc:99999/live/abc/whip";
+        let e = post_offer(&http, invalid, Some("abc"), OFFER)
+            .await
+            .unwrap_err();
+        errors.push((e, invalid.to_string()));
+        let e = delete(&http, invalid, Some("abc")).await.unwrap_err();
+        errors.push((e, invalid.to_string()));
+        // Um servidor morto.
         let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = dead.local_addr().unwrap().port();
         drop(dead);
@@ -454,7 +563,6 @@ mod tests {
             for text in [format!("{e}"), format!("{e:?}")] {
                 assert!(!text.contains("abc"), "{text}");
                 assert!(!text.contains(&host), "{text}");
-                assert!(!text.contains(&addr), "{text}");
                 assert!(!text.contains("v=0"), "{text}");
             }
         }
