@@ -351,24 +351,30 @@ impl Driver {
         let totals = self.session.stats();
         log::info!(
             "publicador: encerrado; vídeo {} pacotes, áudio {} pacotes, {} bytes, \
-             {} descartados, {} faltando, {} pedidos de quadro-chave",
+             {} descartados, {} faltando, {} envios recusados, {} pedidos de quadro-chave",
             totals.video_packets,
             totals.audio_packets,
             totals.bytes,
             totals.dropped,
             totals.missing,
+            totals.send_failures,
             totals.keyframe_requests
         );
     }
 
-    /// Pede passos à sessão até vir `Idle`: envia cada `Transmit` (um erro de envio é
-    /// ignorado: a biblioteca trata a perda como qualquer perda de rede) e repassa cada evento.
+    /// Pede passos à sessão até vir `Idle`: envia cada `Transmit` e repassa cada evento.
     /// Devolve a hora que a sessão pediu.
+    ///
+    /// Um envio que o sistema recusa não encerra nada nem se repete: a biblioteca trata a
+    /// perda como qualquer perda de rede. Ele é relatado à sessão, que o conta em
+    /// `send_failures` quando está conectada.
     fn drive(&mut self) -> Instant {
         loop {
             match self.session.poll(Instant::now()) {
                 Step::Transmit { to, data } => {
-                    let _ = self.socket.send_to(&data, to);
+                    if self.socket.send_to(&data, to).is_err() {
+                        self.session.note_send_failure();
+                    }
                 }
                 Step::Event(event) => self.report(event),
                 Step::Idle { until } => return until,
@@ -453,14 +459,16 @@ mod tests {
     use std::collections::HashSet;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, Once};
+    use std::sync::Arc;
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use std::sync::mpsc::{channel, RecvTimeoutError};
 
     use super::{run_guarded, PendingPublisher, Publisher, PublisherConfig};
-    use crate::testkit::{rtp_packet, Link, LivePeer, Peer, Received, CEILING};
+    use crate::testkit::{
+        capture_logs, rtp_packet, Link, LivePeer, Peer, Received, CAPTURE, CEILING,
+    };
     use crate::{FailReason, PublishError, PublishStats, PublisherEvent, RtpIntake, Track};
 
     /// Primeiro byte do payload de vídeo do FFmpeg de mentira (um NAL IDR de H.264).
@@ -1030,56 +1038,6 @@ mod tests {
             "{stats:?}"
         );
         assert!(stats.iter().all(|(_, s)| s.kbps > 0), "{stats:?}");
-    }
-
-    /// Um registro de log guardado: alvo, nível e texto.
-    struct Captured {
-        target: String,
-        level: log::Level,
-        text: String,
-    }
-
-    /// O `log::Log` do teste de segredos: guarda cada registro de qualquer teste do binário.
-    struct Capture {
-        records: Mutex<Vec<Captured>>,
-    }
-
-    impl Capture {
-        fn records(&self) -> std::sync::MutexGuard<'_, Vec<Captured>> {
-            self.records
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-        }
-    }
-
-    impl log::Log for Capture {
-        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-            true
-        }
-
-        fn log(&self, record: &log::Record<'_>) {
-            let captured = Captured {
-                target: record.target().to_owned(),
-                level: record.level(),
-                text: record.args().to_string(),
-            };
-            self.records().push(captured);
-        }
-
-        fn flush(&self) {}
-    }
-
-    static CAPTURE: Capture = Capture {
-        records: Mutex::new(Vec::new()),
-    };
-
-    /// Instala o `Capture` como logger do processo, uma vez por binário de teste.
-    fn capture_logs() {
-        static INSTALL: Once = Once::new();
-        INSTALL.call_once(|| {
-            log::set_logger(&CAPTURE).unwrap();
-            log::set_max_level(log::LevelFilter::Trace);
-        });
     }
 
     /// O valor da primeira linha `prefix` de um SDP (por exemplo `a=ice-pwd:`).

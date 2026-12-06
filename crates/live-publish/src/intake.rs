@@ -10,14 +10,15 @@
 //! datagrama que chega no instante em que o prazo vence. Para parar uma leitora, quem a possui
 //! levanta a bandeira de parada e manda um datagrama ao próprio soquete dela (o datagrama de
 //! despertar); a leitora olha a bandeira assim que qualquer leitura volta, antes de tratar o que
-//! leu. `stop_reader` faz essa parada, aqui e na leitora da rede do publicador.
+//! leu. `stop_readers` faz essa parada, com as duas leitoras daqui juntas; `stop_reader` a faz
+//! com a leitora da rede do publicador.
 //!
 //! As leitoras também acompanham a sequência RTP de cada trilha e contam os buracos
 //! (`RtpIntake::missing`): pacotes que o codificador numerou e que nunca chegaram à leitura.
 //! A contagem vem antes de qualquer descarte, para que um pacote lido e descartado não conte
 //! também como faltando.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -79,7 +80,7 @@ pub struct RtpIntake {
     discarded: Arc<AtomicU64>,
     missing: Arc<AtomicU64>,
     /// Cada leitora, o soquete que ela lê (o mesmo, compartilhado: é por ele que a parada a
-    /// acorda) e o nome dela no aviso de `stop_reader`.
+    /// acorda) e o nome dela no aviso de `stop_readers`.
     readers: Vec<(JoinHandle<()>, Arc<UdpSocket>, &'static str)>,
     // As vizinhas (porta + 1) ficam ligadas e ninguém as lê: o RTCP do codificador cai nelas.
     _neighbours: [UdpSocket; 2],
@@ -180,41 +181,90 @@ impl RtpIntake {
 impl Drop for RtpIntake {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Os soquetes saem da lista para viver até o fim da parada, que só os empresta.
+        let mut threads = Vec::with_capacity(self.readers.len());
+        let mut sockets = Vec::with_capacity(self.readers.len());
         for (reader, socket, label) in self.readers.drain(..) {
-            stop_reader(reader, &socket, label);
+            threads.push((reader, label));
+            sockets.push(socket);
         }
+        stop_readers(
+            threads
+                .into_iter()
+                .zip(&sockets)
+                .map(|((reader, label), socket)| (reader, socket.as_ref(), label))
+                .collect(),
+        );
     }
 }
 
-/// Para a leitora `reader`, que lê `socket` e cuja bandeira de parada já está levantada: manda
-/// o datagrama de despertar ao próprio soquete, confere se a thread terminou, faz uma pausa
-/// curta e repete. A thread que terminou é juntada. A que não termina em `STOP_LIMIT` fica para
-/// trás sem ser juntada, com um aviso no log: parar nunca trava.
-///
-/// O datagrama vai ao endereço local do soquete, o que serve a qualquer endereço em que ele
-/// esteja ligado (127.0.0.1, um endereço da máquina, IPv6). Um envio que falha (o buffer do
-/// soquete cheio, por exemplo) se repete na volta seguinte. `label` nomeia a leitora no aviso,
-/// que não leva endereço nem porta.
+/// Para uma leitora só: `stop_readers` com uma leitora.
 pub(crate) fn stop_reader(reader: JoinHandle<()>, socket: &UdpSocket, label: &str) {
-    let target = socket.local_addr();
+    stop_readers(vec![(reader, socket, label)]);
+}
+
+/// Para as leitoras de `readers` juntas. Cada uma vem com o soquete que lê e o nome que leva no
+/// aviso, e a bandeira de parada de todas já está levantada. A cada volta, as threads que
+/// terminaram são juntadas e cada uma das outras recebe o datagrama de despertar no próprio
+/// soquete; depois vem uma pausa curta. As que não terminam em `STOP_LIMIT`, contado do começo
+/// para todas, ficam para trás sem ser juntadas, com um aviso cada no log: parar nunca trava, e
+/// o pior caso é um `STOP_LIMIT` só, quantas leitoras houver.
+///
+/// O datagrama vai ao endereço local do soquete (ver `wake_target`): 127.0.0.1, ::1 ou um
+/// endereço da máquina em que o soquete esteja ligado. Um soquete ligado ao endereço não
+/// especificado (0.0.0.0 ou ::) é acordado pelo loopback da mesma família, na mesma porta.
+/// Quando o endereço em que o soquete está ligado deixou de existir (a interface caiu, por
+/// exemplo), o despertar não chega: a parada termina pelo limite, com o aviso, e a thread fica
+/// para trás. Um envio que falha (o buffer do soquete cheio, por exemplo) se repete na volta
+/// seguinte. O aviso leva só o nome, sem endereço nem porta.
+pub(crate) fn stop_readers(readers: Vec<(JoinHandle<()>, &UdpSocket, &str)>) {
+    let mut waiting: Vec<_> = readers
+        .into_iter()
+        .map(|(reader, socket, label)| (reader, socket, wake_target(socket), label))
+        .collect();
     let start = Instant::now();
     loop {
-        if reader.is_finished() {
+        let (finished, left): (Vec<_>, Vec<_>) = waiting
+            .into_iter()
+            .partition(|(reader, ..)| reader.is_finished());
+        for (reader, ..) in finished {
             let _ = reader.join();
+        }
+        waiting = left;
+        if waiting.is_empty() {
             return;
         }
         if start.elapsed() >= STOP_LIMIT {
-            log::warn!(
-                "{label} não parou {} s depois de acordada; segue sem ser esperada",
-                STOP_LIMIT.as_secs()
-            );
+            for (_, _, _, label) in &waiting {
+                log::warn!(
+                    "{label} não parou {} s depois de acordada; segue sem ser esperada",
+                    STOP_LIMIT.as_secs()
+                );
+            }
             return;
         }
-        if let Ok(to) = target {
-            let _ = socket.send_to(&WAKE, to);
+        for (_, socket, target, _) in &waiting {
+            if let Some(to) = target {
+                let _ = socket.send_to(&WAKE, *to);
+            }
         }
         std::thread::sleep(WAKE_PAUSE);
     }
+}
+
+/// Para onde vai o datagrama de despertar de `socket`: o endereço local dele, ou, se ele está
+/// ligado ao endereço não especificado (0.0.0.0 ou ::, que no Windows não é destino válido), o
+/// loopback da mesma família, na mesma porta. `None` quando o sistema não diz o endereço local.
+fn wake_target(socket: &UdpSocket) -> Option<SocketAddr> {
+    let mut target = socket.local_addr().ok()?;
+    if target.ip().is_unspecified() {
+        let loopback = match target {
+            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        };
+        target.set_ip(loopback);
+    }
+    Some(target)
 }
 
 fn local_port(socket: &UdpSocket) -> Result<u16, PublishError> {
@@ -231,30 +281,35 @@ fn lock(sink: &Sink) -> std::sync::MutexGuard<'_, Option<SyncSender<Msg>>> {
 
 /// Os buracos na sequência RTP de uma trilha, olhando cada pacote na ordem em que chega.
 ///
-/// O primeiro pacote, e o primeiro de uma origem diferente da anterior (um processo novo do
-/// codificador numera a partir de outro começo aleatório), só marcam a referência. Depois, com
+/// A origem de um pacote é o endereço de quem o mandou junto com o SSRC do cabeçalho (bytes 8 a
+/// 11). O primeiro pacote, e o primeiro de uma origem diferente da anterior, só marcam a
+/// referência: um processo novo do codificador sorteia outro SSRC e numera a partir de outro
+/// começo aleatório, mesmo quando recebe a mesma porta de origem do anterior. Depois, com
 /// `d` = número do pacote menos o da referência (em 16 bits, com volta): `d == 1` é o normal;
 /// de 2 a 0x7fff faltaram `d - 1` pacotes; `d == 0` ou de 0x8000 em diante é um pacote repetido
-/// ou do passado, que não conta nada nem move a referência.
+/// ou do passado, que não conta nada nem move a referência. Um datagrama menor que o cabeçalho
+/// fixo do RTP não chega aqui.
 #[derive(Default)]
 struct SequenceGaps {
-    /// A origem e o número do último pacote que moveu a referência.
-    last: Option<(SocketAddr, u16)>,
+    /// O endereço, o SSRC e o número do último pacote que moveu a referência.
+    last: Option<(SocketAddr, u32, u16)>,
 }
 
 impl SequenceGaps {
-    /// Registra o pacote de número `sequence` vindo de `from` e devolve quantos faltaram antes
-    /// dele.
-    fn note(&mut self, from: SocketAddr, sequence: u16) -> u64 {
-        let Some((source, previous)) = self.last.filter(|(source, _)| *source == from) else {
-            self.last = Some((from, sequence));
+    /// Registra o pacote de número `sequence` e SSRC `ssrc` vindo de `from` e devolve quantos
+    /// faltaram antes dele.
+    fn note(&mut self, from: SocketAddr, ssrc: u32, sequence: u16) -> u64 {
+        let same_origin =
+            |(source, origin, _): &(SocketAddr, u32, u16)| *source == from && *origin == ssrc;
+        let Some((_, _, previous)) = self.last.filter(same_origin) else {
+            self.last = Some((from, ssrc, sequence));
             return 0;
         };
         let d = sequence.wrapping_sub(previous);
         if d == 0 || d >= 0x8000 {
             return 0;
         }
-        self.last = Some((source, sequence));
+        self.last = Some((from, ssrc, sequence));
         u64::from(d - 1)
     }
 }
@@ -298,7 +353,9 @@ impl Reader {
             };
             // Antes de qualquer descarte: o que chegou aqui não faltou.
             if len >= RTP_HEADER {
-                let holes = gaps.note(from, u16::from_be_bytes([buf[2], buf[3]]));
+                let sequence = u16::from_be_bytes([buf[2], buf[3]]);
+                let ssrc = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                let holes = gaps.note(from, ssrc, sequence);
                 if holes > 0 {
                     self.missing.fetch_add(holes, Ordering::Relaxed);
                 }
@@ -503,6 +560,22 @@ mod tests {
         }
     }
 
+    /// Como `send_sequence`, com o SSRC `ssrc` no cabeçalho de cada pacote.
+    fn send_sequence_with_ssrc(
+        from: &UdpSocket,
+        port: u16,
+        ssrc: u32,
+        sequences: &[u16],
+        rx: &Receiver<Msg>,
+    ) {
+        for &sequence in sequences {
+            let mut packet = rtp_packet(96, false, sequence, 0, &[0x65]);
+            packet[8..12].copy_from_slice(&ssrc.to_be_bytes());
+            from.send_to(&packet, (Ipv4Addr::LOCALHOST, port)).unwrap();
+            assert!(matches!(rx.recv_timeout(CEILING).unwrap(), Msg::Rtp(..)));
+        }
+    }
+
     #[test]
     fn a_hole_in_the_sequence_counts_as_missing() {
         let (intake, rx) = intake_with_destination();
@@ -538,6 +611,21 @@ mod tests {
         send_sequence(&a, intake.video_port(), &[100, 101], &rx);
         send_sequence(&b, intake.video_port(), &[5000, 5001], &rx);
         assert_eq!(missing.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_new_ssrc_from_the_same_source_starts_a_new_sequence() {
+        let (intake, rx) = intake_with_destination();
+        let missing = intake.missing();
+        // Um remetente só: o codificador reiniciado que recebeu a mesma porta de origem.
+        let from = sender();
+        let port = intake.video_port();
+        let (first, second) = (0x0a0a_0001, 0x0b0b_0002);
+        send_sequence_with_ssrc(&from, port, first, &[100, 101], &rx);
+        send_sequence_with_ssrc(&from, port, second, &[5000, 5001], &rx);
+        assert_eq!(missing.load(Ordering::Relaxed), 0);
+        send_sequence_with_ssrc(&from, port, second, &[5003], &rx);
+        assert_eq!(missing.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -642,25 +730,31 @@ mod tests {
         assert!(rx.recv().is_err(), "o destino recebeu algo");
     }
 
-    /// Uma leitora de teste bloqueada em `socket` como as de verdade (lê até a bandeira subir).
+    /// Uma leitora de teste bloqueada em `socket` como as de verdade, mas que lê uma vez antes
+    /// de olhar a bandeira: por mais cedo que a bandeira suba, ela para no `recv_from` e só um
+    /// datagrama a solta. Sem isso a thread pode ver a bandeira antes da primeira leitura e sair
+    /// sem nunca ter esperado, e o teste passa sem que o despertar tenha chegado.
     fn blocked_reader(
         socket: std::sync::Arc<UdpSocket>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             let mut buf = [0u8; 64];
-            while !stop.load(Ordering::Acquire) {
+            loop {
                 let _ = socket.recv_from(&mut buf);
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
             }
         })
     }
 
-    /// Para uma leitora bloqueada num soquete ligado a `ip` e diz quanto a parada levou.
-    fn time_to_stop_a_reader_on(ip: std::net::IpAddr) -> Duration {
+    /// Para uma leitora bloqueada em `socket` e diz quanto a parada levou.
+    fn time_to_stop_a_reader_on(socket: UdpSocket) -> Duration {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        let socket = Arc::new(UdpSocket::bind((ip, 0)).unwrap());
+        let socket = Arc::new(socket);
         let stop = Arc::new(AtomicBool::new(false));
         let reader = blocked_reader(socket.clone(), stop.clone());
         stop.store(true, Ordering::Release);
@@ -683,28 +777,67 @@ mod tests {
             addresses.push(routed);
         }
         for ip in addresses {
-            let took = time_to_stop_a_reader_on(ip);
+            let socket = match UdpSocket::bind((ip, 0)) {
+                Ok(socket) => socket,
+                // Uma máquina com o loopback IPv6 desligado: esse caso não tem como rodar.
+                Err(e) if ip == IpAddr::V6(Ipv6Addr::LOCALHOST) => {
+                    eprintln!("loopback IPv6 indisponível ({e}): caso pulado");
+                    continue;
+                }
+                Err(e) => panic!("{ip}: {e}"),
+            };
+            let took = time_to_stop_a_reader_on(socket);
             assert!(took < Duration::from_secs(1), "{ip}: {took:?}");
         }
     }
 
     #[test]
-    fn a_reader_that_does_not_end_is_left_behind() {
+    fn the_wake_reaches_a_socket_bound_to_the_unspecified_address() {
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let took = time_to_stop_a_reader_on(socket);
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    /// Uma thread que ignora o despertar, como uma leitora que não termina: só sai quando o
+    /// `Sender` devolvido for solto, e então levanta a bandeira devolvida.
+    fn stuck_reader() -> (
+        std::thread::JoinHandle<()>,
+        std::sync::mpsc::Sender<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
         use std::sync::atomic::AtomicBool;
         use std::sync::mpsc::channel;
         use std::sync::Arc;
 
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        // Uma thread que não olha o soquete: só sai quando o teste mandar.
         let (release, held) = channel::<()>();
         let ended = Arc::new(AtomicBool::new(false));
-        let stuck = {
+        let thread = {
             let ended = ended.clone();
             std::thread::spawn(move || {
                 let _ = held.recv();
                 ended.store(true, Ordering::Release);
             })
         };
+        (thread, release, ended)
+    }
+
+    /// Solta a thread de `stuck_reader` e diz se ela saiu dentro de `CEILING`.
+    fn release_and_wait(
+        release: std::sync::mpsc::Sender<()>,
+        ended: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        drop(release);
+        let waiting = Instant::now();
+        while !ended.load(Ordering::Acquire) && waiting.elapsed() < CEILING {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ended.load(Ordering::Acquire)
+    }
+
+    #[test]
+    fn a_reader_that_does_not_end_is_left_behind() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (stuck, release, ended) = stuck_reader();
 
         let start = Instant::now();
         super::stop_reader(stuck, &socket, "teste");
@@ -717,12 +850,47 @@ mod tests {
         assert!(!ended.load(Ordering::Acquire));
 
         // A thread deixada para trás sai assim que liberada.
-        drop(release);
-        let waiting = Instant::now();
-        while !ended.load(Ordering::Acquire) && waiting.elapsed() < CEILING {
-            std::thread::sleep(Duration::from_millis(5));
+        assert!(release_and_wait(release, &ended));
+    }
+
+    #[test]
+    fn two_stuck_readers_cost_one_limit() {
+        use crate::testkit::{capture_logs, CAPTURE};
+
+        capture_logs();
+        let labels = [
+            "teste: a primeira leitora presa",
+            "teste: a segunda leitora presa",
+        ];
+        let sockets = [
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+        ];
+        let (first, release_first, first_ended) = stuck_reader();
+        let (second, release_second, second_ended) = stuck_reader();
+
+        let start = Instant::now();
+        super::stop_readers(vec![
+            (first, &sockets[0], labels[0]),
+            (second, &sockets[1], labels[1]),
+        ]);
+        let took = start.elapsed();
+        assert!(took >= super::STOP_LIMIT, "{took:?}");
+        assert!(
+            took < super::STOP_LIMIT + Duration::from_secs(1),
+            "{took:?}"
+        );
+        for label in labels {
+            let warnings = CAPTURE
+                .records()
+                .iter()
+                .filter(|r| r.level == log::Level::Warn && r.text.starts_with(label))
+                .count();
+            assert_eq!(warnings, 1, "{label}");
         }
-        assert!(ended.load(Ordering::Acquire));
+
+        assert!(release_and_wait(release_first, &first_ended));
+        assert!(release_and_wait(release_second, &second_ended));
     }
 
     /// Um gerador pseudoaleatório pequeno (xorshift64), para as pausas do teste longo.

@@ -7,10 +7,13 @@
 //!
 //! Na forma com soquete (testes do publicador), o `Peer` tem um soquete UDP de verdade em
 //! 127.0.0.1 e uma thread própria que o conduz no relógio real (`LivePeer`).
+//!
+//! O kit guarda também o logger dos testes que leem o log (`capture_logs`): um só por binário
+//! de teste, porque o logger do processo só pode ser instalado uma vez.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -473,4 +476,55 @@ impl Link {
             .filter(|(_, e)| matches!(e, PublisherEvent::Failed(_)))
             .count()
     }
+}
+
+/// Um registro de log guardado: alvo, nível e texto.
+pub(crate) struct Captured {
+    pub(crate) target: String,
+    pub(crate) level: log::Level,
+    pub(crate) text: String,
+}
+
+/// O `log::Log` dos testes que leem o log (o de segredos do publicador, o dos avisos da
+/// parada das leitoras): guarda cada registro de qualquer teste do binário.
+pub(crate) struct Capture {
+    records: Mutex<Vec<Captured>>,
+}
+
+impl Capture {
+    pub(crate) fn records(&self) -> MutexGuard<'_, Vec<Captured>> {
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl log::Log for Capture {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let captured = Captured {
+            target: record.target().to_owned(),
+            level: record.level(),
+            text: record.args().to_string(),
+        };
+        self.records().push(captured);
+    }
+
+    fn flush(&self) {}
+}
+
+pub(crate) static CAPTURE: Capture = Capture {
+    records: Mutex::new(Vec::new()),
+};
+
+/// Instala o `Capture` como logger do processo, uma vez por binário de teste.
+pub(crate) fn capture_logs() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&CAPTURE).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+    });
 }

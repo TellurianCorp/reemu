@@ -50,4 +50,8 @@ pub struct PublishStats {
     /// sequência RTP de cada trilha na entrada, as duas trilhas somadas. Deve ficar em zero;
     /// acima de zero quer dizer perda entre o codificador e esta biblioteca.
     pub missing: u64,
+    /// Datagramas que o sistema recusou ao enviar para a rede enquanto a sessão estava
+    /// conectada (de um `Connected` até o `Disconnected` seguinte). Deve ficar em zero. Antes
+    /// da conexão, envios recusados a candidatos que não se alcançam são normais e não contam.
+    pub send_failures: u64,
 }

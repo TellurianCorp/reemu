@@ -365,6 +365,15 @@ impl Session {
         self.totals.missing += count;
     }
 
+    /// Conta em `send_failures` um datagrama que o sistema recusou enviar. Só soma com a
+    /// sessão conectada (de um `Connected` até o `Disconnected` seguinte): antes, o ICE sonda
+    /// candidatos que podem não se alcançar, e a recusa desses envios é normal.
+    pub(crate) fn note_send_failure(&mut self) {
+        if self.connected && !self.lost {
+            self.totals.send_failures += 1;
+        }
+    }
+
     /// Esgota a saída do `Rtc` na fila, até o `Output::Timeout`.
     fn drain(&mut self) {
         loop {
@@ -1330,5 +1339,41 @@ mod tests {
         session.note_missing(3);
         session.note_missing(4);
         assert_eq!(session.stats().missing, 7);
+    }
+
+    #[test]
+    fn note_send_failure_adds_only_while_connected() {
+        // Só a oferta: nada conta.
+        let (mut session, _) = offer();
+        session.note_send_failure();
+        assert_eq!(session.stats().send_failures, 0);
+
+        // Resposta aceita, ainda sem `Connected`: as verificações do ICE não contam.
+        let mut link = Link::with_patient_peer(SECOND);
+        link.session.note_send_failure();
+        assert_eq!(link.session.stats().send_failures, 0);
+
+        link.connect();
+        link.session.note_send_failure();
+        assert_eq!(link.session.stats().send_failures, 1);
+
+        // Depois de um `Disconnected`, até o `Connected` da volta, não conta.
+        link.up = false;
+        let cut = link.steps;
+        while link.count(&PublisherEvent::Disconnected) == 0 && link.steps - cut < 6000 {
+            link.step();
+        }
+        assert_eq!(link.count(&PublisherEvent::Disconnected), 1);
+        link.session.note_send_failure();
+        assert_eq!(link.session.stats().send_failures, 1);
+
+        link.up = true;
+        let back = link.steps;
+        while link.count(&PublisherEvent::Connected) < 2 && link.steps - back < 1000 {
+            link.step();
+        }
+        assert_eq!(link.count(&PublisherEvent::Connected), 2);
+        link.session.note_send_failure();
+        assert_eq!(link.session.stats().send_failures, 2);
     }
 }
