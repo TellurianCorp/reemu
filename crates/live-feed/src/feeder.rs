@@ -5,10 +5,11 @@
 //! quadro inteiro da imagem e só então conecta na porta do som; com uma entrada parada,
 //! para de ler a outra; e um escritor que pula quadros desloca a imagem para sempre.
 //!
-//! Daí o desenho. Na partida a thread do vídeo escreve um quadro preto e espera; o instante
-//! em que o FFmpeg conecta no som é o tempo zero dos dois relógios. Depois, a thread do vídeo
-//! escreve o quadro `k` em `zero + k / fps` e a do som o bloco `j` em `zero + j × 20 ms`;
-//! quem se atrasa escreve em seguida, sem pular nada. Um supervisor olha a cada 100 ms o
+//! Daí o desenho. Na partida a thread do vídeo escreve um quadro preto e espera, tirando da
+//! torneira o que chega e guardando só o quadro mais novo; o instante em que o FFmpeg conecta
+//! no som é o tempo zero dos dois relógios. Depois, a thread do vídeo escreve o quadro `k` em
+//! `zero + k / fps` e a do som o bloco `j` em `zero + j × 20 ms`; quem se atrasa escreve em
+//! seguida, sem pular nada. Um supervisor olha a cada 100 ms o
 //! processo, o atraso de cada escritor (pelas posições que eles publicam, porque um escritor
 //! preso numa escrita não consegue contar o próprio atraso), a marca de GPU e os erros de
 //! escrita. Qualquer fim mata o processo (o que destrava uma escrita presa) e solta a
@@ -18,7 +19,7 @@ use std::io::{self, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -479,7 +480,7 @@ impl VideoWriter {
             return;
         }
         self.shared.video.advance(1);
-        let Ok(zero) = zero.recv() else {
+        let Some(zero) = self.wait_for_zero(&zero) else {
             return;
         };
         let mut k: u64 = 1;
@@ -493,6 +494,37 @@ impl VideoWriter {
             k += 1;
             self.shared.video.advance(k);
             *lock(&self.shared.pacer) = self.pacer.counters();
+        }
+    }
+
+    /// Espera o tempo zero sem deixar a torneira encher: os quadros que chegam nesse tempo saem
+    /// do canal e só o mais novo fica, para ser o primeiro quadro do primeiro intervalo. Assim
+    /// a espera da partida não conta quadro descartado. `None` quando o lado que manda o tempo
+    /// zero foi solto (partida que falhou, parada): a thread sai.
+    fn wait_for_zero(&mut self, zero: &Receiver<Instant>) -> Option<Instant> {
+        let mut newest = None;
+        loop {
+            match zero.try_recv() {
+                Ok(at) => {
+                    if let Some(frame) = newest {
+                        self.pacer.push(frame);
+                    }
+                    return Some(at);
+                }
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => {}
+            }
+            if self.shared.stopping() {
+                return None;
+            }
+            // Espera presa ao canal dos quadros, para tirar cada um assim que chega; o tempo
+            // zero é visto a cada `POLL`.
+            match self.frames.recv_timeout(POLL) {
+                Ok(frame) => newest = Some(frame),
+                Err(RecvTimeoutError::Timeout) => {}
+                // Torneira solta: sobra esperar o tempo zero ou o fim.
+                Err(RecvTimeoutError::Disconnected) => thread::sleep(POLL),
+            }
         }
     }
 
@@ -571,7 +603,9 @@ struct Supervisor {
 
 impl Supervisor {
     fn run(self, wake: &Receiver<()>) {
-        let mut next_stats = Instant::now() + self.timing.stats_interval;
+        // Um intervalo tão grande que a hora não cabe no relógio quer dizer `Stats` nunca.
+        let interval = self.timing.stats_interval;
+        let mut next_stats = Instant::now().checked_add(interval);
         loop {
             match wake.recv_timeout(SUPERVISOR_TICK) {
                 Err(RecvTimeoutError::Timeout) => {}
@@ -592,12 +626,13 @@ impl Supervisor {
                 return;
             }
             let now = Instant::now();
-            if now >= next_stats {
+            if let Some(due) = next_stats.filter(|due| now >= *due) {
                 let _ = self.events.send(FeedEvent::Stats(self.stats(now)));
-                next_stats += self.timing.stats_interval;
-                if next_stats <= now {
-                    next_stats = now + self.timing.stats_interval;
-                }
+                // Na agenda, ou a partir de agora se ela ficou para trás.
+                next_stats = due
+                    .checked_add(interval)
+                    .filter(|next| *next > now)
+                    .or_else(|| now.checked_add(interval));
             }
         }
     }
@@ -738,6 +773,10 @@ mod tests {
         bright: bool,
         sound_nonzero: bool,
         picture_closed: bool,
+        /// O primeiro quadro inteiro foi lido.
+        first_read: bool,
+        /// O teste soltou a conexão do som (modo `HoldsZero`).
+        released: bool,
     }
 
     #[derive(Default)]
@@ -769,6 +808,15 @@ mod tests {
                 state = self.changed.wait(state).unwrap();
             }
         }
+
+        /// Espera o teste soltar a conexão do som. `false` quando o processo de mentira acabou.
+        fn wait_release(&self) -> bool {
+            let mut state = self.state.lock().unwrap();
+            while !state.released && state.exit.is_none() {
+                state = self.changed.wait(state).unwrap();
+            }
+            state.exit.is_none()
+        }
     }
 
     /// A metade "processo": o que o alimentador vigia e mata. Morto, os leitores largam as
@@ -796,6 +844,9 @@ mod tests {
         NeverConnects,
         /// Não lê nada nem conecta, como um binário errado.
         NeverReads,
+        /// Lê o primeiro quadro e só conecta na porta do som quando o teste solta: segura o
+        /// tempo zero.
+        HoldsZero,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -865,6 +916,20 @@ mod tests {
             self.0.with(|s| s.picture_closed)
         }
 
+        fn first_read(&self) -> bool {
+            self.0.with(|s| s.first_read)
+        }
+
+        /// Solta a conexão do som do modo `HoldsZero`.
+        fn release(&self) {
+            self.0.with(|s| s.released = true);
+        }
+
+        /// Outra ponta do mesmo codificador de mentira, para outra thread do teste.
+        fn share(&self) -> FakeEncoder {
+            FakeEncoder(Arc::clone(&self.0))
+        }
+
         /// Contagens e o instante da leitura, tirados juntos.
         fn snapshot(&self) -> Snapshot {
             self.0.with(|s| Snapshot {
@@ -894,8 +959,12 @@ mod tests {
                 }
             }
         }
+        fake.with(|s| s.first_read = true);
         if mode == Mode::NeverConnects {
             fake.wait_exit();
+            return close_picture(&fake, pipe);
+        }
+        if mode == Mode::HoldsZero && !fake.wait_release() {
             return close_picture(&fake, pipe);
         }
         fake.with(|s| s.bytes_at_connect = Some(total as u64));
@@ -1223,6 +1292,57 @@ mod tests {
         feeder.stop();
         let took = began.elapsed();
         assert!(stuck.is_some(), "nenhum escritor ficou preso");
+        assert!(took < Duration::from_secs(1), "stop levou {took:?}");
+        assert!(fake.killed(), "o codificador não foi morto");
+        assert!(tap.attach().is_ok(), "a torneira ficou presa");
+    }
+
+    #[test]
+    fn frames_offered_before_time_zero_are_not_counted_as_dropped() {
+        let tap = FrameTap::new();
+        let (fake, io) = FakeEncoder::start(Mode::HoldsZero);
+        let quick = Timing {
+            stats_interval: Duration::from_millis(300),
+            ..timing()
+        };
+        let game = {
+            let (tap, fake) = (tap.clone(), fake.share());
+            thread::spawn(move || {
+                // O quadro preto lido: a torneira já está anexada e o tempo zero, segurado.
+                let held = wait_for(Duration::from_secs(2), || fake.first_read());
+                let frame = game_frame(200);
+                for _ in 0..12 {
+                    tap.offer(&frame);
+                    // O ritmo do jogo, 60 quadros por segundo, não uma espera.
+                    thread::sleep(Duration::from_millis(16));
+                }
+                fake.release();
+                held
+            })
+        };
+        let feeder = run(io, params(), quick, &tap).unwrap_or_else(|e| panic!("partida: {e}"));
+        let held = game.join().expect("a thread do jogo");
+        let stats = stats_within(&feeder, Duration::from_secs(2), |_| true);
+        feeder.stop();
+        assert!(held, "o codificador de mentira não leu o quadro preto");
+        let stats = stats.expect("um Stats");
+        assert_eq!(stats.frames_dropped, 0, "{stats:?}");
+    }
+
+    #[test]
+    fn a_huge_stats_interval_does_not_panic() {
+        let tap = FrameTap::new();
+        let never = Timing {
+            stats_interval: Duration::MAX,
+            ..timing()
+        };
+        let (fake, feeder) = started(&tap, never);
+        // Um momento no ar: nenhum `Stats`, e o canal continua aberto (o supervisor vive).
+        let quiet = feeder.events().recv_timeout(Duration::from_millis(500));
+        let began = Instant::now();
+        feeder.stop();
+        let took = began.elapsed();
+        assert_eq!(quiet, Err(RecvTimeoutError::Timeout));
         assert!(took < Duration::from_secs(1), "stop levou {took:?}");
         assert!(fake.killed(), "o codificador não foi morto");
         assert!(tap.attach().is_ok(), "a torneira ficou presa");
