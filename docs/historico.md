@@ -568,6 +568,216 @@ Infra:
 
 ## Notas de progresso
 
+- **2026-12-05 — Transmissão ao vivo pelo Alvanista: captura e alimentador
+  (`live-feed`)**. Segundo de quatro PRs. A crate nova leva a imagem e o som
+  do jogo até um processo FFmpeg, que devolve RTP às portas da crate
+  `live-publish` do PR 1; o módulo `live` do app liga tudo ao WHIP. Nada que
+  um usuário alcance ainda.
+  - O que faz e o que não faz:
+    - Saída fixa: imagem RGBA 1280x720 a 30 quadros por segundo; som
+      `s16le`, 48000 Hz, estéreo, blocos de 960 quadros (20 ms). O jogo é
+      centralizado com barras pretas, sem esticar, com a rotação aplicada.
+    - O quadro é copiado antes dos shaders, em dois pontos: o caminho de
+      apresentação nativo e o `poll_frame` (caminho do canvas). Os dois usam a
+      mesma torneira, única no processo. Parada, a torneira custa duas leituras
+      atômicas; com transmissão, uma cópia de bytes e um `try_send`, e a thread
+      que apresenta o jogo nunca espera. Conversão, rotação e encaixe rodam nas
+      threads do alimentador.
+    - Vídeo: o jogo costuma dar cerca de dois quadros por intervalo de 1/30 s;
+      a saída é a mistura do par, e sem quadro novo o último se repete. Uma fila
+      de um intervalo (`VIDEO_DELAY_SLOTS` = 1) atrasa a imagem para casar com
+      o som.
+    - Som: um segundo gancho em tempo real em `audio-desktop` copia as
+      amostras do jogo (antes do volume e dos sons da interface; microfone não
+      entra) para um anel. A conversão para 48 kHz corrige o ritmo pelo nível
+      do anel (alvo de 60 ms, correção limitada a 1%, com parte proporcional e
+      integral).
+    - Um processo FFmpeg com duas entradas (imagem pelo `stdin`, som por uma
+      porta TCP local) e RTP de saída: H.264 `libx264` baseline, `veryfast`,
+      `zerolatency`, sem quadros B, um quadro-chave por segundo, 2500 kbps;
+      Opus a 96 kbps. Nasce sem janela, com o `stderr` no log do ReEmu, e
+      qualquer saída do alimentador (parada, erro, `Drop`) mata o processo. A
+      linha de comando só tem portas locais.
+    - Os dois escritores contam posição e nunca pulam: o quadro `k` é devido
+      em `zero + k/30 s` e o bloco de som `j` em `zero + j × 20 ms`. Um
+      supervisor confere a cada 100 ms o processo, o atraso de cada escritor e
+      os erros de escrita.
+    - Jogo desenhado pela placa de vídeo é recusado: a torneira lembra se o
+      último quadro veio da GPU, e a transmissão não começa nesse caso.
+    - Cliente WHIP do app (POST da oferta, DELETE do recurso): não segue
+      redirecionamentos, ignora (e não apaga) um recurso apontado para outra
+      origem, e recusa resposta que não seja SDP ou que passe de 64 KB. Nenhum
+      erro, log, `Display` ou `Debug` carrega a URL, a credencial ou o SDP.
+    - A `Pipeline` junta alimentador, publicador e WHIP. A ordem da partida foi
+      medida: o FFmpeg sobe e abre as entradas antes do POST, porque o servidor
+      de teste encerra uma sessão sem mídia 1,9 s depois de conectar.
+    - Gatilho de desenvolvimento: com `REEMU_LIVE_DEV_WHIP_URL` num build de
+      depuração (`cfg!(debug_assertions)`), um vigia começa a transmitir o jogo
+      que estiver rodando, 2 s depois de ele sair de `Idle`. Em build de
+      lançamento a variável é ignorada. As duas esperas da conexão são dele: 15 s
+      até o primeiro `Connected` e 10 s depois de um `Disconnected`. Uma tentativa
+      por jogo.
+    - Uma linha de estatísticas a cada 10 s no log, sem endereço.
+    - Não faz: sessão com o Alvanista, reconexão, interface, comando ou evento
+      para a interface. Nada que um usuário alcance.
+  - O defeito que a execução ponta a ponta achou no publicador, e a correção:
+    - No Windows, uma leitura UDP bloqueante com prazo perde o datagrama que
+      chega no instante em que o prazo vence (a leitura pendente é cancelada
+      quando ia completar).
+    - Medida isolada, loopback, 24 pares de soquetes, remetente pausando de 100
+      a 118 ms, máquina sob carga de CPU: com prazo de 100 ms, 47 de 32746, 28 de
+      17848 e 50 de 17836 datagramas perdidos; o controle ao lado, sob a mesma
+      carga, com prazo de 3 s que nunca vence durante o tráfego, perdeu 0 de
+      17834; com prazo de 100 ms numa máquina quieta, 0 de 19764.
+    - No app: o codificador entrega os pacotes de cada trilha com pausas de
+      quase exatamente 100 ms, o mesmo valor do prazo dos leitores, então o
+      pacote que termina uma pausa chegava dentro dessa janela. Jogo calmo, 210
+      s, ninguém assistindo: 4 pacotes faltando na entrada (1 de som, 3 de
+      imagem), cada um logo depois de exatamente um prazo vencido, e o servidor
+      de teste contou os mesmos 4 perdidos de 21182. Quem assistia viu 2 ou 3
+      congelamentos de 0,5 a 0,8 s em 45 s.
+    - A correção: os três leitores UDP do publicador esperam sem prazo e são
+      acordados para parar por um datagrama ao próprio soquete; a parada tem
+      teto (2 s por leitor, depois um aviso). O publicador agora conta os
+      pacotes que faltam na entrada (`PublishStats::missing`) e a linha de
+      estatísticas mostra o número ao lado dos descartes locais.
+    - Depois da correção, mesmo jogo: 240 s, 23025 pacotes no servidor, 0
+      perdidos, 0 faltando; mais 110 s com a máquina carregada por 20 laços
+      ocupados: 35065 pacotes, 0 perdidos, 0 faltando. Quem assistia, 50 s: 1500
+      quadros, 0 perdidos, 0 congelamentos.
+    - Testes de regressão: os soquetes não têm prazo de leitura; e um teste
+      ignorado de 60 s, com 24 leitores sob carga, que perdeu de 4 a 10 de cerca
+      de 10400 pacotes em cada uma de três rodadas contra o código antigo e
+      nenhum em três rodadas depois.
+  - Como foi validado:
+    - Testes automáticos: 72 em `cargo test -p live-feed` (69 rodam, 3 ignorados
+      que precisam do FFmpeg de verdade: `real_ffmpeg_lists_both_codecs`,
+      `real_ffmpeg_is_killed_and_reaped` e `real_ffmpeg_takes_the_feed`); 89 em
+      `cargo test -p live-publish` (88 rodam, 1 ignorado, o de 60 s acima); 41 em
+      `cargo test -p reemu-desktop live` (40 rodam, 1 ignorado que também usa o
+      FFmpeg de verdade, `a_refused_offer_frees_the_tap_and_the_hook`).
+    - Imagem de teste pelo FFmpeg de verdade, pelo publicador e pelo servidor
+      de teste local, lida por um Chrome real por WHEP (máquina quieta, rodada
+      de 70 s, 45 s medidos):
+
+      | Medida | Resultado |
+      |---|---|
+      | Imagem em quem assiste | 1280x720, 30 quadros por segundo, 1500 quadros |
+      | Pacotes perdidos, congelamentos | 0, 0 |
+      | Quadros-chave | 50 (um por segundo) |
+      | Som depois da imagem (apito menos clarão) | mediana +9 ms, de -21 a +19 ms, 45 pares |
+      | Partida | alimentador no ar em 0,13 s, oferta aceita em 0,18 s, conectado em 0,37 s |
+
+    - O atraso de um quadro de imagem (`VIDEO_DELAY_SLOTS` = 1) foi mantido: a
+      distância cabe num quadro de imagem (33 ms).
+    - Falhas provocadas com a imagem de teste:
+
+      | O que foi feito | O que aconteceu |
+      |---|---|
+      | FFmpeg encerrado pelo número do processo aos 7 s | `EncoderExited`, programa fora em 0,41 s, recurso apagado no servidor, nenhum filho sobrando |
+      | FFmpeg congelado (processo suspenso) aos 7 s | `EncoderStalled` 2,2 s depois, fora em 2,4 s, processo congelado encerrado, recurso apagado |
+      | Servidor de teste parado aos 8 s | o publicador falha com `Closed` na hora, nenhum filho sobrando |
+      | Caminho que o servidor recusa | o POST da oferta falha com HTTP 400, o alimentador para, nenhum filho sobrando |
+
+    - App de verdade (build de depuração, gatilho de desenvolvimento, pasta de
+      dados isolada, 16 processadores lógicos, máquina quieta, 60 s por medida):
+
+      | Jogo | Transmissão | App | Processo do core | FFmpeg | Total (de um núcleo) | Apresentação do quadro, média / pior | Quadros perdidos |
+      |---|---|---|---|---|---|---|---|
+      | NES, NTSC | desligada | 10,1% | 4,1% | nenhum | 14,2% | 2,11 ms / 4,35 ms | 0 |
+      | NES, NTSC | ligada | 29,2% | 4,2% | 30,0% | 63,4% | 2,32 ms / 6,48 ms | 0 |
+      | PS1, core por software | desligada | 7,8% | 4,0% | nenhum | 11,8% | 2,42 ms / 3,84 ms | 0 |
+      | PS1, core por software | ligada | 19,6% | 3,9% | 30,5% | 54,0% | 2,53 ms / 3,83 ms | 0 |
+
+    - Outras conferências no app de verdade:
+      - A transmissão começa cerca de 3 s depois de o jogo carregar; o jogo
+        mantém 60 quadros por segundo com ela ligada.
+      - NES a 50 quadros por segundo (PAL): 30 de saída, no máximo 5 repetidos
+        em 5700, som com 0 descartados.
+      - Som do PS1 em 44100 Hz convertido para 48000: 0 descartados.
+      - Taxa de bits com conteúdo real: de 0,2 Mbps numa tela calma até o teto de
+        2,5 Mbps.
+      - O que quem assiste vê: o jogo do NES com 940 px de largura por 720
+        (1,306, a proporção que o core declara) e barras de 170 px; o do PS1 com
+        960 px de largura e barras de 160 px.
+      - Descarregar o jogo encerra a transmissão (FFmpeg fora, caminho some do
+        servidor); carregar de novo transmite de novo.
+      - Oferta aceita sem conexão (servidor de teste sem porta de mídia
+        alcançável): a transmissão termina 15 s depois de começar, com o motivo
+        no log, sem FFmpeg sobrando; o jogo segue e há uma tentativa só para
+        aquele jogo.
+      - FFmpeg encerrado pelo número do processo que o app iniciou:
+        `EncoderExited` no log, o jogo segue a 60 quadros por segundo, sem
+        segunda tentativa para aquele jogo.
+      - Servidor de teste parado no meio: o publicador falha com `Closed` no
+        mesmo segundo, o FFmpeg termina, o jogo segue.
+      - Processo do app encerrado pelo seu número: o FFmpeg filho e o processo do
+        core somem em até 1 s.
+      - Sair do app transmitindo: o processo some 0,49 s depois do comando de
+        sair, a transmissão termina em ordem (a linha de fim do publicador está
+        no log), nenhum filho sobra, o caminho é apagado no servidor.
+      - Desenho pelo canvas (`REEMU_NATIVE_VIDEO=0`): os quadros chegam à
+        transmissão quando a página os pede com `poll_frame`. Conferido com um
+        laço na página chamando o comando no ritmo da própria tela de jogo (1458
+        quadros em 24 s): a transmissão passou de um quadro repetido para imagem
+        ao vivo.
+      - O log: a linha de estatísticas a cada 10 s, nenhum endereço em linha
+        alguma.
+  - Limites conhecidos (medidos):
+    - Som de um core que entrega taxa diferente da declarada. A entrada de som
+      ao vivo corrige no máximo 1%. Um core de GameCube daqui declara 50 quadros
+      por segundo e 48000 Hz e entrega 60 quadros e cerca de 57500 quadros de som
+      por segundo: cerca de 9050 quadros de som por segundo são descartados
+      (19%), de forma contínua; a imagem fica certa. O caminho do alto-falante
+      do app já mede a taxa real de entrada por esse motivo. Seguir a taxa
+      medida na entrada ao vivo é necessário antes de qualquer usuário alcançar
+      o recurso.
+    - Quadros grandes saem numa rajada só. Neste equipamento de teste o
+      encaminhamento UDP do contêiner do servidor de teste descarta datagramas
+      quando a rajada passa de cerca de 64 KB (uma sonda independente: rajadas
+      de 120 pacotes de 1200 bytes perderam cerca de 20%; rajadas de 54 e um
+      fluxo suave não perderam nenhum). Com conteúdo de muito movimento o
+      servidor de teste conta pacotes perdidos enquanto a contagem do publicador
+      de pacotes faltando fica em 0: 34 de 17766 numa rodada de 40 s de NES (três
+      congelamentos de quem assistia, 0,94 s), 290 de 26949 numa abertura de PS1
+      em filme, 60 s, no teto da taxa de bits. É o equipamento, mas espaçar os
+      pacotes de um quadro, e medir se os pedidos de repetição do servidor
+      reparam perda de verdade, são necessários antes do dia público.
+    - Um jogo girado com pixels não quadrados pode parecer alguns por cento mais
+      largo ou mais estreito na transmissão do que na superfície do próprio
+      jogador.
+    - Os quadros só são oferecidos com o jogo em jogo (não sob o menu de pausa do
+      caminho nativo); nesse tempo a transmissão repete o último quadro.
+    - Um core que misture quadros de placa de vídeo e de CPU faria a recusa
+      oscilar; nenhum conhecido faz isso.
+    - O nível do som leva de 5 a 15 s para assentar depois do início quando o
+      core roda 0,8% lento.
+    - A conferência dos dois codificadores no FFmpeg não tem prazo.
+    - O servidor de teste pede um quadro-chave a cada 2 s e nada reage a isso; o
+      codificador já faz um por segundo.
+    - Descarregar o jogo ou sair pode esperar até cerca de 10 s pelo DELETE do
+      WHIP quando o servidor não responde (só com o gatilho de desenvolvimento).
+    - Se o endereço de rede da máquina some durante a transmissão, parar o
+      publicador pode levar o caminho de 2 s e deixar uma thread e uma porta UDP
+      até o app fechar.
+    - A linha de estatísticas amostra os números de um segundo do alimentador a
+      cada 10 s, então os quadros entregues por linha se alternam (por exemplo
+      271 e 328); os totais estão certos.
+  - Não verificado:
+    - Jogo desenhado pela placa de vídeo sendo recusado, com um jogo de verdade:
+      nesta máquina todo core roda no processo filho e seus quadros chegam como
+      buffers de CPU (as duas APIs gráficas ficam em placas de vídeo
+      diferentes), então até um core 3D é transmitido. A recusa só tem teste de
+      unidade.
+    - Um jogo de console de 16 bits: nenhum core desses está instalado nesta
+      máquina; foram usados NES e PS1.
+    - A própria tela de jogo guiando o caminho do canvas (foi usado o mesmo
+      comando, no mesmo ritmo).
+    - Um número de quem assiste para conteúdo de muito movimento sem a perda do
+      equipamento de teste.
+    - O que uma leitura bloqueada faz quando o endereço da máquina some.
+    - Qualquer coisa contra um servidor de produção, um roteador doméstico,
+      Linux ou macOS fora do CI.
 - **2026-12-05 — Transmissão ao vivo pelo Alvanista: crate `live-publish`
   (publicador WebRTC)**. Primeiro de quatro PRs. A crate recebe pacotes RTP
   já prontos (vídeo H.264 e áudio Opus) em portas UDP locais e os envia ao

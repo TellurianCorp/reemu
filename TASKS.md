@@ -44,14 +44,15 @@ Arquitetura, protocolos e plano completo em [`docs/ai-context/30-streaming-cast-
 
 ### Transmissão ao vivo pelo Alvanista
 
-Quatro PRs. Detalhe e medidas do primeiro: `docs/historico.md` › Notas de progresso (2026-12-05).
+Quatro PRs. Detalhe e medidas dos dois primeiros: `docs/historico.md` › Notas de progresso (2026-12-05).
 
 - [x] `done` — **PR 1: crate `crates/live-publish`**, o publicador WebRTC (WHIP) que recebe RTP pronto (H.264 e Opus) em portas locais e o envia ao servidor de mídia (2026-12-05). Nada no app a chama ainda.
-- [ ] `todo` — **PR 2: captura e alimentador**: imagem e som do jogo num processo FFmpeg que envia RTP às portas da crate, ponta a ponta local.
-- [ ] `todo` — **PR 3: sessão e permissão**: rotas do Alvanista, POST e DELETE do WHIP, prazo até o `Connected`, reconexão e renovação nas mesmas portas, linha de diagnóstico.
+- [x] `done` — **PR 2: captura e alimentador** (2026-12-05). A crate `crates/live-feed` encaixa o jogo em 1280x720 a 30 quadros, leva o som a 48 kHz e entrega os dois a um só processo FFmpeg, que devolve RTP às portas da crate do PR 1. O módulo `live` do app traz o cliente WHIP e a `Pipeline`; um gatilho de desenvolvimento, pela variável `REEMU_LIVE_DEV_WHIP_URL`, só vale em build de depuração (`cfg!(debug_assertions)`) e é ignorado no de lançamento. Medido ponta a ponta contra um servidor de teste local. Nada que um usuário alcance ainda.
+- [ ] `todo` — **PR 3: sessão e permissão**: rotas do Alvanista, POST e DELETE do WHIP, prazo até o `Connected`, reconexão e renovação nas mesmas portas, linha de diagnóstico. A camada de sessão também precisa assumir o que o PR 2 deixou: a entrada de som seguindo a taxa de entrada medida (um core que entrega taxa diferente da declarada perde som); o espaçamento dos pacotes de um quadro grande, que hoje saem em rajada; os prazos da primeira conexão e depois de uma desconexão como política de produto (a `Pipeline` deixa os dois para quem chama); e não esperar o DELETE do WHIP no caminho que descarrega o jogo.
 - [ ] `todo` — **PR 4: cartão, textos e documentação para o usuário.**
 - [x] `decidido` — **Jogos desenhados pela GPU (cores 3D)** ficam fora da primeira versão.
 - [ ] `todo` — **Não verificado do PR 1**: cliente atrás de roteador doméstico contra o servidor de produção; Linux fora do CI; se o servidor de produção corta quem assiste na troca de publicador como o servidor de teste (lá o leitor congela e precisa de sessão nova); se o `str0m` tenta primeiro um candidato remoto morto de prioridade maior no Linux; o provedor de criptografia usado fora do Windows (`rust-crypto`) contra um servidor de mídia real (a execução ponta a ponta foi só no Windows).
+- [ ] `todo` — **Não verificado do PR 2**: um jogo desenhado pela placa de vídeo sendo recusado, com um jogo de verdade (nesta máquina todo core roda no processo filho e entrega quadros de CPU, então até um core 3D é transmitido; a recusa só tem teste de unidade); um jogo de console de 16 bits (nenhum core desses está instalado aqui, foram usados NES e PS1); a tela de jogo guiando o caminho do canvas (foi usado o mesmo comando, no mesmo ritmo); um número de quem assiste para conteúdo de muito movimento sem a perda do equipamento de teste; o que uma leitura bloqueada faz quando o endereço de rede da máquina some; qualquer coisa contra um servidor de produção, um roteador doméstico, Linux ou macOS fora do CI.
 
 ### Depende do dono do projeto
 
