@@ -602,8 +602,10 @@ Infra:
       em `zero + k/30 s` e o bloco de som `j` em `zero + j × 20 ms`. Um
       supervisor confere a cada 100 ms o processo, o atraso de cada escritor e
       os erros de escrita.
-    - Jogo desenhado pela placa de vídeo é recusado: a torneira lembra se o
-      último quadro veio da GPU, e a transmissão não começa nesse caso.
+    - Jogo desenhado pela placa de vídeo é recusado: um quadro da GPU marca a
+      sessão, e a marca só se desfaz quando o jogo é descarregado ou depois de
+      90 quadros de CPU seguidos. Com a marca, a transmissão não começa e
+      nenhum quadro de CPU é copiado.
     - Cliente WHIP do app (POST da oferta, DELETE do recurso): não segue
       redirecionamentos, ignora (e não apaga) um recurso apontado para outra
       origem, e recusa resposta que não seja SDP ou que passe de 64 KB. Nenhum
@@ -618,6 +620,9 @@ Infra:
       até o primeiro `Connected` e 10 s depois de um `Disconnected`. Uma tentativa
       por jogo.
     - Uma linha de estatísticas a cada 10 s no log, sem endereço.
+    - O publicador conta os datagramas que o sistema recusa enviar com a
+      sessão conectada (`PublishStats::send_failures`), e a linha de
+      estatísticas mostra o número.
     - Não faz: sessão com o Alvanista, reconexão, interface, comando ou evento
       para a interface. Nada que um usuário alcance.
   - O defeito que a execução ponta a ponta achou no publicador, e a correção:
@@ -650,26 +655,62 @@ Infra:
       de 10400 pacotes em cada uma de três rodadas contra o código antigo e
       nenhum em três rodadas depois.
   - Como foi validado:
-    - Testes automáticos: 72 em `cargo test -p live-feed` (69 rodam, 3 ignorados
-      que precisam do FFmpeg de verdade: `real_ffmpeg_lists_both_codecs`,
-      `real_ffmpeg_is_killed_and_reaped` e `real_ffmpeg_takes_the_feed`); 89 em
-      `cargo test -p live-publish` (88 rodam, 1 ignorado, o de 60 s acima); 41 em
-      `cargo test -p reemu-desktop live` (40 rodam, 1 ignorado que também usa o
+    - Testes automáticos: 84 em `cargo test -p live-feed` (81 rodam, entre eles
+      o do exemplo `pattern`; 3 ignorados que precisam do FFmpeg de verdade:
+      `real_ffmpeg_lists_both_codecs`, `real_ffmpeg_is_killed_and_reaped` e
+      `real_ffmpeg_takes_the_feed`); 93 em `cargo test -p live-publish` (92
+      rodam, 1 ignorado, o de 60 s acima); 45 em
+      `cargo test -p reemu-desktop live` (44 rodam, 1 ignorado que também usa o
       FFmpeg de verdade, `a_refused_offer_frees_the_tap_and_the_hook`).
     - Imagem de teste pelo FFmpeg de verdade, pelo publicador e pelo servidor
-      de teste local, lida por um Chrome real por WHEP (máquina quieta, rodada
-      de 70 s, 45 s medidos):
+      de teste local, lida por um Chrome real por WHEP. As linhas de imagem,
+      de perda e de quadros-chave são de uma rodada numa máquina quieta (70 s,
+      45 s medidos); a de som e a de partida, das rodadas descritas em cada uma:
 
       | Medida | Resultado |
       |---|---|
       | Imagem em quem assiste | 1280x720, 30 quadros por segundo, 1500 quadros |
       | Pacotes perdidos, congelamentos | 0, 0 |
       | Quadros-chave | 50 (um por segundo) |
-      | Som depois da imagem (apito menos clarão) | mediana +9 ms, de -21 a +19 ms, 45 pares |
-      | Partida | alimentador no ar em 0,13 s, oferta aceita em 0,18 s, conectado em 0,37 s |
+      | Som depois da imagem (apito menos clarão) | mediana de -26 a +34 ms conforme a sessão, em seis sessões de 45 pares; -7 ms numa sessão de 270 pares (tabela abaixo) |
+      | Partida (três rodadas, máquina quieta) | alimentador no ar em 0,06 a 0,07 s, oferta aceita em 0,08 a 0,12 s, conectado em 0,13 a 0,29 s |
+
+    - Distância entre imagem e som em quem assiste: a imagem de teste, o FFmpeg
+      de verdade, o publicador, o servidor de teste e um Chrome real por WHEP;
+      45 pares de clarão e apito por sessão; positivo quer dizer o apito depois
+      do clarão. Toda sessão mostrou 1280x720 a 30 quadros por segundo, 0
+      pacotes perdidos e 0 congelamentos.
+
+      | Sessão | Código | Mediana | Menor | Maior | Como andou dentro da sessão |
+      |---|---|---|---|---|---|
+      | 1 | antes da correção dos leitores do publicador | +9 ms | -21 ms | +19 ms | ficou perto de +9 e de +19 |
+      | 2 | depois | +3 ms | -57 ms | +74 ms | deslizou de +74 a -57 (quem assistia entrou 3 s depois do início) |
+      | 3 | depois | +34 ms | -36 ms | +45 ms | ficou em +34, depois +4 no fim |
+      | 4 | depois; a mesma transmissão da 5 e da 6 | -26 ms | -57 ms | +53 ms | +34, depois -17, depois ficou em -27 |
+      | 5 | depois; a mesma transmissão | +12 ms | -18 ms | +33 ms | +33 no começo, depois ficou em +12 |
+      | 6 | depois; a mesma transmissão | +4 ms | -46 ms | +65 ms | +55, +15, +5, depois -5 |
+
+      - Sessão 7, longa, depois da correção (270 pares, 270 s, quem assistia
+        entrou 10 s depois do início; 1280x720, 30 quadros por segundo, 8338
+        quadros, 0 pacotes perdidos, 0 congelamentos): +12 ms nos primeiros 20
+        s, +40 ms nos 12 s seguintes, depois desceu por +31, +24 e +10; de 45 s
+        em diante ficou entre -5 e -8 ms por três minutos, e entre -14 e -18 ms
+        nos últimos 40 s. Mediana -7 ms, pares isolados de -47 a +44 ms.
+      - O que essas medidas mostram, e não mais: as medianas das seis sessões
+        de 45 s vão de -26 a +34 ms. Três sessões de quem assiste numa mesma
+        transmissão ficaram em três valores diferentes, então a diferença entre
+        sessões se forma no momento em que quem assiste entra ou depois, não no
+        início da transmissão. Dentro de uma sessão a distância anda em degraus
+        (cerca de um quadro de imagem, 33 ms, no começo; cerca de 10 ms
+        depois), sempre no sentido do som chegar mais cedo. Na sessão longa ela
+        ficou a menos de 8 ms de zero de 45 s até cerca de 230 s, e ainda
+        escorregava (-14 a -18 ms) quando a sessão acabou, aos 270 s. A causa
+        não está provada.
 
     - O atraso de um quadro de imagem (`VIDEO_DELAY_SLOTS` = 1) foi mantido: a
-      distância cabe num quadro de imagem (33 ms).
+      distância assentada das sessões medidas fica perto de zero e muda cerca
+      de um quadro de imagem de uma sessão para outra, então um intervalo a
+      mais ou a menos não a deixaria mais perto.
     - Falhas provocadas com a imagem de teste:
 
       | O que foi feito | O que aconteceu |
@@ -723,33 +764,64 @@ Infra:
         ao vivo.
       - O log: a linha de estatísticas a cada 10 s, nenhum endereço em linha
         alguma.
+    - Durante cada medida desta nota marcada como de máquina quieta, menos as
+      três partidas da tabela da imagem de teste, e durante a sessão 2 da
+      tabela de imagem e som, dois processos esquecidos em segundo plano
+      mantinham ocupado um processador lógico cada (2 de 16). As sessões 3 a 7
+      dessa tabela e as três partidas rodaram sem eles.
   - Limites conhecidos (medidos):
     - Som de um core que entrega taxa diferente da declarada. A entrada de som
       ao vivo corrige no máximo 1%. Um core de GameCube daqui declara 50 quadros
       por segundo e 48000 Hz e entrega 60 quadros e cerca de 57500 quadros de som
       por segundo: cerca de 9050 quadros de som por segundo são descartados
       (19%), de forma contínua; a imagem fica certa. O caminho do alto-falante
-      do app já mede a taxa real de entrada por esse motivo. Seguir a taxa
-      medida na entrada ao vivo é necessário antes de qualquer usuário alcançar
-      o recurso.
-    - Quadros grandes saem numa rajada só. Neste equipamento de teste o
-      encaminhamento UDP do contêiner do servidor de teste descarta datagramas
-      quando a rajada passa de cerca de 64 KB (uma sonda independente: rajadas
-      de 120 pacotes de 1200 bytes perderam cerca de 20%; rajadas de 54 e um
-      fluxo suave não perderam nenhum). Com conteúdo de muito movimento o
-      servidor de teste conta pacotes perdidos enquanto a contagem do publicador
-      de pacotes faltando fica em 0: 34 de 17766 numa rodada de 40 s de NES (três
-      congelamentos de quem assistia, 0,94 s), 290 de 26949 numa abertura de PS1
-      em filme, 60 s, no teto da taxa de bits. É o equipamento, mas espaçar os
-      pacotes de um quadro, e medir se os pedidos de repetição do servidor
-      reparam perda de verdade, são necessários antes do dia público.
+      do app (`audio-desktop`) estima a taxa real de entrada, mas limita a
+      estimativa a 12% acima ou abaixo da declarada, e este caso é de 19,8%, a
+      razão 60/50: o core declara 50 quadros por segundo e roda a 60. Seguir o caminho do alto-falante como
+      ele é ainda descartaria cerca de 7% do som. Antes de qualquer usuário
+      alcançar o recurso: descobrir por que um core que declara 50 roda a 60
+      (também no caminho do alto-falante), e então fazer a entrada ao vivo
+      seguir o que os alto-falantes tocam, com teste a mais e a menos 20%.
+    - A imagem sai do codificador em grupos de dois ou três quadros. Medido
+      com uma ferramenta fora do repositório, os mesmos argumentos do FFmpeg,
+      loopback, 12 s no teto de 2500 kbps:
+
+      | Arranjo | Grupos de imagem por segundo | Quadros por grupo | Espaço entre grupos, mediana (p95) | Bytes por grupo, mediana / maior |
+      |---|---|---|---|---|
+      | Uma saída `tee` (este PR) | 11,8 | 3 | 80,2 ms (100,3 ms) | 29 a 32 KB / 52,6 KB |
+      | Uma saída por trilha | 30,1 | 1 | 33,3 ms (33,8 ms) | 10,3 KB / 32,6 KB |
+
+      O som, nos dois: grupos de quatro ou cinco pacotes de 20 ms a cada 80 a
+      100 ms. A causa: a entrada de som crua é lida em blocos de cerca de 85
+      ms, e um multiplexador só para as duas trilhas segura cada quadro de
+      imagem até chegar som do mesmo instante. Então o que o publicador repassa
+      de uma vez são dois ou três quadros, não um; no equipamento de teste é
+      isso que passa de 64 KB (um quadro-chave mais dois quadros de uma cena
+      movimentada). Neste equipamento de teste o encaminhamento UDP do
+      contêiner do servidor de teste descarta datagramas quando a rajada passa
+      de cerca de 64 KB (uma sonda independente: rajadas de 120 pacotes de 1200
+      bytes perderam cerca de 20%; rajadas de 54 e um fluxo suave não perderam
+      nenhum). Com conteúdo de muito movimento o servidor de teste conta
+      pacotes perdidos enquanto a contagem do publicador de pacotes faltando
+      fica em 0: 34 de 17766 numa rodada de 40 s de NES (três congelamentos de
+      quem assistia, 0,94 s), 290 de 26949 numa abertura de PS1 em filme, 60 s,
+      no teto da taxa de bits. É o equipamento. Antes do dia público:
+      experimentar primeiro uma saída por trilha (ela move a imagem em relação
+      ao som, então a distância entre imagem e som e o comportamento com uma
+      entrada parada são medidos de novo depois dela), e medir se os pedidos de
+      repetição do servidor reparam perda de verdade.
     - Um jogo girado com pixels não quadrados pode parecer alguns por cento mais
       largo ou mais estreito na transmissão do que na superfície do próprio
       jogador.
     - Os quadros só são oferecidos com o jogo em jogo (não sob o menu de pausa do
       caminho nativo); nesse tempo a transmissão repete o último quadro.
-    - Um core que misture quadros de placa de vídeo e de CPU faria a recusa
-      oscilar; nenhum conhecido faz isso.
+    - Os caminhos de quadro do próprio app (OpenGL, Direct3D 11 e Vulkan)
+      entregam um quadro de CPU entre quadros de textura quando o anel de
+      quadros compartilhado está cheio; por isso a marca vale para a sessão e
+      só 90 quadros de CPU seguidos a desfazem. Uma sequência de quadros de
+      reserva mais longa que isso deixaria uma transmissão começar, e ela
+      terminaria no quadro de textura seguinte. A recusa nunca encontrou um
+      quadro de textura de verdade (ver "Não verificado").
     - O nível do som leva de 5 a 15 s para assentar depois do início quando o
       core roda 0,8% lento.
     - A conferência dos dois codificadores no FFmpeg não tem prazo.
@@ -757,18 +829,41 @@ Infra:
       codificador já faz um por segundo.
     - Descarregar o jogo ou sair pode esperar até cerca de 10 s pelo DELETE do
       WHIP quando o servidor não responde (só com o gatilho de desenvolvimento).
+      O gatilho de desenvolvimento segura a própria trava durante essa espera.
+      E um jogo descarregado enquanto uma partida ainda está em curso deixa
+      essa partida ligada até ela voltar, então os primeiros quadros do jogo
+      seguinte vão para uma transmissão começada para o anterior (só com o
+      gatilho de desenvolvimento; a camada de sessão precisa poder cancelar uma
+      partida em curso).
     - Se o endereço de rede da máquina some durante a transmissão, parar o
       publicador pode levar o caminho de 2 s e deixar uma thread e uma porta UDP
       até o app fechar.
     - A linha de estatísticas amostra os números de um segundo do alimentador a
       cada 10 s, então os quadros entregues por linha se alternam (por exemplo
       271 e 328); os totais estão certos.
+    - A distância entre imagem e som em quem assiste muda de uma sessão para
+      outra e anda dentro de uma sessão (as medidas em "Como foi validado"). A
+      causa não está provada; a primeira suspeita é que o publicador marca cada
+      pacote com a hora em que ele chega, enquanto o codificador entrega em
+      grupos. Medir de novo, em várias sessões, depois que o codificador tiver
+      uma saída por trilha.
+    - O som entra e sai do silêncio em degraus secos: um estalo é possível no
+      início e a cada vez que o anel de som esvazia.
+    - "pacotes locais descartados" nunca é 0: o codificador roda antes da
+      conexão, de propósito, então toda transmissão começa com algumas dezenas
+      de pacotes descartados (de 24 a 33 vistos). O que importa é se o número
+      cresce depois da conexão.
+    - `Pipeline::start` resolve o nome do servidor sem prazo, e quem chama e
+      desiste entre o POST aceito e o início da thread dona perde o DELETE
+      (nada faz isso hoje).
   - Não verificado:
-    - Jogo desenhado pela placa de vídeo sendo recusado, com um jogo de verdade:
-      nesta máquina todo core roda no processo filho e seus quadros chegam como
-      buffers de CPU (as duas APIs gráficas ficam em placas de vídeo
-      diferentes), então até um core 3D é transmitido. A recusa só tem teste de
-      unidade.
+    - Jogo desenhado pela placa de vídeo sendo recusado: a recusa nunca
+      encontrou um quadro de textura de verdade. Nesta máquina todo core roda no
+      processo filho e seus quadros chegam como buffers de CPU (as duas APIs
+      gráficas ficam em placas de vídeo diferentes), então até um core 3D é
+      transmitido, e a recusa só tem teste de unidade. Precisa ser conferida
+      numa máquina com uma placa de vídeo só antes que qualquer interface leia
+      a marca.
     - Um jogo de console de 16 bits: nenhum core desses está instalado nesta
       máquina; foram usados NES e PS1.
     - A própria tela de jogo guiando o caminho do canvas (foi usado o mesmo
@@ -776,6 +871,9 @@ Infra:
     - Um número de quem assiste para conteúdo de muito movimento sem a perda do
       equipamento de teste.
     - O que uma leitura bloqueada faz quando o endereço da máquina some.
+    - A distância entre imagem e som depois de qualquer mudança nas saídas do
+      codificador, e em sessões de quem assiste mais longas que as medidas: uma
+      de 30 minutos ou mais (na de 270 s a distância ainda escorregava no fim).
     - Qualquer coisa contra um servidor de produção, um roteador doméstico,
       Linux ou macOS fora do CI.
 - **2026-12-05 — Transmissão ao vivo pelo Alvanista: crate `live-publish`
