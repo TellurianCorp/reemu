@@ -167,6 +167,11 @@ impl RtpIntake {
         let _ = self.media_origin.set(origin);
     }
 
+    /// A origem do tempo de mídia que `set_media_origin` definiu, se já definiu.
+    pub fn media_origin_instant(&self) -> Option<Instant> {
+        self.media_origin.get().copied()
+    }
+
     /// A origem do tempo de mídia, que a sessão recebe ao começar.
     pub(crate) fn media_origin(&self) -> Arc<OnceLock<Instant>> {
         self.media_origin.clone()

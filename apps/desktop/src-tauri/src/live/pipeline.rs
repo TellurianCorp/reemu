@@ -399,15 +399,7 @@ impl Pipeline {
             Err(_) => {
                 // A thread não aceitou a tempo: desiste, a não ser que ela tenha aceitado
                 // agora mesmo, caso em que a resposta já vem.
-                if state
-                    .compare_exchange(
-                        SWAP_PENDING,
-                        SWAP_ABANDONED,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
+                if abandon_swap(&state) {
                     return Err(PipelineError::Publish(PublishError::Socket(
                         ErrorKind::TimedOut,
                     )));
@@ -595,13 +587,34 @@ struct AbandonSwap(Arc<AtomicU8>);
 
 impl Drop for AbandonSwap {
     fn drop(&mut self) {
-        let _ = self.0.compare_exchange(
+        abandon_swap(&self.0);
+    }
+}
+
+/// Quem pediu a troca desiste dela. `true` se a desistência valeu: a thread ainda não a tinha
+/// aceitado e agora vai recusá-la. `false` se ela já tinha sido aceita (ou desistida antes).
+fn abandon_swap(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(
             SWAP_PENDING,
             SWAP_ABANDONED,
             Ordering::AcqRel,
             Ordering::Acquire,
-        );
-    }
+        )
+        .is_ok()
+}
+
+/// A thread da transmissão aceita a troca. `true` se a aceitação valeu: quem pediu ainda não
+/// tinha desistido, e daqui em diante a troca vale até o fim. `false` se ele já desistiu.
+fn commit_swap(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(
+            SWAP_PENDING,
+            SWAP_COMMITTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
 }
 
 /// A marca de troca em andamento, ligada enquanto este guarda vive. `swap_publisher` o cria
@@ -953,13 +966,7 @@ impl Owner {
             state,
             reply,
         } = swap;
-        let committed = state.compare_exchange(
-            SWAP_PENDING,
-            SWAP_COMMITTED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        if committed.is_err() {
+        if !commit_swap(&state) {
             drop(pending);
             drop(session);
             let _ = reply.send(Err(PipelineError::Cancelled));
@@ -1704,6 +1711,53 @@ mod tests {
         assert!(!generations.holding());
     }
 
+    #[test]
+    fn an_abandoned_swap_cannot_be_committed() {
+        // Pelo prazo vencido em `swap_publisher`.
+        let state = AtomicU8::new(SWAP_PENDING);
+        assert!(abandon_swap(&state));
+        assert!(!commit_swap(&state), "a thread aceitou uma troca desistida");
+        assert_eq!(state.load(Ordering::SeqCst), SWAP_ABANDONED);
+        // Pelo futuro largado: o guarda solto desiste.
+        let state = Arc::new(AtomicU8::new(SWAP_PENDING));
+        drop(AbandonSwap(Arc::clone(&state)));
+        assert!(!commit_swap(&state), "a thread aceitou uma troca desistida");
+        assert_eq!(state.load(Ordering::SeqCst), SWAP_ABANDONED);
+    }
+
+    #[test]
+    fn a_committed_swap_cannot_be_abandoned() {
+        let state = AtomicU8::new(SWAP_PENDING);
+        assert!(commit_swap(&state));
+        assert!(
+            !abandon_swap(&state),
+            "quem pediu desistiu de uma troca aceita"
+        );
+        assert_eq!(state.load(Ordering::SeqCst), SWAP_COMMITTED);
+    }
+
+    #[test]
+    fn dropping_the_guard_after_the_commit_changes_nothing() {
+        let state = Arc::new(AtomicU8::new(SWAP_PENDING));
+        let guard = AbandonSwap(Arc::clone(&state));
+        assert!(commit_swap(&state));
+        drop(guard);
+        assert_eq!(
+            state.load(Ordering::SeqCst),
+            SWAP_COMMITTED,
+            "o guarda solto desfez a aceitação"
+        );
+    }
+
+    #[test]
+    fn the_swap_mark_clears_when_its_guard_drops() {
+        let mark = Arc::new(AtomicBool::new(false));
+        let guard = SwapInFlight::raise(&mark);
+        assert!(mark.load(Ordering::SeqCst), "a marca não ligou");
+        drop(guard);
+        assert!(!mark.load(Ordering::SeqCst), "a marca não desligou");
+    }
+
     /// Os processos FFmpeg filhos deste processo de teste. Nunca por nome em toda a máquina:
     /// outros FFmpeg podem estar rodando e não são destes testes.
     fn ffmpeg_children() -> Vec<sysinfo::Pid> {
@@ -1785,26 +1839,31 @@ mod tests {
         }
     }
 
-    /// Com um FFmpeg de verdade: um cancelamento durante a partida volta em até 1 s e a partida
-    /// desmonta tudo sozinha.
+    /// Com um FFmpeg de verdade: um cancelamento enquanto o codificador ainda sobe volta em até
+    /// 1 s, a oferta nunca sai, e a partida desmonta tudo sozinha.
     #[tokio::test]
     #[ignore]
-    async fn a_cancelled_start_frees_everything() {
+    async fn a_start_cancelled_during_the_bring_up_frees_everything() {
         let _tap = crate::live::TAP_TEST_LOCK.lock().await;
         crate::live::tap().reset_session();
         let baseline = ffmpeg_children();
         let server = slow_whip_server().await;
         let cancel = Cancel::default();
-        let trigger = cancel.clone();
-        let canceller = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            trigger.cancel();
-            Instant::now()
-        });
         let config = real_config(format!("{}/whip", server.uri()), Duration::from_secs(60));
-        let result = Pipeline::start(config, cancel).await.err();
+        let start = Pipeline::start(config, cancel.clone());
+        tokio::pin!(start);
+        // A primeira volta da partida resolve o endereço (um IP, sem espera nenhuma) e para na
+        // subida, que roda numa tarefa bloqueante e só acaba quando o FFmpeg abre as entradas.
+        // Não há outra espera antes dela: pendente aqui quer dizer parada na subida.
+        let first = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(start.as_mut(), cx))
+        })
+        .await;
+        assert!(first.is_pending(), "a partida não parou na subida");
+        cancel.cancel();
+        let cancelled_at = Instant::now();
+        let result = start.await.err();
         let returned = Instant::now();
-        let cancelled_at = canceller.await.unwrap();
         assert_eq!(result, Some(PipelineError::Cancelled));
         assert!(
             returned.saturating_duration_since(cancelled_at) <= Duration::from_secs(1),
@@ -1819,6 +1878,22 @@ mod tests {
         assert!(
             the_tap_is_free(Duration::from_secs(12)).await,
             "a torneira ficou presa"
+        );
+        // A oferta nunca saiu. Um pedido de sentinela vai depois: quando ele chega, uma oferta
+        // que tivesse saído antes já teria chegado.
+        WhipClient::new()
+            .unwrap()
+            .delete(&format!("{}/sentinela", server.uri()), None)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert!(
+            requests.iter().any(|r| r.url.path() == "/sentinela"),
+            "o sentinela não chegou"
+        );
+        assert!(
+            requests.iter().all(|r| r.method.as_str() != "POST"),
+            "a oferta saiu depois do cancelamento"
         );
     }
 
@@ -2113,6 +2188,121 @@ mod tests {
         // O recurso antigo continua o da transmissão: parar o apaga.
         pipeline.stop().await;
         assert_eq!(deletes_on(&first).await, vec!["/whip/antigo".to_owned()]);
+        assert!(
+            no_new_ffmpeg_child(&baseline, Duration::from_secs(12)).await,
+            "sobrou um FFmpeg filho"
+        );
+    }
+
+    /// Com um FFmpeg de verdade: o POST da troca é aceito com um recurso novo e uma resposta com
+    /// que o publicador novo não inicia. A troca volta o erro, o recurso novo é apagado e o
+    /// antigo não, a transmissão segue com o publicador antigo, e a parada apaga o recurso
+    /// antigo.
+    #[tokio::test]
+    #[ignore]
+    async fn a_swap_whose_answer_does_not_start_keeps_the_old_publisher() {
+        let _tap = crate::live::TAP_TEST_LOCK.lock().await;
+        crate::live::tap().reset_session();
+        let baseline = ffmpeg_children();
+        let first = accepting_whip_server("/whip/antigo", dead_udp_port()).await;
+        let second = MockServer::start().await;
+        for (offer, resource) in [("/whip", "/whip/novo"), ("/sentinela", "/whip/sentinela")] {
+            Mock::given(method("POST"))
+                .and(path(offer))
+                .respond_with(unstartable(resource))
+                .mount(&second)
+                .await;
+        }
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&second)
+            .await;
+        let config = real_config(format!("{}/whip", first.uri()), Duration::from_secs(60));
+        let mut pipeline = Pipeline::start(config, Cancel::default())
+            .await
+            .unwrap_or_else(|e| panic!("a partida falhou: {e}"));
+        let encoder: Vec<_> = ffmpeg_children()
+            .into_iter()
+            .filter(|pid| !baseline.contains(pid))
+            .collect();
+        assert_eq!(encoder.len(), 1, "esperava um FFmpeg filho: {encoder:?}");
+
+        let result = pipeline
+            .swap_publisher(&format!("{}/whip", second.uri()), None)
+            .await;
+        assert!(
+            matches!(result, Err(PipelineError::Publish(_))),
+            "{result:?}"
+        );
+        let got = deletes_until(&second, "/whip/novo", Duration::from_secs(5)).await;
+        assert!(
+            got.iter().any(|p| p == "/whip/novo"),
+            "o recurso novo não foi apagado"
+        );
+        // Sentinela: a thread só responde a uma segunda troca depois de terminar a volta que
+        // seguiu a primeira, a volta em que um fim seria contado. Acabada a transmissão, a
+        // resposta seria `Ended`.
+        let sentinel = pipeline
+            .swap_publisher(&format!("{}/sentinela", second.uri()), None)
+            .await;
+        assert!(
+            matches!(sentinel, Err(PipelineError::Publish(_))),
+            "a transmissão acabou depois da troca que não iniciou: {sentinel:?}"
+        );
+        while let Some(event) = pipeline.try_event() {
+            assert!(!matches!(event, PipelineEvent::Ended(_)), "{event:?}");
+        }
+        assert!(
+            deletes_on(&first).await.is_empty(),
+            "a troca que não iniciou apagou o recurso antigo"
+        );
+        let after: Vec<_> = ffmpeg_children()
+            .into_iter()
+            .filter(|pid| !baseline.contains(pid))
+            .collect();
+        assert_eq!(after, encoder, "o FFmpeg filho mudou");
+
+        // O recurso antigo continua o da transmissão: parar o apaga.
+        pipeline.stop().await;
+        let old = deletes_on(&first).await;
+        assert!(
+            old.len() == 1 && old[0] == "/whip/antigo",
+            "a parada não apagou o recurso antigo uma vez só"
+        );
+        let new = deletes_on(&second).await;
+        assert_eq!(
+            new.iter().filter(|p| *p == "/whip/novo").count(),
+            1,
+            "o recurso novo foi apagado mais de uma vez"
+        );
+        assert!(
+            no_new_ffmpeg_child(&baseline, Duration::from_secs(12)).await,
+            "sobrou um FFmpeg filho"
+        );
+    }
+
+    /// Com um FFmpeg de verdade: a subida entrega à entrada RTP o tempo zero do alimentador como
+    /// origem do tempo de mídia. Sem ela, o publicador carimbaria os pacotes pela hora em que
+    /// chegam, e nada mais falharia.
+    #[tokio::test]
+    #[ignore]
+    async fn the_bring_up_gives_the_feeder_time_zero_to_the_intake() {
+        let _tap = crate::live::TAP_TEST_LOCK.lock().await;
+        crate::live::tap().reset_session();
+        let baseline = ffmpeg_children();
+        let checked = blocking(|| {
+            let (intake, feeder) = spin_up(ffmpeg_bin(), FeedParams::recommended())?;
+            let same = intake.media_origin_instant() == Some(feeder.time_zero());
+            feeder.stop();
+            drop(intake);
+            Ok::<bool, PipelineError>(same)
+        })
+        .await;
+        assert_eq!(
+            checked,
+            Some(Ok(true)),
+            "a origem do tempo de mídia não é o tempo zero do alimentador"
+        );
         assert!(
             no_new_ffmpeg_child(&baseline, Duration::from_secs(12)).await,
             "sobrou um FFmpeg filho"
