@@ -422,7 +422,7 @@ mod tests {
 
     fn start_limited() -> Value {
         json!({"live_id":"11111111-1111-1111-1111-111111111111","session_id":123,"post_id":"22222222-2222-2222-2222-222222222222","state":"pending",
-            "ingest":{"protocol":"whip","url":"https://node.test/caminho-secreto/whip","token":"SEGREDO-DE-TESTE-123","token_expires_at":"2026-12-06T18:04:00Z"},
+            "ingest":{"protocol":"whip","url":"https://node.test/caminho-secreto/whip","token":"SEGREDO-DE-TESTE-123","token_expires_at":"2026-12-06T17:04:00Z"},
             "max_seconds":180,
             "limits":{"enabled":true,"unlimited":false,"promo":false,"max_seconds":180,"daily_seconds_left":540,"daily_resets_at":"2026-12-07T03:00:00Z","budget_cents":300,"budget_used_cents":0,"budget_resets_at":"2027-01-01T00:00:00Z","paused":false},
             "recommended":{"resolution":"1280x720","video_bitrate_kbps":2500,"video_codec":"h264","audio_codec":"opus"},
@@ -433,7 +433,7 @@ mod tests {
         let mut v = start_limited();
         v.as_object_mut().unwrap().remove("max_seconds");
         v["limits"] = json!({"enabled":true,"unlimited":true,"promo":false,"budget_cents":300,"budget_used_cents":0,"budget_resets_at":"2027-01-01T00:00:00Z","paused":false});
-        v["ingest"]["token_expires_at"] = json!("2026-12-06T21:59:00Z");
+        v["ingest"]["token_expires_at"] = json!("2026-12-06T21:00:00Z");
         v
     }
 
@@ -701,7 +701,7 @@ mod tests {
             "https://node.test/caminho-secreto/whip"
         );
         assert_eq!(a.ingest.token.expose(), "SEGREDO-DE-TESTE-123");
-        assert_eq!(a.ingest.token_expires_at, utc("2026-12-06T18:04:00Z"));
+        assert_eq!(a.ingest.token_expires_at, utc("2026-12-06T17:04:00Z"));
         assert_eq!(a.max_seconds, Some(180));
         assert!(!a.unlimited);
         assert_eq!(
@@ -718,7 +718,7 @@ mod tests {
         };
         assert_eq!(a.max_seconds, None);
         assert!(a.unlimited);
-        assert_eq!(a.ingest.token_expires_at, utc("2026-12-06T21:59:00Z"));
+        assert_eq!(a.ingest.token_expires_at, utc("2026-12-06T21:00:00Z"));
     }
 
     #[tokio::test]

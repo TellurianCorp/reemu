@@ -34,6 +34,10 @@ pub(crate) const CURRENT_EVERY: Duration = Duration::from_secs(10);
 pub(crate) const SYNC_EVERY: Duration = Duration::from_secs(30 * 60);
 /// Quanto antes do fim da credencial a renovação começa (só em plano sem limite).
 pub(crate) const RENEW_BEFORE: Duration = Duration::from_secs(5 * 60);
+/// O mínimo entre a credencial entrar em uso e a renovação seguinte, digam o que disserem os
+/// relógios: com o relógio local adiantado, toda validade parece vencida, e sem piso cada troca
+/// pediria outra no mesmo instante.
+pub(crate) const RENEW_FLOOR: Duration = Duration::from_secs(5 * 60);
 /// Quanto dura a tentativa de reconectar depois de uma queda.
 pub(crate) const RECONNECT_WINDOW: Duration = Duration::from_secs(30);
 /// O intervalo entre uma tentativa de reconexão que falhou e a seguinte.
@@ -304,11 +308,13 @@ enum SwapFor {
     Renew,
 }
 
-/// Uma troca de publicador a caminho, com o fim da credencial que ela põe em uso.
+/// Uma troca de publicador a caminho, com o fim da credencial que ela põe em uso, no relógio
+/// local e como o servidor o mandou.
 #[derive(Clone, Copy)]
 struct Swap {
     purpose: SwapFor,
     token_expires: Instant,
+    token_expires_at: DateTime<Utc>,
 }
 
 /// A transmissão em andamento: o que está a caminho e os prazos armados. Fora do ar é o valor
@@ -339,8 +345,14 @@ struct Air {
     went_live: bool,
     /// Plano sem limite: a credencial é renovada antes de acabar.
     unlimited: bool,
-    /// O fim da credencial em uso.
+    /// O fim da credencial em uso, no relógio local.
     token_expires: Option<Instant>,
+    /// O fim da credencial em uso como o servidor o mandou: uma renovação só troca por uma
+    /// credencial que acabe depois dele, comparação que não depende do relógio local.
+    token_expires_at: Option<DateTime<Utc>>,
+    /// Quando a credencial em uso entrou em uso (a resposta da partida, ou a volta de uma troca
+    /// que deu certo): nenhuma renovação sai antes de `RENEW_FLOOR` depois disto.
+    token_since: Option<Instant>,
     /// A próxima consulta ao `current`.
     poll_at: Option<Instant>,
     poll_call: Option<PollCall>,
@@ -365,6 +377,19 @@ impl Air {
     fn idle_session(&self) -> Option<i64> {
         let idle = self.start_call.is_none() && self.swap.is_none() && self.media_alive();
         self.session_id.filter(|_| idle)
+    }
+
+    /// Marca a renovação para `at`, nunca antes do piso depois de a credencial em uso entrar em
+    /// uso. Todo caminho que marca a renovação passa por aqui, então nenhum `CallStart` de
+    /// renovação sai antes do piso.
+    fn arm_renewal(&mut self, at: Instant) {
+        let floor = self.token_since.map(|since| since + RENEW_FLOOR);
+        self.renew_at = Some(floor.map_or(at, |floor| at.max(floor)));
+    }
+
+    /// A credencial que acaba em `at` rende mais que a em uso?
+    fn extends(&self, at: DateTime<Utc>) -> bool {
+        self.token_expires_at.map_or(true, |in_use| at > in_use)
     }
 }
 
@@ -814,7 +839,8 @@ impl Machine {
         true
     }
 
-    /// A resposta `Ok` do `start` da partida: a mídia é pedida uma única vez.
+    /// A resposta `Ok` do `start` da partida: a mídia é pedida uma única vez, e a credencial da
+    /// resposta é a em uso desde agora.
     fn start_media(&mut self, now: Now, answer: StartAnswer, out: &mut Out) {
         let token_expires = local_instant(now, answer.ingest.token_expires_at);
         let air = &mut self.air;
@@ -823,7 +849,11 @@ impl Machine {
         air.media_starting = true;
         air.unlimited = answer.unlimited;
         air.token_expires = Some(token_expires);
-        air.renew_at = answer.unlimited.then(|| renew_instant(now, token_expires));
+        air.token_expires_at = Some(answer.ingest.token_expires_at);
+        air.token_since = Some(now.mono);
+        if answer.unlimited {
+            air.arm_renewal(renew_instant(now, token_expires));
+        }
         self.plan.unlimited = answer.unlimited;
         self.plan.max_seconds = answer.max_seconds;
         self.shown.watch_url = Some(answer.watch_url);
@@ -887,6 +917,11 @@ impl Machine {
         match (call, answer) {
             (StartCall::Begin | StartCall::Discard, _) => {}
             (StartCall::Reconnect, Ok(answer)) => self.swap(now, SwapFor::Reconnect, answer, out),
+            // Uma credencial que não acaba depois da em uso (o servidor não estendeu): é uma
+            // renovação que falhou, e trocar por ela só congelaria quem assiste.
+            (StartCall::Renew, Ok(answer)) if !self.air.extends(answer.ingest.token_expires_at) => {
+                self.retry_renewal(now)
+            }
             (StartCall::Renew, Ok(answer)) => self.swap(now, SwapFor::Renew, answer, out),
             (StartCall::Reconnect, Err(Refusal::AuthEnded | Refusal::MissingScope)) => {
                 self.leave(Phase::Ended(EndCause::AuthEnded), Leave::QUIET, out)
@@ -901,6 +936,7 @@ impl Machine {
         self.air.swap = Some(Swap {
             purpose,
             token_expires,
+            token_expires_at: answer.ingest.token_expires_at,
         });
         out.work.push(Effect::SwapMedia {
             ingest: answer.ingest,
@@ -913,10 +949,14 @@ impl Machine {
         self.air.retry_at = self.air.window_end.filter(|end| at < *end).map(|_| at);
     }
 
-    /// Uma renovação falhou: a seguinte sai em 30 s, enquanto a credencial em uso valer.
+    /// Uma renovação falhou: a seguinte sai em 30 s (nunca antes do piso), enquanto a credencial
+    /// em uso valer.
     fn retry_renewal(&mut self, now: Now) {
         let at = now.mono + RENEW_RETRY;
-        self.air.renew_at = self.air.token_expires.filter(|end| at < *end).map(|_| at);
+        match self.air.token_expires {
+            Some(end) if at < end => self.air.arm_renewal(at),
+            _ => self.air.renew_at = None,
+        }
     }
 
     /// No plano sem limite, com a mídia viva, a credencial em uso sempre tem uma renovação
@@ -924,7 +964,8 @@ impl Machine {
     /// cada entrada, e não em cada caminho, porque uma queda reaproveita a chamada ou a troca
     /// da renovação, e a volta da mídia pode descartar a resposta ou deixar a troca falhar sem
     /// que nada marque a renovação de novo. A marca é a da credencial em uso, 5 min antes do
-    /// fim; se esse instante já passou, a nova tentativa sai em 30 s, enquanto ela valer.
+    /// fim; se esse instante já passou, a nova tentativa sai em 30 s, enquanto ela valer; nos
+    /// dois casos, nunca antes do piso.
     fn keep_renewal_armed(&mut self, now: Now) {
         let air = &self.air;
         let covered = air.renew_at.is_some() || air.start_call.is_some() || air.swap.is_some();
@@ -938,7 +979,7 @@ impl Machine {
             .checked_sub(RENEW_BEFORE)
             .filter(|at| *at > now.mono);
         match ahead {
-            Some(at) => self.air.renew_at = Some(at),
+            Some(at) => self.air.arm_renewal(at),
             None => self.retry_renewal(now),
         }
     }
@@ -963,11 +1004,16 @@ impl Machine {
             return;
         };
         match result {
-            // A credencial nova está em uso: a renovação seguinte se mede por ela.
+            // A credencial nova está em uso desde agora: a renovação seguinte se mede por ela, e
+            // uma troca anterior que falhou já não explica um fechamento da sessão de mídia.
             Ok(()) => {
-                self.air.token_expires = Some(swap.token_expires);
-                if self.air.unlimited {
-                    self.air.renew_at = Some(renew_instant(now, swap.token_expires));
+                let air = &mut self.air;
+                air.token_expires = Some(swap.token_expires);
+                air.token_expires_at = Some(swap.token_expires_at);
+                air.token_since = Some(now.mono);
+                air.swap_failed_at = None;
+                if air.unlimited {
+                    air.arm_renewal(renew_instant(now, swap.token_expires));
                 }
             }
             Err(_) => {
@@ -1136,8 +1182,8 @@ impl Machine {
         }
     }
 
-    /// A renovação da credencial (armada só no plano sem limite). Com outra chamada ao `start`
-    /// ou uma troca a caminho, fica para 30 s depois.
+    /// A renovação da credencial (armada só no plano sem limite, nunca antes do piso). Com
+    /// outra chamada ao `start` ou uma troca a caminho, fica para 30 s depois.
     fn renew_tick(&mut self, now: Now, out: &mut Out) {
         if !due(self.air.renew_at, now) {
             return;
@@ -1148,7 +1194,7 @@ impl Machine {
                 self.air.start_call = Some(StartCall::Renew);
                 out.work.push(Effect::CallStart { session_id: id });
             }
-            None => self.air.renew_at = Some(now.mono + RENEW_RETRY),
+            None => self.air.arm_renewal(now.mono + RENEW_RETRY),
         }
     }
 }
@@ -1437,7 +1483,7 @@ mod tests {
             session_id: ID,
             post_id: "22222222-2222-2222-2222-222222222222".into(),
             state: LiveState::Pending,
-            ingest: ingest(TOKEN, utc("2026-12-06T18:04:00Z")),
+            ingest: ingest(TOKEN, utc("2026-12-06T17:04:00Z")),
             max_seconds: Some(180),
             unlimited: false,
             watch_url: WATCH_URL.into(),
@@ -2494,7 +2540,7 @@ mod tests {
     #[test]
     fn a_limited_plan_never_renews() {
         let mut rig = live(Kind::Limited);
-        // Passa do fim da transmissão e do fim da credencial (18:04).
+        // Passa do fim da transmissão e do fim da credencial (17:04).
         for t in (16..=4200).step_by(10) {
             let effects = rig.at(s(t)).tick();
             assert!(!has(&effects, CALL_START), "em {t} s: {effects:?}");
@@ -2692,13 +2738,79 @@ mod tests {
         assert_renewal_rearmed(&mut rig, RENEW_AT + 33);
     }
 
+    // ---- A renovação tem piso e só troca por uma credencial que rende mais ----
+
+    /// A validade da credencial da partida no plano sem limite, como o servidor a mandou: a
+    /// resposta chega às 17:00:02 com quatro horas.
+    fn first_expiry() -> DateTime<Utc> {
+        utc("2026-12-06T21:00:02Z")
+    }
+
+    /// A renovação responde com uma credencial que não acaba depois da em uso: é uma renovação
+    /// que falhou, sem troca, e a tentativa seguinte sai 30 s depois.
+    fn assert_renewal_not_extended(expires: DateTime<Utc>) {
+        let mut rig = renewing();
+        rig.at(s(RENEW_AT + 1));
+        let answer = start_unlimited(NEW_TOKEN, expires);
+        assert_eq!(rig.send(Input::StartAnswered(Ok(answer))), NONE);
+        assert_eq!(rig.phase(), Phase::Live);
+        assert_renewal_rearmed(&mut rig, RENEW_AT + 1);
+    }
+
+    #[test]
+    fn a_renewal_answer_with_the_same_expiry_is_a_failed_renewal() {
+        assert_renewal_not_extended(first_expiry());
+    }
+
+    #[test]
+    fn a_renewal_answer_with_an_earlier_expiry_is_a_failed_renewal() {
+        assert_renewal_not_extended(first_expiry() - TimeDelta::minutes(1));
+    }
+
+    /// Leva o relógio de `from` a `to`, um `Tick` por segundo, responde o que o ritmo pede e
+    /// devolve os segundos em que saiu um `CallStart`.
+    fn renewals_between(rig: &mut Rig, from: u64, to: u64) -> Vec<u64> {
+        let mut calls = Vec::new();
+        for t in from..=to {
+            let effects = rig.at(s(t)).tick();
+            if has(&effects, "PollCurrent") {
+                rig.send(on_air_answer(current_live_unlimited()));
+            }
+            if has(&effects, "EnsureSession") {
+                rig.send(Input::SessionReady(Ok(ID)));
+            }
+            if has(&effects, CALL_START) {
+                calls.push(t);
+            }
+        }
+        calls
+    }
+
+    #[test]
+    fn a_credential_read_as_expired_renews_no_sooner_than_the_floor() {
+        // A credencial da partida, em uso desde 2 s, já vencida pelo relógio local: a renovação
+        // espera o piso de 5 min.
+        let mut rig = live(Kind::UnlimitedExpired);
+        assert_eq!(renewals_between(&mut rig, 7, 302), [302]);
+        // O servidor estende (a validade nova é mais tarde que a em uso), mas o relógio local
+        // ainda a lê como vencida.
+        rig.at(s(303));
+        let answer = start_unlimited(NEW_TOKEN, rig.now().utc - TimeDelta::hours(1));
+        assert_eq!(rig.send(Input::StartAnswered(Ok(answer))), ["SwapMedia"]);
+        assert_eq!(rig.at(s(304)).send(Input::MediaStarted(Ok(()))), NONE);
+        // A credencial nova entrou em uso em 304 s: a renovação seguinte, só 5 min depois.
+        assert_eq!(renewals_between(&mut rig, 305, 604), [604]);
+        assert_eq!(rig.phase(), Phase::Live);
+    }
+
     #[test]
     fn a_disconnect_calls_start_again_and_swaps() {
         let mut rig = live(Kind::Limited);
         assert_eq!(rig.at(s(20)).send(disconnected()), ["Changed", CALL_START]);
         assert_eq!(rig.phase(), Phase::Reconnecting);
+        // A transmissão aberta: o servidor devolve a mesma validade, só a credencial muda.
         let fresh = StartAnswer {
-            ingest: ingest(NEW_TOKEN, utc("2026-12-06T18:05:00Z")),
+            ingest: ingest(NEW_TOKEN, utc("2026-12-06T17:04:00Z")),
             ..start_limited()
         };
         let effects = rig.at(s(21)).send_raw(Input::StartAnswered(Ok(fresh)));
@@ -2712,6 +2824,21 @@ mod tests {
         );
         assert_eq!(rig.at(s(22)).send(Input::MediaStarted(Ok(()))), NONE);
         assert_eq!(rig.phase(), Phase::Reconnecting);
+        assert_eq!(rig.at(s(23)).send(connected()), ["Changed"]);
+        assert_eq!(rig.phase(), Phase::Live);
+    }
+
+    #[test]
+    fn a_reconnect_answer_with_the_same_expiry_still_swaps() {
+        // Para a transmissão aberta o servidor devolve a mesma validade: a reconexão não compara.
+        let mut rig = live(Kind::Unlimited);
+        assert_eq!(rig.at(s(20)).send(disconnected()), ["Changed", CALL_START]);
+        let same = start_unlimited(NEW_TOKEN, first_expiry());
+        assert_eq!(
+            rig.at(s(21)).send(Input::StartAnswered(Ok(same))),
+            ["SwapMedia"]
+        );
+        assert_eq!(rig.at(s(22)).send(Input::MediaStarted(Ok(()))), NONE);
         assert_eq!(rig.at(s(23)).send(connected()), ["Changed"]);
         assert_eq!(rig.phase(), Phase::Live);
     }
@@ -3104,6 +3231,42 @@ mod tests {
     }
 
     #[test]
+    fn a_close_after_a_failed_swap_and_then_a_good_one_is_the_servers() {
+        let mut rig = reconnecting();
+        assert_eq!(
+            rig.at(s(21))
+                .send(Input::StartAnswered(Ok(start_limited()))),
+            ["SwapMedia"]
+        );
+        assert_eq!(
+            rig.at(s(22))
+                .send(Input::MediaStarted(Err(MediaProblem::Failed))),
+            NONE
+        );
+        assert_eq!(rig.at(s(25)).tick(), [CALL_START]);
+        assert_eq!(
+            rig.at(s(26))
+                .send(Input::StartAnswered(Ok(start_limited()))),
+            ["SwapMedia"]
+        );
+        assert_eq!(rig.at(s(27)).send(Input::MediaStarted(Ok(()))), NONE);
+        assert_eq!(rig.at(s(28)).send(connected()), ["Changed"]);
+        assert_eq!(rig.phase(), Phase::Live);
+        // O publicador novo, saudável, fecha 8 s depois da troca que falhou: o fechamento é do
+        // servidor, não daquela troca.
+        assert_eq!(
+            rig.at(s(30))
+                .send(media_end(PipelineEnd::Publish(FailReason::Closed))),
+            ["PollCurrent"]
+        );
+        assert_eq!(
+            rig.send(on_air_answer(current_live_limited())),
+            ["Changed", STOP]
+        );
+        assert_eq!(rig.phase(), Phase::Ended(EndCause::MediaClosed));
+    }
+
+    #[test]
     fn a_close_while_a_swap_is_in_flight_is_the_swaps() {
         let mut rig = reconnecting();
         assert_eq!(
@@ -3279,10 +3442,14 @@ mod tests {
         assert_eq!(rig.m.view().ends_at, Some(past));
         assert!(rig.m.next_wake().is_some_and(|w| w >= rig.now().mono));
 
-        // A credencial já vencida na resposta: a renovação sai já, nunca no passado.
+        // A credencial já vencida na resposta: a renovação sai no piso, contado da resposta da
+        // partida (2 s), nunca no passado.
         let mut rig = live(Kind::UnlimitedExpired);
         assert!(rig.m.next_wake().is_some_and(|w| w >= rig.now().mono));
-        assert_eq!(rig.tick(), [CALL_START]);
+        assert_eq!(rig.tick(), NONE);
+        let floor = s(2) + RENEW_FLOOR;
+        assert_eq!(rig.at(floor - ms(1)).tick(), ["PollCurrent"]);
+        assert_eq!(rig.at(floor).tick(), [CALL_START]);
 
         let now = rig.now();
         assert_eq!(local_instant(now, now.utc - TimeDelta::hours(2)), now.mono);

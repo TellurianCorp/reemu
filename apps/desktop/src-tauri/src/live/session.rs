@@ -52,7 +52,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use live_feed::{FeedError, FeedParams};
 use log::{debug, info, warn};
 use tauri::async_runtime::JoinHandle;
@@ -63,7 +63,8 @@ use tokio::time::MissedTickBehavior;
 use super::api::{self, Ingest, Refusal};
 use super::dev::stats_line;
 use super::machine::{
-    Effect, Facts, Input, Machine, MediaProblem, Now, Phase, SessionProblem, View, FIRST_CONNECTION,
+    Effect, Facts, Input, Machine, MediaProblem, Now, Phase, SessionProblem, View,
+    FIRST_CONNECTION, RENEW_BEFORE,
 };
 use super::pipeline::{Cancel, Pipeline, PipelineConfig, PipelineError, PipelineEvent};
 use crate::alvanista::config::{SCOPE_GAMELOG, SCOPE_LIVE};
@@ -588,7 +589,7 @@ impl Conductor {
             debug!(target: "live", "resposta de uma tentativa que já acabou descartada");
             return;
         }
-        note(&answer.input);
+        note(&answer.input, self.shared.now().utc);
         let budget = self.timing.end_budget;
         self.apply(answer.input, budget).await;
     }
@@ -901,16 +902,32 @@ async fn end_live(alva: &Alvanista, budget: Duration) {
 
 /// Registra a transmissão aberta no servidor, ou a falha de uma chamada, antes de a resposta ir
 /// para a máquina. Da resposta do `start` só saem os identificadores: a ingestão fica de fora.
-fn note(input: &Input) {
+/// `now` é a hora de parede local, para avisar quando a credencial de um plano sem limite já
+/// chega perto do fim por ela.
+fn note(input: &Input, now: DateTime<Utc>) {
     match input {
-        Input::StartAnswered(Ok(answer)) => info!(
-            target: "live",
-            "transmissão {} aberta no servidor (sessão {}, post {}, estado {:?})",
-            answer.live_id,
-            answer.session_id,
-            answer.post_id,
-            answer.state
-        ),
+        Input::StartAnswered(Ok(answer)) => {
+            info!(
+                target: "live",
+                "transmissão {} aberta no servidor (sessão {}, post {}, estado {:?})",
+                answer.live_id,
+                answer.session_id,
+                answer.post_id,
+                answer.state
+            );
+            let short = (answer.ingest.token_expires_at - now)
+                .to_std()
+                .map_or(true, |left| left < RENEW_BEFORE);
+            if answer.unlimited && short {
+                warn!(
+                    target: "live",
+                    "a credencial da transmissão sem limite chegou com menos de {} min de \
+                     validade pelo relógio local: o relógio do computador pode estar errado, ou \
+                     o servidor não estendeu a credencial",
+                    RENEW_BEFORE.as_secs() / 60
+                );
+            }
+        }
         Input::Allowance(Err(refusal)) => {
             debug!(target: "live", "allowance recusado: {refusal:?}")
         }
@@ -1228,7 +1245,7 @@ mod tests {
     /// O `start` de um plano com limite.
     fn start_limited() -> Value {
         json!({"live_id":"11111111-1111-1111-1111-111111111111","session_id":123,"post_id":"22222222-2222-2222-2222-222222222222","state":"pending",
-            "ingest":{"protocol":"whip","url":"https://node.test/caminho-secreto/whip","token":"SEGREDO-DE-TESTE-123","token_expires_at":"2026-12-06T18:04:00Z"},
+            "ingest":{"protocol":"whip","url":"https://node.test/caminho-secreto/whip","token":"SEGREDO-DE-TESTE-123","token_expires_at":"2026-12-06T17:04:00Z"},
             "max_seconds":180,
             "limits":{"enabled":true,"unlimited":false,"promo":false,"max_seconds":180,"daily_seconds_left":540,"daily_resets_at":"2026-12-07T03:00:00Z","budget_cents":300,"budget_used_cents":0,"budget_resets_at":"2027-01-01T00:00:00Z","paused":false},
             "recommended":{"resolution":"1280x720","video_bitrate_kbps":2500,"video_codec":"h264","audio_codec":"opus"},
