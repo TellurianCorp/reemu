@@ -360,6 +360,16 @@ struct ActiveVideoCapture {
     encoder_thread: Option<JoinHandle<Result<u64, String>>>,
 }
 
+/// A sessão de jogo como a transmissão ao vivo a vê (`GamelogState::live_session_facts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveSessionFacts {
+    pub in_game: bool,
+    pub catalog_game: bool,
+    pub auto_checkin: bool,
+    pub session_id: Option<i64>,
+    pub has_card: bool,
+}
+
 pub struct GamelogState {
     data_dir: PathBuf,
     ffmpeg_bin: Mutex<Option<PathBuf>>,
@@ -629,6 +639,21 @@ impl GamelogState {
 
     pub fn prefs_snapshot(&self) -> GamelogPrefsFile {
         self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// O que a transmissão ao vivo precisa saber da sessão de jogo, sem rede. Em jogo é a
+    /// sessão aberta por `on_game_launched` (e zerada no descarregar); do catálogo é a que tem
+    /// `game_id`; com cartão é a que já tem o post do check-in.
+    pub(crate) fn live_session_facts(&self) -> LiveSessionFacts {
+        let auto_checkin = self.prefs_snapshot().auto_session_checkin;
+        let s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+        LiveSessionFacts {
+            in_game: s.started_at.is_some(),
+            catalog_game: s.game_id.is_some(),
+            auto_checkin,
+            session_id: s.session_id,
+            has_card: s.post_id.is_some(),
+        }
     }
 
     pub fn runtime_dto(&self) -> GamelogRuntimeStateDto {
@@ -1131,6 +1156,14 @@ async fn sync_active_play_session<R: tauri::Runtime>(
     }
     emit_state(app);
     Ok(parsed.post_id)
+}
+
+/// A sincronização da sessão de jogo, sem conquistas, para a transmissão ao vivo: a mesma de
+/// sempre, inclusive a regra de não chamar o servidor com o check-in automático desligado.
+pub(crate) async fn sync_play_session_for_live<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Result<(), String> {
+    sync_active_play_session(app, Vec::new()).await.map(|_| ())
 }
 
 async fn attach_item_to_active_session<R: tauri::Runtime>(
@@ -3062,6 +3095,51 @@ pub async fn gamelog_upload_local_screenshots(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_session_facts_follow_the_session_and_the_preference() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gl = GamelogState::new(tmp.path().to_path_buf());
+        let nothing = gl.live_session_facts();
+        assert!(!nothing.in_game);
+        assert!(!nothing.catalog_game);
+        assert_eq!(nothing.session_id, None);
+        assert!(!nothing.has_card);
+
+        *gl.session.lock().unwrap() = ActivePlaySession {
+            rom_id: Some("rom_1".into()),
+            game_id: Some("11111111-2222-3333-4444-555555555555".into()),
+            session_id: Some(123),
+            checkin_id: Some("456".into()),
+            post_id: Some("22222222-2222-2222-2222-222222222222".into()),
+            started_at: Some(Instant::now()),
+            ..ActivePlaySession::default()
+        };
+        assert_eq!(
+            gl.live_session_facts(),
+            LiveSessionFacts {
+                in_game: true,
+                catalog_game: true,
+                auto_checkin: true,
+                session_id: Some(123),
+                has_card: true,
+            }
+        );
+
+        gl.prefs.lock().unwrap().auto_session_checkin = false;
+        assert!(!gl.live_session_facts().auto_checkin);
+
+        *gl.session.lock().unwrap() = ActivePlaySession {
+            rom_id: Some("rom_2".into()),
+            ra_game_id: 1234,
+            started_at: Some(Instant::now()),
+            ..ActivePlaySession::default()
+        };
+        let ra_only = gl.live_session_facts();
+        assert!(ra_only.in_game);
+        assert!(!ra_only.catalog_game);
+        assert!(!ra_only.has_card);
+    }
 
     #[test]
     fn play_session_sync_response_accepts_a_numeric_checkin_id() {

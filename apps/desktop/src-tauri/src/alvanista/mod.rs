@@ -119,7 +119,6 @@ pub struct Alvanista {
 
 /// Uma leitura do `/me`: a chave `live` (ausente vira `None`) e o instante.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // lido só por quem consulta a permissão, ainda por vir
 struct LiveReading {
     live: Option<client::LiveEntitlement>,
     read_at: std::time::Instant,
@@ -144,7 +143,6 @@ impl Alvanista {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = reading;
     }
 
-    #[allow(dead_code)] // quem consulta a permissão de transmitir vem na camada de sessão
     fn live_reading(&self) -> Option<LiveReading> {
         *self
             .live_reading
@@ -156,7 +154,6 @@ impl Alvanista {
     /// que `max_age`; senão relê o `/me` pelo mesmo caminho de `status`. Se a
     /// releitura falhar, vale a leitura anterior. `None` sem sessão, sem a
     /// chave `live` no `/me`, ou sem nenhuma leitura que tenha dado certo.
-    #[allow(dead_code)] // o consumidor vem na camada de sessão
     pub(crate) async fn live_entitlement(
         &self,
         max_age: Duration,
@@ -177,7 +174,6 @@ impl Alvanista {
     }
 
     /// A sessão guardada tem este escopo? Sem sessão, `false`.
-    #[allow(dead_code)] // o consumidor vem na camada de sessão
     pub(crate) async fn has_scope(&self, scope: &str) -> bool {
         if !self.has_session().await {
             return false;

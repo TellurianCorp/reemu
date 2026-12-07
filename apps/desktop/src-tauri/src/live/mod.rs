@@ -3,14 +3,14 @@
 //! A torneira é uma só porque o jogo é apresentado por dois caminhos (a bomba de
 //! vídeo e o `poll_frame`) e os dois precisam enxergar a mesma marca de placa de vídeo.
 
-// O consumidor vem na camada de sessão; até lá nada fora dos testes usa o cliente.
-#[allow(dead_code)]
 pub mod api;
 pub mod dev;
-// O consumidor vem na camada de sessão; até lá nada fora dos testes usa a máquina.
-#[allow(dead_code)]
 pub mod machine;
 pub mod pipeline;
+// Os comandos e o ciclo de vida do app que montam o condutor vêm a seguir; até lá nada fora dos
+// testes o chama.
+#[allow(dead_code)]
+pub mod session;
 pub mod whip;
 
 use std::sync::OnceLock;

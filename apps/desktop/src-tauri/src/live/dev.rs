@@ -226,7 +226,7 @@ async fn start(app: &tauri::AppHandle, url: &str, game: u64, swap_after: Option<
 }
 
 /// A linha de diagnóstico de cada `Stats`.
-fn stats_line(publish: &PublishStats, feed: &FeedStats) -> String {
+pub(crate) fn stats_line(publish: &PublishStats, feed: &FeedStats) -> String {
     format!(
         "transmissão: {} kbps; pacotes de vídeo {}, de som {}; quadros entregues {}, \
          repetidos {}, misturados {}, descartados {}; som: silêncio {} quadros, descartes {}; \
