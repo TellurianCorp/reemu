@@ -52,6 +52,16 @@ pub async fn on_game_unloaded(app: &tauri::AppHandle) {
     reset_local().await;
 }
 
+/// A conta mudou (conexão ou desconexão): relê os fatos da transmissão em segundo plano. Não
+/// espera, e não faz nada sem o serviço.
+pub fn notify_account_changed(app: &tauri::AppHandle) {
+    if let Some(service) = commands::service_of(app) {
+        tauri::async_runtime::spawn(async move {
+            service.refresh().await;
+        });
+    }
+}
+
 /// O app está fechando. Como `on_game_unloaded`, mas o `live/end` tem o orçamento curto de saída
 /// e o DELETE do recurso de mídia é esperado, porque depois disto o processo acaba. Quem chama
 /// põe um teto em volta.

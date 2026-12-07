@@ -976,6 +976,7 @@ pub async fn alvanista_connect(
     if res.is_ok() {
         crate::presence::notify_connected(&app);
         crate::realtime::notify_auth_changed(&app);
+        crate::live::notify_account_changed(&app);
         crate::catalog::trigger_in_background(&app, crate::catalog::PassScope::All);
         crate::radar::notify_connected(&app);
     }
@@ -997,6 +998,7 @@ pub async fn alvanista_cached_status(app: AppHandle) -> Result<AlvanistaStatus, 
 pub async fn alvanista_disconnect(app: AppHandle) -> Result<(), String> {
     let res = state_of(&app)?.disconnect().await;
     crate::realtime::notify_auth_changed(&app);
+    crate::live::notify_account_changed(&app);
     res
 }
 

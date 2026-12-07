@@ -4,13 +4,16 @@
 //! O serviço (`LiveService`) só existe quando o app abriu o banco, porque é o mesmo caso em que
 //! o `Alvanista` está no estado do Tauri. Sem ele, os comandos respondem a vista de
 //! "indisponível" e não fazem nada. Autorizar a transmissão não tem comando próprio: a interface
-//! usa `alvanista_connect` com as permissões `live` e `gamelog`, e o serviço refaz a leitura dos
-//! fatos quando o estado da conta muda.
+//! usa `alvanista_connect` com as permissões `live` e `gamelog`. Conexão e desconexão avisam o
+//! serviço direto (`notify_account_changed`), e a renovação do perfil feita quando o app abre
+//! chega pelo evento do Alvanista; nos dois casos o serviço refaz a leitura dos fatos.
 //!
 //! O DTO nunca leva endereço nenhum, nem o da página pública: a interface só sabe se pode abrir
 //! a página, e quem a abre é o Rust.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc};
+#[cfg(test)]
+use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
@@ -211,6 +214,86 @@ pub(crate) fn holds_background_workload(phase: &Phase) -> bool {
     }
 }
 
+enum Request {
+    Hold(bool),
+    /// Só nos testes: avisa quando todo pedido anterior foi atendido.
+    #[cfg(test)]
+    Settle(mpsc::Sender<()>),
+}
+
+/// Quem segura o trabalho de fundo enquanto a transmissão está no ar.
+///
+/// Pedir ou soltar o guarda chama o observador do `BackgroundRuntime`, e o observador pode mexer
+/// no menu da bandeja, o que espera a thread principal. Na saída do app a thread principal espera
+/// o condutor da transmissão, então o condutor nunca pode fazer isso ele mesmo. O guarda vive numa
+/// thread própria do sistema (uma tarefa do runtime também ficaria parada), que atende os pedidos
+/// na ordem; quem pede só os põe na fila e volta.
+pub(crate) struct WorkloadKeeper {
+    requests: Option<mpsc::Sender<Request>>,
+}
+
+impl WorkloadKeeper {
+    pub(crate) fn new(runtime: impl Fn() -> Option<BackgroundRuntime> + Send + 'static) -> Self {
+        let (requests, inbox) = mpsc::channel::<Request>();
+        let spawned = std::thread::Builder::new()
+            .name("live-workload".to_owned())
+            .spawn(move || {
+                let mut guard: Option<WorkloadGuard> = None;
+                while let Ok(request) = inbox.recv() {
+                    match request {
+                        Request::Hold(true) => {
+                            if guard.is_none() {
+                                if let Some(bg) = runtime() {
+                                    let caps =
+                                        ResourceCaps::NETWORK_IO.union(ResourceCaps::VIDEO_SURFACE);
+                                    guard = Some(bg.acquire(WorkloadSpec::new(
+                                        "live",
+                                        "Transmissão ao vivo",
+                                        caps,
+                                    )));
+                                }
+                            }
+                        }
+                        Request::Hold(false) => guard = None,
+                        #[cfg(test)]
+                        Request::Settle(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => Self {
+                requests: Some(requests),
+            },
+            Err(e) => {
+                log::warn!(target: "live", "a thread do trabalho de fundo não nasceu: {e}");
+                Self { requests: None }
+            }
+        }
+    }
+
+    /// Pede que o trabalho de fundo fique seguro (`true`) ou solto (`false`). Não espera.
+    pub(crate) fn hold(&self, hold: bool) {
+        let Some(requests) = &self.requests else {
+            return;
+        };
+        if requests.send(Request::Hold(hold)).is_err() {
+            log::warn!(target: "live", "o trabalho de fundo da transmissão ficou sem dono");
+        }
+    }
+
+    #[cfg(test)]
+    fn settle(&self) {
+        let (done, back) = mpsc::channel();
+        if let Some(requests) = &self.requests {
+            if requests.send(Request::Settle(done)).is_ok() {
+                let _ = back.recv_timeout(Duration::from_secs(5));
+            }
+        }
+    }
+}
+
 pub(crate) fn service_of(app: &AppHandle) -> Option<Arc<LiveService>> {
     app.try_state::<Arc<LiveService>>()
         .map(|s| Arc::clone(s.inner()))
@@ -219,28 +302,18 @@ pub(crate) fn service_of(app: &AppHandle) -> Option<Arc<LiveService>> {
 /// Monta o serviço da transmissão e o põe no estado do app. Só se chama onde o `Alvanista` já
 /// está no estado: o serviço o alcança por ele.
 pub(crate) fn install(app: &AppHandle) {
-    let guard: Arc<Mutex<Option<WorkloadGuard>>> = Arc::new(Mutex::new(None));
+    let for_runtime = app.clone();
+    let keeper = WorkloadKeeper::new(move || {
+        for_runtime
+            .try_state::<BackgroundRuntime>()
+            .map(|bg| bg.inner().clone())
+    });
     let for_change = app.clone();
-    // Roda dentro do laço do condutor: não espera, não chama o serviço de volta e não entra em
-    // pânico (um pânico aqui mataria o laço em silêncio).
+    // Roda dentro do laço do condutor: não espera, não chama o serviço de volta, não toca o
+    // `BackgroundRuntime` (o observador dele pode esperar a thread principal, que na saída do app
+    // espera este laço) e não entra em pânico (um pânico aqui mataria o laço em silêncio).
     let on_change: Arc<dyn Fn(View) + Send + Sync> = Arc::new(move |view: View| {
-        {
-            let mut slot = guard.lock().unwrap_or_else(|p| p.into_inner());
-            if holds_background_workload(&view.phase) {
-                if slot.is_none() {
-                    if let Some(bg) = for_change.try_state::<BackgroundRuntime>() {
-                        let caps = ResourceCaps::NETWORK_IO.union(ResourceCaps::VIDEO_SURFACE);
-                        *slot = Some(bg.acquire(WorkloadSpec::new(
-                            "live",
-                            "Transmissão ao vivo",
-                            caps,
-                        )));
-                    }
-                }
-            } else {
-                *slot = None;
-            }
-        }
+        keeper.hold(holds_background_workload(&view.phase));
         if let Err(e) = for_change.emit(LIVE_STATE_EVENT, dto_from(&view)) {
             log::warn!(target: "live", "não avisou a interface da mudança: {e}");
         }
@@ -254,8 +327,9 @@ pub(crate) fn install(app: &AppHandle) {
     );
     app.manage(service);
 
-    // Quando a conta muda (conexão, renovação, desconexão), refaz a leitura dos fatos. Reler os
-    // fatos não emite este evento, então não há laço.
+    // A renovação do perfil feita quando o app abre emite este evento: refaz a leitura dos fatos.
+    // Conexão e desconexão não o emitem; chegam por `notify_account_changed`. Reler os fatos não
+    // emite este evento, então não há laço.
     let for_account = app.clone();
     app.listen(alvanista::STATUS_EVENT, move |_| {
         let app = for_account.clone();
@@ -316,6 +390,9 @@ pub async fn live_open_page(app: AppHandle) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::Value;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Instant;
 
     fn view(phase: Phase) -> View {
         View {
@@ -464,6 +541,138 @@ mod tests {
             assert!(dto.resets_at.is_none());
         }
         assert!(dto_from(&view(Phase::Live)).resets_at.is_none());
+    }
+
+    /// Uma porta que o observador do `BackgroundRuntime` atravessa, ou fica parado nela.
+    #[derive(Clone)]
+    struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Gate {
+        fn new(open: bool) -> Self {
+            Self(Arc::new((Mutex::new(open), Condvar::new())))
+        }
+        fn set(&self, open: bool) {
+            *self.0 .0.lock().unwrap() = open;
+            self.0 .1.notify_all();
+        }
+        /// Espera a porta abrir, com teto, para um teste que falha não ficar parado.
+        fn pass(&self) {
+            let open = self.0 .0.lock().unwrap();
+            let _ = self
+                .0
+                 .1
+                .wait_timeout_while(open, Duration::from_secs(10), |open| !*open)
+                .unwrap();
+        }
+    }
+
+    fn wait_for(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let until = Instant::now() + limit;
+        while Instant::now() < until {
+            if condition() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        condition()
+    }
+
+    fn live_workloads(runtime: &BackgroundRuntime) -> usize {
+        runtime
+            .status()
+            .workloads
+            .iter()
+            .filter(|w| w.kind == "live")
+            .count()
+    }
+
+    /// Um `BackgroundRuntime` de verdade cujo observador conta as chamadas e passa pela porta.
+    fn observed(gate: &Gate) -> (BackgroundRuntime, Arc<AtomicUsize>, Arc<WorkloadKeeper>) {
+        let runtime = BackgroundRuntime::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (g, c) = (gate.clone(), Arc::clone(&calls));
+        runtime.set_observer(Arc::new(move |_| {
+            c.fetch_add(1, Ordering::SeqCst);
+            g.pass();
+        }));
+        let handle = runtime.clone();
+        let keeper = Arc::new(WorkloadKeeper::new(move || Some(handle.clone())));
+        (runtime, calls, keeper)
+    }
+
+    /// Pede em outra thread e diz se o pedido voltou enquanto o observador estava parado.
+    fn request_while_parked(
+        keeper: &Arc<WorkloadKeeper>,
+        hold: bool,
+        calls: &Arc<AtomicUsize>,
+        entered: usize,
+        gate: &Gate,
+    ) -> bool {
+        let returned = Arc::new(AtomicBool::new(false));
+        let (k, r) = (Arc::clone(keeper), Arc::clone(&returned));
+        let asker = std::thread::spawn(move || {
+            k.hold(hold);
+            r.store(true, Ordering::SeqCst);
+        });
+        let parked = wait_for(Duration::from_secs(5), || {
+            calls.load(Ordering::SeqCst) >= entered
+        });
+        let came_back = wait_for(Duration::from_secs(2), || returned.load(Ordering::SeqCst));
+        gate.set(true);
+        asker.join().unwrap();
+        assert!(parked, "o observador devia ter sido chamado");
+        came_back
+    }
+
+    #[test]
+    fn asking_for_the_background_workload_never_waits_for_the_observer() {
+        let gate = Gate::new(false);
+        let (runtime, calls, keeper) = observed(&gate);
+        let came_back = request_while_parked(&keeper, true, &calls, 1, &gate);
+        assert!(came_back, "o pedido esperou o observador");
+        assert!(wait_for(Duration::from_secs(5), || live_workloads(
+            &runtime
+        ) == 1));
+    }
+
+    #[test]
+    fn releasing_the_background_workload_never_waits_for_the_observer() {
+        let gate = Gate::new(true);
+        let (runtime, calls, keeper) = observed(&gate);
+        keeper.hold(true);
+        assert!(wait_for(Duration::from_secs(5), || live_workloads(
+            &runtime
+        ) == 1));
+        assert!(wait_for(Duration::from_secs(5), || calls
+            .load(Ordering::SeqCst)
+            == 1));
+        gate.set(false);
+        let came_back = request_while_parked(&keeper, false, &calls, 2, &gate);
+        assert!(came_back, "a soltura esperou o observador");
+        assert!(wait_for(Duration::from_secs(5), || live_workloads(
+            &runtime
+        ) == 0));
+    }
+
+    #[test]
+    fn the_background_workload_follows_the_last_request() {
+        let gate = Gate::new(true);
+        let (runtime, calls, keeper) = observed(&gate);
+        for hold in [true, false, true, true] {
+            keeper.hold(hold);
+        }
+        keeper.settle();
+        assert!(wait_for(Duration::from_secs(5), || {
+            calls.load(Ordering::SeqCst) == 3 && live_workloads(&runtime) == 1
+        }));
+        keeper.hold(true);
+        keeper.settle();
+        assert_eq!(live_workloads(&runtime), 1, "um guarda só");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "o segundo pedido não adquire"
+        );
     }
 
     #[test]
