@@ -568,6 +568,247 @@ Infra:
 
 ## Notas de progresso
 
+- **2026-12-07 — Transmissão ao vivo pelo Alvanista: endurecimento antes da
+  sessão (PR 2b)**. Entre o PR 2 e o PR 3: o que o PR 2 deixou para a camada
+  de sessão e que não depende dela, e a troca do publicador sem reiniciar o
+  codificador. Nada disto é alcançável por um usuário: só pelo gatilho de
+  desenvolvimento, em build de depuração (`cfg!(debug_assertions)`), com
+  `REEMU_LIVE_DEV_WHIP_URL` (o recurso WHIP para onde transmitir) e
+  `REEMU_LIVE_DEV_SWAP_AFTER_SECS` (quantos segundos depois do primeiro
+  `Connected` a transmissão troca o publicador, uma vez, para o mesmo
+  endereço). Em build de lançamento as duas são ignoradas.
+  - O que faz e o que não faz:
+    - O publicador carimba cada pacote pelo tempo de mídia: a origem (o tempo
+      zero do alimentador, o instante em que o FFmpeg abriu as duas entradas)
+      mais os ticks do relógio RTP da trilha divididos pela taxa dela, nunca
+      depois de agora. Os pacotes que ficam com a hora de chegada (sem origem,
+      ou com o teto de agora aplicado) são contados
+      (`PublishStats::arrival_stamped`), e a linha de estatísticas mostra o
+      número ("carimbados pela chegada").
+    - Uma saída do codificador por trilha: o FFmpeg manda a imagem e o som por
+      duas saídas RTP, no lugar de uma saída `tee` com um multiplexador só para
+      as duas. A imagem deixou de esperar o som e sai um quadro por vez.
+    - O som segue a taxa que o jogo entrega quando ela foge da declarada. Ele
+      conta o que o jogo entregou em janelas de 100 blocos (2 s); depois de
+      três janelas seguidas, do mesmo lado, a mais de 1,5% da taxa nominal, a
+      nominal passa a ser a média delas. Uma janela em que a contagem entregue
+      ficou parada três blocos seguidos (pausa, estado carregado, escritor
+      atrasado) não vale e zera a sequência; uma média a mais de 25% da taxa
+      declarada (avanço rápido, câmera lenta) é ignorada e zera a sequência. A
+      nominal começa na declarada e volta a ela quando a declarada muda. O
+      ajuste fino pelo nível do anel, de até 1%, continua por cima.
+    - A partida pode ser cancelada (`Cancel`) em qualquer passo e volta
+      `Cancelled`; o gatilho de desenvolvimento não cancela partidas. A
+      resolução do nome do servidor tem prazo de 5 s. O prazo da primeira
+      conexão é informado por quem chama e cumprido pela `Pipeline`: vencido
+      sem `Connected`, a transmissão termina sozinha com `NeverConnected`. O
+      gatilho de desenvolvimento passa 15 s; a espera de 10 s depois de um
+      `Disconnected` continua dele.
+    - O recurso WHIP é apagado quando a sessão que o guarda é solta, em
+      qualquer saída depois de o servidor dar o recurso, inclusive quando a
+      `Pipeline` é solta sem `stop` (os dois casos em que ele fica no servidor
+      estão nos limites abaixo). `stop_detached` faz a parada local sem
+      esperar o DELETE, que segue sozinho; o gatilho de desenvolvimento a usa
+      ao descarregar o jogo e ao sair do app.
+    - O publicador pode ser trocado com o codificador rodando
+      (`Pipeline::swap_publisher`): o FFmpeg, o alimentador e as portas locais
+      ficam, a mídia passa para a sessão nova e o recurso antigo é apagado. A
+      passagem de um publicador ao outro tem teto de 15 s. O fechamento do
+      publicador antigo durante a troca espera o resultado dela: do POST da
+      oferta nova até a troca acabar, um `Failed(Closed)` do publicador em uso
+      fica guardado; a troca aceita o descarta, e uma troca que acaba sem ser
+      aceita faz dele o fim, `Publish(Closed)`. Sem essa regra, num servidor
+      que fecha a sessão anterior quando a oferta nova chega (o servidor de
+      teste local faz isso), o fechamento podia chegar à thread dona antes do
+      comando da troca e encerrar a transmissão; a troca ganhava essa corrida
+      por margem, e nada no código a garantia.
+    - O cliente WHIP fica atrás de um tipo (`WhipClient`), o único jeito de
+      fazer o POST e o DELETE: prazo de 10 s por pedido, sem seguir
+      redirecionamento e sem cliente reserva se a construção falhar.
+    - A conferência dos codecs do FFmpeg tem prazo de 5 s: o FFmpeg que não
+      responde é morto e a conferência falha. O resultado certo fica guardado
+      por caminho e data de modificação do executável; um erro não fica.
+    - Não faz: sessão com o Alvanista, reconexão, renovação, interface,
+      comando ou evento para a interface.
+  - Como foi validado: nesta máquina de desenvolvimento (Windows), contra o
+    servidor de teste local, com quem assiste num Chrome sem cabeça. O
+    instrumento de medida fica fora do repositório. Nada falou com o servidor
+    de produção.
+    - Ritmo da imagem na porta local, 60 s, uma saída por trilha:
+
+      | Medida | Resultado |
+      |---|---|
+      | Intervalos entre quadros | 1739; 99,2% dentro de 23 a 43 ms (o alvo era 90% ou mais) |
+      | Intervalo: mediana, p5, p95 | 33,3 ms, 31,8 ms, 35,1 ms |
+      | Intervalo: mínimo, máximo | 13,8 ms, 48,7 ms |
+      | Grupos | um quadro por grupo, 30,0 grupos por segundo, nenhum intervalo de 60 ms ou mais |
+      | Som | ainda em grupos: mediana de 4 blocos por grupo (80 ms), no máximo 5 (100 ms); espaço entre grupos com mediana 80,2 ms, p95 100,3 ms, máximo 114,1 ms |
+
+      Antes (uma saída para as duas trilhas) a imagem chegava nos mesmos grupos
+      do som.
+    - Distância entre imagem e som (positivo quer dizer o bipe depois do
+      clarão): cinco transmissões de 145 s, quem assiste entra cerca de 2 s
+      depois do início, 10 s descartados, 110 pares cada.
+
+      | Transmissão | Mediana | p95 menos p5, medida inteira | p95 menos p5, a partir de 30 s |
+      |---|---|---|---|
+      | 1 | +30 ms | 86 ms | 46 ms |
+      | 2 | -4 ms | 72 ms | 43 ms |
+      | 3 | +17 ms | 32 ms | 32 ms |
+      | 4 | +19 ms | 68 ms | 30 ms |
+      | 5 | +20 ms | 71 ms | 33 ms |
+
+      - As cinco: 1280x720, 30,0 quadros por segundo, 0 pacotes perdidos, 0
+        congelamentos, 0 ocultações de som; no publicador, faltando 0, envios
+        recusados 0, carimbados pela chegada 0 (o carimbo pelo tempo de mídia
+        está em uso).
+      - O alvo do espalhamento (p95 menos p5) era 40 ms ou menos e não foi
+        atingido em quatro das cinco. A diferença vem do acerto do próprio
+        sincronizador de quem assiste logo depois de entrar, que dura de 17 a
+        30 s; a partir de 30 s o espalhamento é o da última coluna.
+      - Maior mediana menos a menor: 34 ms. O alvo era 30 ou menos e não foi
+        atingido por 4 ms. Cada transmissão tem uma fase fixa de 0 a 33 ms
+        entre o clarão e o quadro de 30 por segundo que o carrega, então 34 ms
+        entre sessões está no limite do que o instrumento distingue.
+      - Nenhuma mediana passou de 100 ms e nenhuma sessão andou em degraus. O
+        atraso fixo da imagem continua em um quadro: as cinco medianas não
+        estão deslocadas mais de 20 ms para o mesmo lado.
+    - Quem entra tarde (uma transmissão, entrada 60 s depois do início, medido
+      desde o primeiro segundo, 79 pares): primeiros pares +113, +126, +119,
+      +105, +81, +90, +91, +88, +62, +57 ms, em +33 ms a partir do segundo 17.
+      Quatro pares acima de 100 ms, todos nos primeiros 4 s depois da entrada.
+      O acerto pertence a quem assiste no momento em que entra, não ao início
+      da transmissão. Nessa sessão o espalhamento a partir de 30 s ainda foi de
+      68 ms.
+    - Sessão de 30 minutos (1810 pares):
+
+      | Medida | Resultado |
+      |---|---|
+      | Mediana dos minutos 2 a 6 | +20 ms |
+      | Mediana dos últimos 5 minutos | +12 ms |
+      | Diferença | 8 ms (o alvo era 20 ou menos) |
+      | A partir de 30 s | mediana +17 ms, p5 -15 ms, p95 +22 ms, mínimo -35 ms, máximo +28 ms |
+      | Medianas por janela de 60 s | entre 8 e 20 ms; maior passo entre janelas vizinhas, 9 ms |
+      | Publicador | faltando 0, envios recusados 0, carimbados pela chegada 0 |
+      | Quem assiste | 0 perdidos, 0 congelamentos |
+
+      Um dente de serra lento de cerca de 10 ms, abaixo de um quadro de imagem.
+    - Som que segue a taxa de entrada medida:
+
+      | Jogo | Resultado |
+      |---|---|
+      | NES europeu (50 quadros por segundo), 70 s | todos os contadores em zero (só os 2880 quadros de silêncio do início) |
+      | NES, seis pausas seguidas | o silêncio inserido cresce de 2880 para 380 985 quadros só enquanto o jogo está pausado; descartes 0 |
+      | GameCube com o core Dolphin (jogo europeu) | 52 048 quadros de som descartados nos primeiros 10 s, depois o contador fica parado por 80 s; quadros de imagem repetidos 21 e depois 40; carimbados pela chegada 0 |
+
+      Antes desta parte, o mesmo core descartava cerca de 9040 quadros de som
+      por segundo, de forma contínua. A adoção da taxa medida acontece em cerca
+      de 6 s.
+    - Prazos da partida: resolução do nome, 5 s; conferência dos codecs, 5 s,
+      com o resultado guardado por caminho e data de modificação do
+      executável; primeira conexão, o limite que quem chama informa, e, vencido
+      ele, a transmissão termina sozinha com `NeverConnected`. A thread dona
+      acorda a cada 50 ms.
+    - Troca do publicador sem reiniciar o codificador: app de verdade, jogo de
+      NES, gatilho de desenvolvimento com as duas variáveis. Medida uma vez, no
+      servidor de teste local, com o código de antes da regra do fechamento
+      guardado; essa regra só tem teste puro (nenhum servidor falso fecha a
+      sessão antiga).
+
+      | Medida | Resultado |
+      |---|---|
+      | Processo do FFmpeg | o mesmo antes e depois da troca (o mesmo identificador de processo) |
+      | Tempo | troca pedida num segundo, reconectado no segundo seguinte |
+      | Caminho no servidor de teste local | pronto o tempo todo |
+      | Publicador | faltando 0, envios recusados 0, carimbados pela chegada 0 |
+      | Pacotes locais descartados | 96 no início e 81 no segundo da troca |
+      | Quem já assistia | os pacotes param, "disconnected" 7 s depois, "failed" 17 s depois |
+      | Quem entra 20 s depois da troca | 30 quadros por segundo, 0 perdidos |
+
+      O número de descartados no início varia por execução (0, 37 e 96
+      vistos); a ordem dos passos da partida não mudou. O servidor de teste
+      local não leva quem assiste para o publicador novo: é preciso sessão
+      nova. Os contadores do publicador recomeçam do zero depois de uma troca.
+      O teto da passagem de um publicador ao outro é de 15 s.
+    - App de verdade, jogo de NES americano, 74 s no ar:
+      - Linha de estatística a cada 10 s: descartados 0, faltando 0, envios
+        recusados 0, carimbados pela chegada 0, repetidos 0, descartes de som
+        0, só 80 ms de silêncio no início, de 0,9 a 2,5 Mbps.
+      - Quem assiste (50 s): 1280x720, 30,0 quadros por segundo, 0 perdidos, 0
+        congelamentos, 0 ocultações.
+      - Ao descarregar o jogo: a transmissão encerra com o motivo certo, o
+        publicador termina com 0 faltando, o processo do FFmpeg some e o
+        caminho some do servidor de teste local. Nenhum endereço, caminho ou
+        linha de SDP nos arquivos de registro.
+    - Testes automáticos: no commit da última tarefa desta parte,
+      `cargo test --workspace` com 1367 passando, 0 falhando e 49 ignorados
+      (60 binários de teste). A regra do fechamento guardado veio depois, com
+      cinco testes puros (sem thread, soquete nem espera).
+  - Achado à parte, relatado e não corrigido: um jogo europeu de GameCube roda
+    20% rápido com o core Dolphin, imagem e som, também nos alto-falantes. O
+    core declara 50 quadros por segundo, pede em tempo de execução 59,94, e o
+    próprio registro dele diz em seguida que a taxa alvo voltou a 50 ("Target
+    refresh rate changed: 59.9401 Hz -> 50.0000 Hz"); o lado do app fica em
+    59,94. A transmissão segue o som que o jogo entrega; a causa não foi
+    procurada nesta parte.
+  - Limites conhecidos:
+    - Um jogo europeu de GameCube roda 20% rápido com o core Dolphin (acima);
+      relatado, não corrigido.
+    - O estimador do caminho dos alto-falantes continua limitado a 12%.
+    - Quem entra numa transmissão leva de 17 a 30 s para acertar imagem e som,
+      com pares isolados até cerca de +126 ms nesse período.
+    - Faixa morta de taxa entre 1% e 1,5%: uma diferença de taxa nessa faixa
+      não é corrigida por inteiro (o ajuste fino corrige até 1%; a adoção da
+      taxa medida começa acima de 1,5%).
+    - Uma janela de medida que não vale zera a sequência em vez de ser
+      pulada: uma fonte fora da taxa com um engasgo de 60 a 80 ms a cada 6 s
+      ou menos não é seguida, e se comporta como antes desta parte.
+    - A taxa medida só é esquecida quando a taxa declarada muda: um core que
+      muda o ritmo em tempo de execução sem mudar a taxa de amostragem fica
+      pelo menos 6 s com descartes ou falta de som até três janelas medirem de
+      novo.
+    - Um cancelamento durante o POST não consegue remover um recurso que o
+      servidor já criou.
+    - Um 201 cuja resposta é recusada (corpo inválido) deixa o recurso no
+      servidor: nenhum DELETE sai.
+    - Uma partida cancelada depois do 201 espera o DELETE (até 10 s) antes de
+      devolver o cancelamento.
+    - O prazo da resolução de nome abandona a espera, mas não a chamada
+      bloqueante do resolvedor.
+    - A primeira partida pode levar cerca de 16 s no pior caso (5 s da
+      conferência dos codecs, 1 s de folga e 10 s da subida do codificador); a
+      conferência fica guardada depois do primeiro sucesso.
+    - Os contadores do publicador recomeçam do zero depois de uma troca.
+    - Num servidor que fecha a sessão anterior quando chega a oferta nova (o
+      servidor de teste local faz isso), uma troca que falha ou é largada
+      depois do POST aceito termina a transmissão com `Publish(Closed)`: o
+      publicador antigo já foi fechado pelo servidor.
+    - Não há proteção para o caso de o recurso antigo e o novo terem a mesma
+      URL: num servidor que desse uma URL por caminho, o DELETE da sessão
+      antiga apagaria a nova. O servidor de teste local dá URLs distintas.
+    - Os pacotes locais descartados no início variam por execução.
+    - No servidor de teste local, quem já assistia congela numa troca de
+      publicador e precisa de sessão nova.
+    - O gatilho de desenvolvimento segura a própria trava durante a troca:
+      fechar o aplicativo no meio de uma troca pode congelar por até cerca de
+      32 s. Só em build de depuração, com `REEMU_LIVE_DEV_SWAP_AFTER_SECS`
+      ligada.
+  - Não verificado:
+    - Fechar o aplicativo com uma transmissão no ar (nas medidas o jogo foi
+      descarregado antes).
+    - O que o servidor de produção faz numa troca de publicador: se fecha a
+      sessão anterior quando chega a oferta nova, se mantém quem assiste, se
+      dá URLs de recurso distintas por sessão.
+    - O atraso de partida do codificador Opus como deslocamento fixo entre as
+      trilhas.
+    - A recusa de jogo desenhado pela placa de vídeo numa máquina de uma placa
+      de vídeo só.
+    - Linux fora do CI.
+    - O ritmo real com que o som do jogo entra no anel.
+    - As duas medidas de distância entre imagem e som contra um servidor de
+      produção.
+    - O fechamento guardado durante uma troca contra um servidor: só tem teste
+      puro, e a troca medida no servidor de teste local rodou antes dele.
 - **2026-12-05 — Transmissão ao vivo pelo Alvanista: captura e alimentador
   (`live-feed`)**. Segundo de quatro PRs. A crate nova leva a imagem e o som
   do jogo até um processo FFmpeg, que devolve RTP às portas da crate
@@ -617,8 +858,8 @@ Infra:
       depuração (`cfg!(debug_assertions)`), um vigia começa a transmitir o jogo
       que estiver rodando, 2 s depois de ele sair de `Idle`. Em build de
       lançamento a variável é ignorada. As duas esperas da conexão são dele: 15 s
-      até o primeiro `Connected` e 10 s depois de um `Disconnected`. Uma tentativa
-      por jogo.
+      até o primeiro `Connected` e 10 s depois de um `Disconnected`. (fechado em
+      2026-12-07; ver a entrada dessa data) Uma tentativa por jogo.
     - Uma linha de estatísticas a cada 10 s no log, sem endereço.
     - O publicador conta os datagramas que o sistema recusa enviar com a
       sessão conectada (`PublishStats::send_failures`), e a linha de
@@ -777,7 +1018,8 @@ Infra:
       ao vivo corrige no máximo 1%. Um core de GameCube daqui declara 50 quadros
       por segundo e 48000 Hz e entrega 60 quadros e cerca de 57500 quadros de som
       por segundo: cerca de 9050 quadros de som por segundo são descartados
-      (19%), de forma contínua; a imagem fica certa. O caminho do alto-falante
+      (19%), de forma contínua; a imagem fica certa. (fechado em 2026-12-07; ver
+      a entrada dessa data) O caminho do alto-falante
       do app (`audio-desktop`) estima a taxa real de entrada, mas limita a
       estimativa a 12% acima ou abaixo da declarada, e este caso é de 19,8%, a
       razão 60/50: o core declara 50 quadros por segundo e roda a 60. Seguir o
@@ -786,7 +1028,8 @@ Infra:
       que declara 50 roda a 60 (também no caminho do alto-falante), e então
       fazer a entrada ao vivo seguir o que os alto-falantes tocam, com teste a
       mais e a menos 20%.
-    - A imagem sai do codificador em grupos de dois ou três quadros. Medido
+    - A imagem sai do codificador em grupos de dois ou três quadros. (fechado
+      em 2026-12-07; ver a entrada dessa data) Medido
       com uma ferramenta fora do repositório, os mesmos argumentos do FFmpeg,
       loopback, 12 s no teto de 2500 kbps:
 
@@ -829,12 +1072,14 @@ Infra:
       encontrou um quadro de textura de verdade (ver "Não verificado").
     - O nível do som leva de 5 a 15 s para assentar depois do início quando o
       core roda 0,8% lento.
-    - A conferência dos dois codificadores no FFmpeg não tem prazo.
+    - A conferência dos dois codificadores no FFmpeg não tem prazo. (fechado em
+      2026-12-07; ver a entrada dessa data)
     - O servidor de teste pede um quadro-chave a cada 2 s e nada reage a isso; o
       codificador já faz um por segundo.
     - Descarregar o jogo ou sair pode esperar até cerca de 10 s pelo DELETE do
       WHIP quando o servidor não responde (só com o gatilho de desenvolvimento).
       O gatilho de desenvolvimento segura a própria trava durante essa espera.
+      (fechado em 2026-12-07; ver a entrada dessa data)
       E um jogo descarregado enquanto uma partida ainda está em curso deixa
       essa partida ligada até ela voltar, então os primeiros quadros do jogo
       seguinte vão para uma transmissão começada para o anterior (só com o
@@ -851,7 +1096,7 @@ Infra:
       causa não está provada; a primeira suspeita é que o publicador marca cada
       pacote com a hora em que ele chega, enquanto o codificador entrega em
       grupos. Medir de novo, em várias sessões, depois que o codificador tiver
-      uma saída por trilha.
+      uma saída por trilha. (fechado em 2026-12-07; ver a entrada dessa data)
     - O som entra e sai do silêncio em degraus secos: um estalo é possível no
       início e a cada vez que o anel de som esvazia.
     - "pacotes locais descartados" nunca é 0: o codificador roda antes da
@@ -860,7 +1105,7 @@ Infra:
       cresce depois da conexão.
     - `Pipeline::start` resolve o nome do servidor sem prazo, e quem chama e
       desiste entre o POST aceito e o início da thread dona perde o DELETE
-      (nada faz isso hoje).
+      (nada faz isso hoje). (fechado em 2026-12-07; ver a entrada dessa data)
   - Não verificado:
     - Jogo desenhado pela placa de vídeo sendo recusado: a recusa nunca
       encontrou um quadro de textura de verdade. Nesta máquina todo core roda no
@@ -879,6 +1124,7 @@ Infra:
     - A distância entre imagem e som depois de qualquer mudança nas saídas do
       codificador, e em sessões de quem assiste mais longas que as medidas: uma
       de 30 minutos ou mais (na de 270 s a distância ainda escorregava no fim).
+      (fechado em 2026-12-07; ver a entrada dessa data)
     - Qualquer coisa contra um servidor de produção, um roteador doméstico,
       Linux ou macOS fora do CI.
 - **2026-12-05 — Transmissão ao vivo pelo Alvanista: crate `live-publish`
