@@ -133,10 +133,11 @@ impl Publisher {
     /// Liga `session` (com a resposta já aceita) ao soquete de rede e a `intake`: as duas
     /// threads começam e, por último, a mídia do `intake` passa a vir para esta publicação.
     fn launch(
-        session: Session,
+        mut session: Session,
         socket: UdpSocket,
         intake: &RtpIntake,
     ) -> Result<Publisher, PublishError> {
+        session.use_media_origin(intake.media_origin());
         let socket = Arc::new(socket);
         let payload_types = (session.video_pt(), session.audio_pt());
 
@@ -336,8 +337,8 @@ impl Driver {
                 .clamp(MIN_WAIT, MAX_WAIT);
             match self.inbox.recv_timeout(wait) {
                 Ok(Msg::Net(from, data)) => self.session.handle_net(Instant::now(), from, &data),
-                Ok(Msg::Rtp(track, packet)) => {
-                    self.session.push_rtp(Instant::now(), track, &packet)
+                Ok(Msg::Rtp(track, packet, ticks)) => {
+                    self.session.push_rtp(Instant::now(), track, &packet, ticks)
                 }
                 Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
                     self.close();

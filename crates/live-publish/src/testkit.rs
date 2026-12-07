@@ -461,7 +461,8 @@ impl Link {
 
     /// Entrega um pacote do codificador à sessão, na hora do último passo.
     pub(crate) fn push(&mut self, track: Track, packet: &[u8]) {
-        self.session.push_rtp(self.now, track, packet);
+        // Sem origem a hora é a da chegada, então os ticks não pesam.
+        self.session.push_rtp(self.now, track, packet, 0);
     }
 
     /// Quantas vezes a sessão emitiu `event`.

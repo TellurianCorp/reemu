@@ -16,6 +16,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use str0m::change::{SdpAnswer, SdpPendingOffer};
@@ -25,6 +26,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::rtp::RtpWrite;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
+use crate::clock::{media_wallclock, AUDIO_CLOCK_RATE, VIDEO_CLOCK_RATE};
 use crate::negotiate::{pick_h264, H264Answered};
 use crate::rtp::{parse_rtp, SeqExtender, MAX_RTP_PACKET};
 use crate::{FailReason, PublishError, PublishStats, PublisherEvent, Track};
@@ -74,6 +76,9 @@ pub(crate) struct Session {
     audio_seq: SeqExtender,
     video_source: SourceLock,
     audio_source: SourceLock,
+    /// A hora de relógio do tempo de mídia zero, a mesma das duas trilhas. Vazia até alguém
+    /// defini-la: então cada pacote leva a hora da chegada.
+    media_origin: Arc<OnceLock<Instant>>,
     /// Saída do `Rtc` já esgotada e ainda não entregue por `poll`.
     out: VecDeque<Step>,
     /// O último `Output::Timeout` do `Rtc`.
@@ -130,6 +135,7 @@ impl Session {
             audio_seq: SeqExtender::default(),
             video_source: SourceLock::default(),
             audio_source: SourceLock::default(),
+            media_origin: Arc::new(OnceLock::new()),
             out: VecDeque::new(),
             wake_at: now,
             connected: false,
@@ -231,12 +237,28 @@ impl Session {
         self.drain();
     }
 
-    /// Pacote RTP vindo do encoder local.
+    /// Passa a ler a origem do tempo de mídia de `origin`, a do `RtpIntake` que alimenta a sessão.
+    pub(crate) fn use_media_origin(&mut self, origin: Arc<OnceLock<Instant>>) {
+        self.media_origin = origin;
+    }
+
+    /// A hora de relógio que o pacote da trilha `track`, com `ticks` ticks de mídia desde o
+    /// primeiro dela, leva ao `str0m`: pelo tempo de mídia quando há origem, senão `now`.
+    pub(crate) fn wallclock_for(&self, track: Track, ticks: u64, now: Instant) -> Instant {
+        let rate = match track {
+            Track::Video => VIDEO_CLOCK_RATE,
+            Track::Audio => AUDIO_CLOCK_RATE,
+        };
+        media_wallclock(self.media_origin.get().copied(), ticks, rate, now)
+    }
+
+    /// Pacote RTP vindo do encoder local, com os `ticks` do relógio RTP da trilha desde o
+    /// primeiro pacote dela (o timestamp do pacote segue como veio).
     ///
     /// Um pacote de mais de `MAX_RTP_PACKET` bytes é descartado e contado em `dropped`: ele
     /// nunca chega à biblioteca, que entra em pânico com payloads perto de 2000 bytes. O mesmo
     /// vale para um pacote de outra origem que a travada na trilha (`SourceLock`).
-    pub(crate) fn push_rtp(&mut self, now: Instant, track: Track, packet: &[u8]) {
+    pub(crate) fn push_rtp(&mut self, now: Instant, track: Track, packet: &[u8], ticks: u64) {
         if !self.connected || self.closing || self.failed || packet.len() > MAX_RTP_PACKET {
             self.totals.dropped += 1;
             return;
@@ -245,6 +267,7 @@ impl Session {
             self.totals.dropped += 1;
             return;
         };
+        let wallclock = self.wallclock_for(track, ticks, now);
         let (mid, pt, seq, source) = match track {
             Track::Video => (
                 self.video_mid,
@@ -280,7 +303,7 @@ impl Session {
             self.totals.dropped += 1;
             return;
         };
-        let write = RtpWrite::new(pt, seq_no.into(), rtp.timestamp, now, rtp.payload)
+        let write = RtpWrite::new(pt, seq_no.into(), rtp.timestamp, wallclock, rtp.payload)
             .marker(rtp.marker)
             .nackable(track == Track::Video);
         stream.write_rtp(write);
@@ -502,6 +525,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
 
     use super::{Session, Step};
@@ -525,6 +549,31 @@ mod tests {
     fn audio(i: u8) -> Vec<u8> {
         let timestamp = 48_000 + 960 * u32::from(i);
         rtp_packet(97, false, 10 + u16::from(i), timestamp, &[0xfc, i])
+    }
+
+    fn close_to(actual: Instant, expected: Instant) -> bool {
+        let gap = if actual > expected {
+            actual - expected
+        } else {
+            expected - actual
+        };
+        gap <= Duration::from_micros(1)
+    }
+
+    #[test]
+    fn the_session_stamps_by_media_time() {
+        let (mut session, _) = offer();
+        let now = Instant::now();
+        assert_eq!(session.wallclock_for(Track::Video, 6000, now), now);
+
+        let origin = Arc::new(OnceLock::new());
+        origin.set(now).unwrap();
+        session.use_media_origin(origin);
+        let later = now + Duration::from_millis(250);
+        let video = session.wallclock_for(Track::Video, 6000, later);
+        assert!(close_to(video, now + Duration::from_micros(66_666)));
+        let audio = session.wallclock_for(Track::Audio, 4800, later);
+        assert!(close_to(audio, now + Duration::from_millis(100)));
     }
 
     #[test]

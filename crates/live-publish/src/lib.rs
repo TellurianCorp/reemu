@@ -15,7 +15,8 @@
 //!
 //! Um remetente só por porta em cada sessão: cada trilha trava na origem (o SSRC) do primeiro
 //! pacote que envia, e os de outra origem são descartados e contados em `dropped`. Depois de
-//! reiniciar o codificador (que escolhe outra origem), abra uma sessão nova.
+//! reiniciar o codificador (que escolhe outra origem), abra um `RtpIntake` novo e uma sessão nova
+//! nele: a contagem do tempo de mídia e a origem são do par de portas.
 //!
 //! Os registros de TRACE da biblioteca WebRTC levam as credenciais do ICE: o app nunca deve
 //! ligar o TRACE dos alvos `str0m` e `is`.
@@ -39,6 +40,7 @@
 //! // Para reconectar: outro PendingPublisher::new e start, no mesmo intake.
 //! ```
 
+mod clock;
 mod error;
 mod events;
 mod intake;

@@ -21,10 +21,11 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::clock::TrackClock;
 use crate::net::bind_rtp_pair;
 use crate::rtp::MAX_RTP_PACKET;
 use crate::{PublishError, Track};
@@ -38,8 +39,9 @@ use crate::{PublishError, Track};
 pub(crate) enum Msg {
     /// Datagrama de rede vindo do servidor de mídia.
     Net(SocketAddr, Vec<u8>),
-    /// Datagrama de RTP vindo do codificador local.
-    Rtp(Track, Vec<u8>),
+    /// Datagrama de RTP vindo do codificador local, com os ticks do relógio RTP da trilha desde o
+    /// primeiro pacote dela (zero num datagrama curto demais para ter cabeçalho).
+    Rtp(Track, Vec<u8>, u64),
     /// Pedido de parada da sessão.
     Stop,
 }
@@ -69,13 +71,16 @@ type Sink = Arc<Mutex<Option<SyncSender<Msg>>>>;
 /// As duas portas de RTP locais (vídeo e áudio) e as threads que as leem.
 ///
 /// Um remetente só por porta em cada sessão: a sessão trava cada trilha na origem (o SSRC) do
-/// primeiro pacote que envia, e descarta e conta em `dropped` os de outra origem. Depois de
-/// reiniciar o codificador, abra uma sessão nova neste mesmo `RtpIntake`. Pacotes de mais de
+/// primeiro pacote que envia, e descarta e conta em `dropped` os de outra origem. Um codificador
+/// novo exige um `RtpIntake` novo: a contagem do tempo de mídia e a origem são deste par de
+/// portas. Trocar de sessão com o mesmo codificador continua valendo. Pacotes de mais de
 /// 1500 bytes nunca são repassados: são descartados e contados.
 pub struct RtpIntake {
     video_port: u16,
     audio_port: u16,
     sink: Sink,
+    /// A hora de relógio do tempo de mídia zero das duas trilhas, definida uma vez só.
+    media_origin: Arc<OnceLock<Instant>>,
     stop: Arc<AtomicBool>,
     discarded: Arc<AtomicU64>,
     missing: Arc<AtomicU64>,
@@ -102,6 +107,7 @@ impl RtpIntake {
             video_port,
             audio_port,
             sink: sink.clone(),
+            media_origin: Arc::new(OnceLock::new()),
             stop: stop.clone(),
             discarded: discarded.clone(),
             missing: missing.clone(),
@@ -130,6 +136,7 @@ impl RtpIntake {
                 stop: stop.clone(),
                 discarded: discarded.clone(),
                 missing: missing.clone(),
+                clock: TrackClock::default(),
             };
             let handle = Builder::new()
                 .name(thread.to_string())
@@ -149,6 +156,20 @@ impl RtpIntake {
     /// Porta UDP de 127.0.0.1 onde o codificador escreve o áudio.
     pub fn audio_port(&self) -> u16 {
         self.audio_port
+    }
+
+    /// Define a hora de relógio do tempo de mídia zero das duas trilhas: o instante que o
+    /// publicador usa como origem ao carimbar cada pacote por `origem + ticks / taxa`.
+    ///
+    /// A primeira chamada vence e vale para toda sessão aberta neste `RtpIntake`. Sem origem, os
+    /// pacotes são carimbados com a hora em que chegam.
+    pub fn set_media_origin(&self, origin: Instant) {
+        let _ = self.media_origin.set(origin);
+    }
+
+    /// A origem do tempo de mídia, que a sessão recebe ao começar.
+    pub(crate) fn media_origin(&self) -> Arc<OnceLock<Instant>> {
+        self.media_origin.clone()
     }
 
     /// A partir daqui a mídia vai para `sink`, e só para ele.
@@ -322,12 +343,14 @@ struct Reader {
     stop: Arc<AtomicBool>,
     discarded: Arc<AtomicU64>,
     missing: Arc<AtomicU64>,
+    /// O tempo de mídia da trilha. Vive na leitora, não no destino: sobrevive à troca de sessão.
+    clock: TrackClock,
 }
 
 impl Reader {
-    /// Espera cada datagrama sem limite de tempo, conta os buracos da sequência e repassa o
-    /// datagrama ao destino.
-    fn run(self) {
+    /// Espera cada datagrama sem limite de tempo, conta os buracos da sequência e os ticks do
+    /// relógio RTP, e repassa o datagrama ao destino.
+    fn run(mut self) {
         let mut buf = [0u8; READ_BUF];
         let mut gaps = SequenceGaps::default();
         while !self.stop.load(Ordering::Acquire) {
@@ -351,14 +374,18 @@ impl Reader {
                     continue;
                 }
             };
-            // Antes de qualquer descarte: o que chegou aqui não faltou.
+            // Antes de qualquer descarte: o que chegou aqui não faltou, e o tempo de mídia conta
+            // todo pacote lido.
+            let mut ticks = 0;
             if len >= RTP_HEADER {
                 let sequence = u16::from_be_bytes([buf[2], buf[3]]);
+                let timestamp = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
                 let ssrc = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
                 let holes = gaps.note(from, ssrc, sequence);
                 if holes > 0 {
                     self.missing.fetch_add(holes, Ordering::Relaxed);
                 }
+                ticks = self.clock.extend(timestamp);
             }
             // Uma leitura que enche o buffer passou do limite (e pode ter sido cortada).
             if len > MAX_RTP_PACKET {
@@ -367,7 +394,7 @@ impl Reader {
             }
             let guard = lock(&self.sink);
             if let Some(tx) = guard.as_ref() {
-                let msg = Msg::Rtp(self.track, buf[..len].to_vec());
+                let msg = Msg::Rtp(self.track, buf[..len].to_vec(), ticks);
                 if let Err(TrySendError::Full(_)) = tx.try_send(msg) {
                     self.discarded.fetch_add(1, Ordering::Relaxed);
                 }
@@ -420,12 +447,12 @@ mod tests {
         send(intake.video_port(), b"video-bytes");
         assert_eq!(
             rx.recv_timeout(CEILING).unwrap(),
-            Msg::Rtp(Track::Video, b"video-bytes".to_vec())
+            Msg::Rtp(Track::Video, b"video-bytes".to_vec(), 0)
         );
         send(intake.audio_port(), b"audio-bytes");
         assert_eq!(
             rx.recv_timeout(CEILING).unwrap(),
-            Msg::Rtp(Track::Audio, b"audio-bytes".to_vec())
+            Msg::Rtp(Track::Audio, b"audio-bytes".to_vec(), 0)
         );
     }
 
@@ -441,7 +468,7 @@ mod tests {
         send(intake.video_port(), b"late");
         assert_eq!(
             rx.recv_timeout(CEILING).unwrap(),
-            Msg::Rtp(Track::Video, b"late".to_vec())
+            Msg::Rtp(Track::Video, b"late".to_vec(), 0)
         );
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
     }
@@ -454,7 +481,7 @@ mod tests {
         send(intake.video_port(), b"a1");
         assert_eq!(
             rx_a.recv_timeout(CEILING).unwrap(),
-            Msg::Rtp(Track::Video, b"a1".to_vec())
+            Msg::Rtp(Track::Video, b"a1".to_vec(), 0)
         );
         let (tx_b, rx_b) = sync_channel(QUEUE);
         intake.attach(tx_b);
@@ -462,11 +489,11 @@ mod tests {
         send(intake.audio_port(), b"b2");
         assert_eq!(
             rx_b.recv_timeout(CEILING).unwrap(),
-            Msg::Rtp(Track::Video, b"b1".to_vec())
+            Msg::Rtp(Track::Video, b"b1".to_vec(), 0)
         );
         assert_eq!(
             rx_b.recv_timeout(CEILING).unwrap(),
-            Msg::Rtp(Track::Audio, b"b2".to_vec())
+            Msg::Rtp(Track::Audio, b"b2".to_vec(), 0)
         );
         assert!(rx_a.recv_timeout(Duration::from_millis(200)).is_err());
     }
@@ -495,7 +522,7 @@ mod tests {
     /// destes testes repete um byte só).
     fn next_datagram(rx: &Receiver<Msg>) -> (Track, usize, u8) {
         match rx.recv_timeout(CEILING).unwrap() {
-            Msg::Rtp(track, bytes) => {
+            Msg::Rtp(track, bytes, _) => {
                 assert!(bytes.iter().all(|b| *b == bytes[0]), "datagrama misturado");
                 (track, bytes.len(), bytes[0])
             }
@@ -574,6 +601,41 @@ mod tests {
             from.send_to(&packet, (Ipv4Addr::LOCALHOST, port)).unwrap();
             assert!(matches!(rx.recv_timeout(CEILING).unwrap(), Msg::Rtp(..)));
         }
+    }
+
+    /// Manda um pacote de vídeo com o timestamp `timestamp` e devolve os ticks que a fila recebeu.
+    fn ticks_of_video(intake: &RtpIntake, timestamp: u32, rx: &Receiver<Msg>) -> u64 {
+        let packet = rtp_packet(96, false, 1, timestamp, &[0x65]);
+        send(intake.video_port(), &packet);
+        match rx.recv_timeout(CEILING).unwrap() {
+            Msg::Rtp(Track::Video, _, ticks) => ticks,
+            other => panic!("esperava RTP de vídeo, veio {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_reader_hands_ticks_counted_from_the_first_packet() {
+        let (intake, rx) = intake_with_destination();
+        assert_eq!(ticks_of_video(&intake, 5000, &rx), 0);
+        assert_eq!(ticks_of_video(&intake, 8000, &rx), 3000);
+    }
+
+    #[test]
+    fn the_tick_count_survives_a_new_sink() {
+        let (intake, rx_a) = intake_with_destination();
+        assert_eq!(ticks_of_video(&intake, 5000, &rx_a), 0);
+        let (tx_b, rx_b) = sync_channel(QUEUE);
+        intake.attach(tx_b);
+        assert_eq!(ticks_of_video(&intake, 14_000, &rx_b), 9000);
+    }
+
+    #[test]
+    fn the_first_origin_wins() {
+        let intake = RtpIntake::bind().unwrap();
+        let t1 = Instant::now();
+        intake.set_media_origin(t1);
+        intake.set_media_origin(t1 + Duration::from_secs(5));
+        assert_eq!(intake.media_origin().get().copied(), Some(t1));
     }
 
     #[test]
