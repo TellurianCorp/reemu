@@ -72,8 +72,8 @@ type Sink = Arc<Mutex<Option<SyncSender<Msg>>>>;
 ///
 /// Um remetente só por porta em cada sessão: a sessão trava cada trilha na origem (o SSRC) do
 /// primeiro pacote que envia, e descarta e conta em `dropped` os de outra origem. Um codificador
-/// novo exige um `RtpIntake` novo: a contagem do tempo de mídia e a origem são deste par de
-/// portas. Trocar de sessão com o mesmo codificador continua valendo. Pacotes de mais de
+/// novo exige um `RtpIntake` novo: a contagem do tempo de mídia e a origem do tempo de mídia são
+/// deste par de portas. Trocar de sessão com o mesmo codificador continua valendo. Pacotes de mais de
 /// 1500 bytes nunca são repassados: são descartados e contados.
 pub struct RtpIntake {
     video_port: u16,
@@ -627,6 +627,34 @@ mod tests {
         let (tx_b, rx_b) = sync_channel(QUEUE);
         intake.attach(tx_b);
         assert_eq!(ticks_of_video(&intake, 14_000, &rx_b), 9000);
+    }
+
+    #[test]
+    fn a_datagram_read_before_any_sink_still_counts() {
+        let intake = RtpIntake::bind().unwrap();
+        let missing = intake.missing();
+        let video = intake.video_port();
+        // Dois pacotes sem destino, do mesmo remetente e com um buraco entre eles: o buraco
+        // contado mostra que a leitora já leu o primeiro por inteiro.
+        let from = sender();
+        for sequence in [1, 3] {
+            let packet = rtp_packet(96, false, sequence, 5000, &[0x65]);
+            from.send_to(&packet, (Ipv4Addr::LOCALHOST, video)).unwrap();
+        }
+        let start = Instant::now();
+        while missing.load(Ordering::Relaxed) == 0 && start.elapsed() < CEILING {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(missing.load(Ordering::Relaxed), 1);
+
+        let (tx, rx) = sync_channel(QUEUE);
+        intake.attach(tx);
+        let packet = rtp_packet(96, false, 4, 8000, &[0x65]);
+        send(video, &packet);
+        match rx.recv_timeout(CEILING).unwrap() {
+            Msg::Rtp(Track::Video, _, ticks) => assert_eq!(ticks, 3000),
+            other => panic!("esperava RTP de vídeo, veio {other:?}"),
+        }
     }
 
     #[test]

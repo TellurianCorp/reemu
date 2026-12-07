@@ -352,14 +352,16 @@ impl Driver {
         let totals = self.session.stats();
         log::info!(
             "publicador: encerrado; vídeo {} pacotes, áudio {} pacotes, {} bytes, \
-             {} descartados, {} faltando, {} envios recusados, {} pedidos de quadro-chave",
+             {} descartados, {} faltando, {} envios recusados, {} pedidos de quadro-chave, \
+             {} carimbados pela chegada",
             totals.video_packets,
             totals.audio_packets,
             totals.bytes,
             totals.dropped,
             totals.missing,
             totals.send_failures,
-            totals.keyframe_requests
+            totals.keyframe_requests,
+            totals.arrival_stamped
         );
     }
 
@@ -1039,6 +1041,32 @@ mod tests {
             "{stats:?}"
         );
         assert!(stats.iter().all(|(_, s)| s.kbps > 0), "{stats:?}");
+    }
+
+    #[test]
+    fn the_intake_origin_reaches_the_session() {
+        let intake = RtpIntake::bind().unwrap();
+        // Uma origem um minuto atrás: os pacotes de mentira (menos de meio minuto de mídia)
+        // cabem no tempo de mídia. Sem a origem na sessão todos sairiam pela hora de chegada.
+        let origin = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("o relógio da máquina tem mais de um minuto");
+        intake.set_media_origin(origin);
+        let (publisher, _peer) = publish(&intake, |answer| answer);
+        let _encoder = FakeEncoder::start(&intake, Some(PAUSE));
+
+        wait_connected(&publisher);
+        let seen = events_until(
+            &publisher,
+            |e| matches!(e, PublisherEvent::Stats(s) if s.video_packets >= 5),
+        );
+        publisher.stop();
+
+        let Some(PublisherEvent::Stats(stats)) = seen.last() else {
+            panic!("sem estatísticas: {seen:?}");
+        };
+        assert!(stats.video_packets >= 5, "{stats:?}");
+        assert_eq!(stats.arrival_stamped, 0, "{stats:?}");
     }
 
     /// O valor da primeira linha `prefix` de um SDP (por exemplo `a=ice-pwd:`).

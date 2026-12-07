@@ -54,4 +54,10 @@ pub struct PublishStats {
     /// conectada (de um `Connected` até o `Disconnected` seguinte). Deve ficar em zero. Antes
     /// da conexão, envios recusados a candidatos que não se alcançam são normais e não contam.
     pub send_failures: u64,
+    /// Pacotes repassados que saíram carimbados pela hora em que chegaram, e não pelo tempo de
+    /// mídia: as duas trilhas somadas, sem a origem do tempo de mídia ou com o tempo de mídia
+    /// adiantado em relação ao relógio (o carimbo nunca passa de agora). Numa transmissão
+    /// saudável fica em zero; um valor que cresce quer dizer que a origem do tempo de mídia não
+    /// chegou à sessão, ou que o tempo de mídia anda à frente do relógio.
+    pub arrival_stamped: u64,
 }

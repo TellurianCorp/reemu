@@ -19,12 +19,13 @@ pub(crate) const AUDIO_CLOCK_RATE: u32 = 48_000;
 ///
 /// O timestamp tem 32 bits e dá a volta; a diferença para o pacote anterior é lida com sinal de
 /// 32 bits, o que atravessa a volta do contador e não salta com um pacote fora de ordem (ele
-/// recua a contagem, e o seguinte a leva de volta). A contagem nunca fica negativa.
+/// recua a contagem, e o seguinte a leva de volta). A contagem guardada tem sinal e pode ficar
+/// negativa (um pacote mais velho que o primeiro); só o valor devolvido nunca é negativo.
 #[derive(Default)]
 pub(crate) struct TrackClock {
     /// O timestamp do último pacote, ausente antes do primeiro.
     last: Option<u32>,
-    ticks: u64,
+    ticks: i64,
 }
 
 impl TrackClock {
@@ -32,34 +33,50 @@ impl TrackClock {
     pub(crate) fn extend(&mut self, rtp_ts: u32) -> u64 {
         if let Some(last) = self.last {
             let delta = i64::from(rtp_ts.wrapping_sub(last) as i32);
-            self.ticks = (self.ticks as i64).saturating_add(delta).max(0) as u64;
+            self.ticks = self.ticks.saturating_add(delta);
         }
         self.last = Some(rtp_ts);
-        self.ticks
+        self.ticks.max(0) as u64
     }
 }
 
 /// A hora de relógio de um pacote com `ticks` ticks de mídia numa trilha de taxa `rate`: a
-/// origem mais o tempo de mídia, e nunca depois de `now`. Sem origem, a hora da chegada.
+/// origem do tempo de mídia mais o tempo de mídia, e nunca depois de `now`. Sem origem, a hora
+/// da chegada.
+#[cfg(test)]
 pub(crate) fn media_wallclock(
     origin: Option<Instant>,
     ticks: u64,
     rate: u32,
     now: Instant,
 ) -> Instant {
+    media_stamp(origin, ticks, rate, now).0
+}
+
+/// Como `media_wallclock`, e diz se o resultado foi a hora da chegada (sem origem, ou o teto de
+/// `now` aplicado) em vez do tempo de mídia.
+pub(crate) fn media_stamp(
+    origin: Option<Instant>,
+    ticks: u64,
+    rate: u32,
+    now: Instant,
+) -> (Instant, bool) {
     let Some(origin) = origin else {
-        return now;
+        return (now, true);
     };
     let nanos = u128::from(ticks) * 1_000_000_000 / u128::from(rate.max(1));
     let elapsed = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
-    origin.checked_add(elapsed).map_or(now, |at| at.min(now))
+    match origin.checked_add(elapsed) {
+        Some(at) if at <= now => (at, false),
+        _ => (now, true),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{media_wallclock, TrackClock, AUDIO_CLOCK_RATE, VIDEO_CLOCK_RATE};
+    use super::{media_stamp, media_wallclock, TrackClock, AUDIO_CLOCK_RATE, VIDEO_CLOCK_RATE};
 
     fn close_to(actual: Instant, expected: Instant) -> bool {
         let gap = if actual > expected {
@@ -100,6 +117,39 @@ mod tests {
         assert!(close_to(video, origin + Duration::from_micros(33_333)));
         let audio = media_wallclock(Some(origin), 960, AUDIO_CLOCK_RATE, now);
         assert!(close_to(audio, origin + Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn a_packet_older_than_the_first_does_not_shift_the_count() {
+        let mut clock = TrackClock::default();
+        assert_eq!(clock.extend(1000), 0);
+        assert_eq!(clock.extend(500), 0);
+        assert_eq!(clock.extend(4000), 3000);
+    }
+
+    #[test]
+    fn a_stamp_within_media_time_is_not_counted() {
+        let origin = Instant::now();
+        let now = origin + Duration::from_millis(250);
+        let (at, arrival) = media_stamp(Some(origin), 6000, VIDEO_CLOCK_RATE, now);
+        assert!(!arrival);
+        assert!(close_to(at, origin + Duration::from_micros(66_666)));
+    }
+
+    #[test]
+    fn a_stamp_without_an_origin_is_counted() {
+        let now = Instant::now();
+        assert_eq!(media_stamp(None, 6000, VIDEO_CLOCK_RATE, now), (now, true));
+    }
+
+    #[test]
+    fn a_stamp_clamped_to_now_is_counted() {
+        let origin = Instant::now();
+        let now = origin + Duration::from_millis(400);
+        assert_eq!(
+            media_stamp(Some(origin), 90_000, VIDEO_CLOCK_RATE, now),
+            (now, true)
+        );
     }
 
     #[test]

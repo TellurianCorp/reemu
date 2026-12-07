@@ -26,7 +26,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::rtp::RtpWrite;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
-use crate::clock::{media_wallclock, AUDIO_CLOCK_RATE, VIDEO_CLOCK_RATE};
+use crate::clock::{media_stamp, AUDIO_CLOCK_RATE, VIDEO_CLOCK_RATE};
 use crate::negotiate::{pick_h264, H264Answered};
 use crate::rtp::{parse_rtp, SeqExtender, MAX_RTP_PACKET};
 use crate::{FailReason, PublishError, PublishStats, PublisherEvent, Track};
@@ -244,12 +244,19 @@ impl Session {
 
     /// A hora de relógio que o pacote da trilha `track`, com `ticks` ticks de mídia desde o
     /// primeiro dela, leva ao `str0m`: pelo tempo de mídia quando há origem, senão `now`.
+    #[cfg(test)]
     pub(crate) fn wallclock_for(&self, track: Track, ticks: u64, now: Instant) -> Instant {
+        self.stamp_for(track, ticks, now).0
+    }
+
+    /// Como `wallclock_for`, e diz se o carimbo foi a hora da chegada (sem origem, ou o teto de
+    /// `now` aplicado) em vez do tempo de mídia.
+    fn stamp_for(&self, track: Track, ticks: u64, now: Instant) -> (Instant, bool) {
         let rate = match track {
             Track::Video => VIDEO_CLOCK_RATE,
             Track::Audio => AUDIO_CLOCK_RATE,
         };
-        media_wallclock(self.media_origin.get().copied(), ticks, rate, now)
+        media_stamp(self.media_origin.get().copied(), ticks, rate, now)
     }
 
     /// Pacote RTP vindo do encoder local, com os `ticks` do relógio RTP da trilha desde o
@@ -267,7 +274,7 @@ impl Session {
             self.totals.dropped += 1;
             return;
         };
-        let wallclock = self.wallclock_for(track, ticks, now);
+        let (wallclock, by_arrival) = self.stamp_for(track, ticks, now);
         let (mid, pt, seq, source) = match track {
             Track::Video => (
                 self.video_mid,
@@ -316,6 +323,9 @@ impl Session {
         }
         self.totals.bytes += bytes;
         self.interval_bytes += bytes;
+        if by_arrival {
+            self.totals.arrival_stamped += 1;
+        }
         self.drain();
     }
 
@@ -574,6 +584,40 @@ mod tests {
         assert!(close_to(video, now + Duration::from_micros(66_666)));
         let audio = session.wallclock_for(Track::Audio, 4800, later);
         assert!(close_to(audio, now + Duration::from_millis(100)));
+    }
+
+    /// Entrega `count` pacotes de vídeo e de áudio a uma sessão conectada e devolve os
+    /// contadores. Com `with_origin`, a origem do tempo de mídia fica 250 ms antes da hora do
+    /// arnês, e os ticks dos pacotes (no máximo 133 ms) cabem dentro dela.
+    fn stats_after_forwarding(with_origin: bool, count: u8) -> PublishStats {
+        let mut link = Link::new(SECOND);
+        link.connect();
+        if with_origin {
+            let origin = Arc::new(OnceLock::new());
+            origin.set(link.now - Duration::from_millis(250)).unwrap();
+            link.session.use_media_origin(origin);
+        }
+        for i in 0..count {
+            let ticks = 3000 * u64::from(i);
+            link.session
+                .push_rtp(link.now, Track::Video, &video(i), ticks);
+            link.session
+                .push_rtp(link.now, Track::Audio, &audio(i), 960 * u64::from(i));
+        }
+        link.session.stats()
+    }
+
+    #[test]
+    fn the_session_counts_arrival_stamps_in_its_stats() {
+        let stamped = stats_after_forwarding(true, 5);
+        assert_eq!(stamped.video_packets, 5);
+        assert_eq!(stamped.audio_packets, 5);
+        assert_eq!(stamped.arrival_stamped, 0);
+
+        let unstamped = stats_after_forwarding(false, 5);
+        assert_eq!(unstamped.video_packets, 5);
+        assert_eq!(unstamped.audio_packets, 5);
+        assert_eq!(unstamped.arrival_stamped, 10);
     }
 
     #[test]
