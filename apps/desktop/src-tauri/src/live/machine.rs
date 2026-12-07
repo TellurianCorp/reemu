@@ -485,6 +485,7 @@ impl Machine {
                 self.off_air(now, input, &mut out)
             }
         }
+        self.keep_renewal_armed(now);
         out.into_effects()
     }
 
@@ -912,6 +913,30 @@ impl Machine {
     fn retry_renewal(&mut self, now: Now) {
         let at = now.mono + RENEW_RETRY;
         self.air.renew_at = self.air.token_expires.filter(|end| at < *end).map(|_| at);
+    }
+
+    /// No plano sem limite, com a mídia viva, a credencial em uso sempre tem uma renovação
+    /// marcada, uma chamada ao `start` a caminho ou uma troca a caminho. Conferido depois de
+    /// cada entrada, e não em cada caminho, porque uma queda reaproveita a chamada ou a troca
+    /// da renovação, e a volta da mídia pode descartar a resposta ou deixar a troca falhar sem
+    /// que nada marque a renovação de novo. A marca é a da credencial em uso, 5 min antes do
+    /// fim; se esse instante já passou, a nova tentativa sai em 30 s, enquanto ela valer.
+    fn keep_renewal_armed(&mut self, now: Now) {
+        let air = &self.air;
+        let covered = air.renew_at.is_some() || air.start_call.is_some() || air.swap.is_some();
+        if !air.unlimited || !air.media_alive() || covered {
+            return;
+        }
+        let Some(expires) = air.token_expires else {
+            return;
+        };
+        let ahead = expires
+            .checked_sub(RENEW_BEFORE)
+            .filter(|at| *at > now.mono);
+        match ahead {
+            Some(at) => self.air.renew_at = Some(at),
+            None => self.retry_renewal(now),
+        }
     }
 
     /// `Pipeline::start` ou `swap_publisher` voltou.
@@ -2516,6 +2541,151 @@ mod tests {
         assert_eq!(rig.phase(), Phase::Live);
         assert!(!has(&rig.at(s(RENEW_AT + 31)).tick(), CALL_START));
         assert!(has(&rig.at(s(RENEW_AT + 32)).tick(), CALL_START));
+    }
+
+    // ---- A renovação nunca fica sem marca ----
+
+    /// O fim da credencial da partida, no plano sem limite: 2 s + 4 h.
+    const EXPIRES: u64 = 2 + 4 * 3600;
+
+    /// Uma resposta `Ok` ao `start` com uma credencial nova de quatro horas.
+    fn fresh_answer(rig: &Rig) -> StartAnswer {
+        start_unlimited(NEW_TOKEN, rig.now().utc + TimeDelta::hours(4))
+    }
+
+    /// No ar, com a credencial da partida em uso e já dentro dos 5 min de antecedência: a partir
+    /// de `from`, o instante em que nada mais ficou a caminho (nem chamada ao `start`, nem
+    /// troca), a renovação sai de novo em 30 s, e não antes.
+    fn assert_renewal_rearmed(rig: &mut Rig, from: u64) {
+        assert!(from + 30 < EXPIRES);
+        assert!(rig.m.next_wake().is_some(), "nenhum prazo armado");
+        let (early, due) = (from + 29, from + 30);
+        let effects = rig.at(s(early)).tick();
+        assert!(!has(&effects, CALL_START), "em {early} s: {effects:?}");
+        let effects = rig.at(s(due)).tick();
+        assert!(has(&effects, CALL_START), "em {due} s: {effects:?}");
+        assert_eq!(rig.phase(), Phase::Live);
+    }
+
+    #[test]
+    fn a_drop_that_recovers_during_a_renewal_call_keeps_the_renewal_armed() {
+        let mut rig = renewing();
+        // A queda aproveita o `start` da renovação a caminho; a mídia volta antes da resposta,
+        // que é descartada.
+        assert_eq!(rig.at(s(RENEW_AT + 1)).send(disconnected()), ["Changed"]);
+        assert_eq!(rig.at(s(RENEW_AT + 2)).send(connected()), ["Changed"]);
+        assert_eq!(rig.phase(), Phase::Live);
+        rig.at(s(RENEW_AT + 3));
+        let answer = fresh_answer(&rig);
+        assert_eq!(rig.send(Input::StartAnswered(Ok(answer))), NONE);
+        assert_renewal_rearmed(&mut rig, RENEW_AT + 3);
+    }
+
+    #[test]
+    fn a_drop_that_recovers_during_a_renewal_swap_keeps_the_renewal_armed() {
+        let mut rig = renewing();
+        rig.at(s(RENEW_AT + 1));
+        let answer = fresh_answer(&rig);
+        assert_eq!(rig.send(Input::StartAnswered(Ok(answer))), ["SwapMedia"]);
+        // A queda aproveita a troca a caminho; a mídia volta, e a troca falha depois.
+        assert_eq!(rig.at(s(RENEW_AT + 2)).send(disconnected()), ["Changed"]);
+        assert_eq!(rig.at(s(RENEW_AT + 3)).send(connected()), ["Changed"]);
+        assert_eq!(
+            rig.at(s(RENEW_AT + 4))
+                .send(Input::MediaStarted(Err(MediaProblem::Failed))),
+            NONE
+        );
+        assert_eq!(rig.phase(), Phase::Live);
+        // A credencial em uso segue a da partida: a renovação é medida por ela, não pela nova.
+        assert_renewal_rearmed(&mut rig, RENEW_AT + 4);
+    }
+
+    #[test]
+    fn a_renewal_answer_that_becomes_a_failed_reconnect_swap_keeps_the_renewal_armed() {
+        let mut rig = renewing();
+        // A resposta da renovação chega já na reconexão e vira a troca dela, que falha.
+        assert_eq!(rig.at(s(RENEW_AT + 1)).send(disconnected()), ["Changed"]);
+        rig.at(s(RENEW_AT + 2));
+        let answer = fresh_answer(&rig);
+        assert_eq!(rig.send(Input::StartAnswered(Ok(answer))), ["SwapMedia"]);
+        assert_eq!(
+            rig.at(s(RENEW_AT + 3))
+                .send(Input::MediaStarted(Err(MediaProblem::Failed))),
+            NONE
+        );
+        assert_eq!(rig.phase(), Phase::Reconnecting);
+        // A mídia volta sozinha antes da nova tentativa de reconexão.
+        assert_eq!(rig.at(s(RENEW_AT + 4)).send(connected()), ["Changed"]);
+        assert_renewal_rearmed(&mut rig, RENEW_AT + 3);
+    }
+
+    #[test]
+    fn a_refused_reconnect_during_a_renewal_keeps_the_renewal_armed() {
+        let mut rig = renewing();
+        // O `start` da renovação, aproveitado pela reconexão, é recusado; a mídia volta sozinha
+        // antes da nova tentativa.
+        assert_eq!(rig.at(s(RENEW_AT + 1)).send(disconnected()), ["Changed"]);
+        assert_eq!(
+            rig.at(s(RENEW_AT + 2))
+                .send(Input::StartAnswered(Err(Refusal::Network))),
+            NONE
+        );
+        assert_eq!(rig.at(s(RENEW_AT + 3)).send(connected()), ["Changed"]);
+        assert_eq!(rig.phase(), Phase::Live);
+        assert_renewal_rearmed(&mut rig, RENEW_AT + 2);
+    }
+
+    #[test]
+    fn a_give_up_that_recovers_after_the_renewal_answer_keeps_the_renewal_armed() {
+        let mut rig = renewing();
+        assert_eq!(rig.at(s(RENEW_AT + 1)).send(disconnected()), ["Changed"]);
+        // A janela vence com o `start` da renovação a caminho; a resposta chega durante a
+        // desistência e é descartada; depois a mídia volta.
+        assert_eq!(rig.at(s(RENEW_AT + 31)).tick(), ["PollCurrent"]);
+        rig.at(s(RENEW_AT + 32));
+        let answer = fresh_answer(&rig);
+        assert_eq!(rig.send(Input::StartAnswered(Ok(answer))), NONE);
+        assert_eq!(rig.at(s(RENEW_AT + 33)).send(connected()), ["Changed"]);
+        assert_eq!(rig.send(on_air_answer(current_live_unlimited())), NONE);
+        assert_eq!(rig.phase(), Phase::Live);
+        assert_renewal_rearmed(&mut rig, RENEW_AT + 32);
+    }
+
+    #[test]
+    fn a_give_up_that_recovers_before_the_renewal_answer_keeps_the_renewal_armed() {
+        let mut rig = renewing();
+        assert_eq!(rig.at(s(RENEW_AT + 1)).send(disconnected()), ["Changed"]);
+        // A janela vence com o `start` da renovação a caminho; a mídia volta durante a
+        // desistência, e a resposta que chega depois é descartada.
+        assert_eq!(rig.at(s(RENEW_AT + 31)).tick(), ["PollCurrent"]);
+        assert_eq!(rig.at(s(RENEW_AT + 32)).send(connected()), ["Changed"]);
+        assert_eq!(rig.send(on_air_answer(current_live_unlimited())), NONE);
+        rig.at(s(RENEW_AT + 33));
+        let answer = fresh_answer(&rig);
+        assert_eq!(rig.send(Input::StartAnswered(Ok(answer))), NONE);
+        assert_eq!(rig.phase(), Phase::Live);
+        assert_renewal_rearmed(&mut rig, RENEW_AT + 33);
+    }
+
+    #[test]
+    fn a_give_up_that_recovers_after_a_failed_renewal_swap_keeps_the_renewal_armed() {
+        let mut rig = renewing();
+        rig.at(s(RENEW_AT + 1));
+        let answer = fresh_answer(&rig);
+        assert_eq!(rig.send(Input::StartAnswered(Ok(answer))), ["SwapMedia"]);
+        assert_eq!(rig.at(s(RENEW_AT + 2)).send(disconnected()), ["Changed"]);
+        // A janela vence com a troca da renovação a caminho; ela falha durante a desistência,
+        // e depois a mídia volta.
+        assert_eq!(rig.at(s(RENEW_AT + 32)).tick(), ["PollCurrent"]);
+        assert_eq!(
+            rig.at(s(RENEW_AT + 33))
+                .send(Input::MediaStarted(Err(MediaProblem::Failed))),
+            NONE
+        );
+        assert_eq!(rig.at(s(RENEW_AT + 34)).send(connected()), ["Changed"]);
+        assert_eq!(rig.send(on_air_answer(current_live_unlimited())), NONE);
+        assert_eq!(rig.phase(), Phase::Live);
+        assert_renewal_rearmed(&mut rig, RENEW_AT + 33);
     }
 
     #[test]
