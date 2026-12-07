@@ -21,15 +21,21 @@
 //!   esperam na fila dela, e os comandos, o relógio e as respostas do servidor seguem atendidos.
 //! - Quando uma tentativa acaba, a troca de publicador em andamento é largada na hora, antes de
 //!   qualquer espera. A partida da mídia nunca é largada: o `live/end` (limitado pelo orçamento) e
-//!   a volta da partida cancelada são esperados juntos, e só depois a mídia para. Esse fim corre
-//!   dentro do laço: nenhum comando seguinte é atendido antes dele, e quem pediu (encerrar,
-//!   descarregar o jogo, fechar o app) só tem a resposta depois dele. Por isso a parada da mídia
-//!   é local e o DELETE do recurso WHIP segue sozinho, sem ser esperado; só a saída do app o
-//!   espera, porque depois dela o processo acaba.
+//!   a volta da partida cancelada (sem teto; se demorar, um aviso no log e a espera continua) são
+//!   esperados juntos, e só depois a mídia para. Esse fim corre dentro do laço: nenhum comando
+//!   seguinte é atendido antes dele, e quem pediu (encerrar, descarregar o jogo, fechar o app) só
+//!   tem a resposta depois dele. Por isso a parada da mídia é local e o DELETE do recurso WHIP
+//!   segue sozinho, sem ser esperado; só a saída do app o espera, porque depois dela o processo
+//!   acaba.
 //! - Nada guarda acesso exclusivo à `Pipeline` enquanto um fim espera: a troca leva a `Pipeline`
 //!   emprestada e a devolve ao ser largada.
 //! - `refresh` lê os fatos no contexto de quem chama e só então os manda ao laço: um `/me` lento
-//!   nunca segura um encerramento.
+//!   nunca segura um encerramento. A ordem vem de um contador: `refresh` tira um número antes de
+//!   ler qualquer fato, e o laço, quando atende o descarregar do jogo ou o fechar do app, tira um
+//!   número novo para si. O laço guarda o número mais alto que já valeu e descarta os fatos com
+//!   número menor (quem pediu tem a resposta do mesmo jeito; a máquina não vê nada). Assim uma
+//!   leitura que começou antes de o jogo fechar, ou antes de uma leitura mais nova, nunca reabre
+//!   o portão, no ar ou fora dele.
 //!
 //! A credencial de envio (`Ingest`) só atravessa o condutor a caminho da mídia: nada aqui a
 //! registra, e nada que a guarde deriva `Debug`.
@@ -40,7 +46,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::pin::Pin;
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -131,6 +138,9 @@ pub(crate) struct Timing {
     pub me_max_age: Duration,
     /// O orçamento do `live/end` quando o app está fechando.
     pub exit_end_budget: Duration,
+    /// Quanto a volta da partida cancelada demora antes de virar um aviso no log. A espera não
+    /// tem teto: passado este tempo, ela continua.
+    pub start_back_warning: Duration,
 }
 
 impl Timing {
@@ -140,6 +150,7 @@ impl Timing {
             end_budget: Duration::from_secs(2),
             me_max_age: Duration::from_secs(5 * 60),
             exit_end_budget: Duration::from_secs(1),
+            start_back_warning: Duration::from_secs(3),
         }
     }
 }
@@ -165,6 +176,7 @@ impl LiveService {
         let machine = Machine::new();
         let shared = Arc::new(Shared {
             view: Mutex::new(machine.view()),
+            order: AtomicU64::new(0),
             #[cfg(test)]
             ahead: Mutex::new(Duration::ZERO),
             #[cfg(test)]
@@ -189,6 +201,7 @@ impl LiveService {
             media_call: None,
             media_queue: VecDeque::new(),
             encoder: None,
+            facts_floor: 0,
         };
         tauri::async_runtime::spawn(conductor.run());
         Arc::new(LiveService {
@@ -201,11 +214,16 @@ impl LiveService {
     }
 
     /// Relê os fatos (a sessão de jogo, a permissão do plano, as permissões da conta, a placa
-    /// de vídeo e o FFmpeg) e os entrega à máquina. Volta depois de a máquina tê-los tratado,
-    /// sem esperar a resposta do `allowance` que eles disparem.
+    /// de vídeo e o FFmpeg) e os entrega à máquina. Volta depois de o laço tê-los tratado, sem
+    /// esperar a resposta do `allowance` que eles disparem. Fatos lidos antes de outros mais
+    /// novos, ou antes de o laço atender o descarregar do jogo ou o fechar do app, são
+    /// descartados: a máquina não os vê.
     pub(crate) async fn refresh(&self) {
+        // O número sai antes de qualquer leitura.
+        let order = self.shared.next_order();
         let (facts, encoder) = self.read_facts().await;
         self.send(|done| Command::Facts {
+            order,
             facts,
             encoder,
             done,
@@ -320,6 +338,9 @@ impl LiveService {
 struct Shared {
     /// A vista da máquina depois da última entrada.
     view: Mutex<View>,
+    /// O contador que ordena os fatos: `refresh` tira um número antes de ler, e o laço tira um
+    /// ao atender o descarregar do jogo ou o fechar do app.
+    order: AtomicU64,
     /// Só nos testes: quanto o relógio do condutor está adiantado.
     #[cfg(test)]
     ahead: Mutex<Duration>,
@@ -329,6 +350,11 @@ struct Shared {
 }
 
 impl Shared {
+    /// O próximo número da ordem dos fatos; o primeiro é 1.
+    fn next_order(&self) -> u64 {
+        self.order.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     fn now(&self) -> Now {
         let ahead = self.ahead();
         Now {
@@ -353,8 +379,9 @@ type Done = oneshot::Sender<()>;
 
 /// O que a interface pede ao laço. Sem `Debug`: as entradas não têm.
 enum Command {
-    /// Os fatos relidos, com o FFmpeg que a mídia vai usar.
+    /// Os fatos relidos, com o FFmpeg que a mídia vai usar e o número tirado antes da leitura.
     Facts {
+        order: u64,
         facts: Facts,
         encoder: Option<PathBuf>,
         done: Done,
@@ -486,6 +513,8 @@ struct Conductor {
     media_queue: VecDeque<(u64, MediaJob)>,
     /// O FFmpeg dos últimos fatos.
     encoder: Option<PathBuf>,
+    /// O número mais alto que já valeu: fatos com número menor foram lidos antes dele.
+    facts_floor: u64,
 }
 
 impl Conductor {
@@ -514,13 +543,22 @@ impl Conductor {
     async fn command(&mut self, command: Command) {
         match command {
             Command::Facts {
+                order,
                 facts,
                 encoder,
                 done,
             } => {
-                self.encoder = encoder;
-                let budget = self.timing.end_budget;
-                self.apply(Input::Facts(facts), budget).await;
+                if order < self.facts_floor {
+                    debug!(
+                        target: "live",
+                        "fatos lidos antes de uma entrada mais nova descartados"
+                    );
+                } else {
+                    self.facts_floor = order;
+                    self.encoder = encoder;
+                    let budget = self.timing.end_budget;
+                    self.apply(Input::Facts(facts), budget).await;
+                }
                 let _ = done.send(());
             }
             Command::Press {
@@ -528,6 +566,11 @@ impl Conductor {
                 end_budget,
                 done,
             } => {
+                // O número é tirado aqui, no atendimento, e não por quem pediu: cai também o
+                // `refresh` que começou a ler entre o pedido e o atendimento.
+                if matches!(input, Input::GameUnloaded | Input::AppExiting) {
+                    self.facts_floor = self.shared.next_order();
+                }
                 self.apply(input, end_budget).await;
                 let _ = done.send(());
             }
@@ -784,7 +827,9 @@ impl Conductor {
     }
 
     /// O fim de uma tentativa, esperado aqui: nenhuma troca segue a caminho; o `live/end` e a
-    /// volta da partida cancelada correm juntos; a mídia para depois dos dois.
+    /// volta da partida cancelada correm juntos; a mídia para depois dos dois. A volta da
+    /// partida não tem teto: se demorar mais que `Timing::start_back_warning`, sai um aviso e a
+    /// espera continua.
     async fn finish(&mut self, call_end: bool, stop: Option<bool>, budget: Duration) {
         if self.media_call.as_ref().is_some_and(|call| !call.starting) {
             self.media_call = None;
@@ -796,9 +841,22 @@ impl Conductor {
                 end_live(alva.alva(), budget).await;
             }
         };
+        let warning = self.timing.start_back_warning;
         let back = async move {
             if let Some(mut call) = starting {
-                let result = (&mut call.future).await;
+                // O teto só dá a hora do aviso: o futuro segue com a chamada e é esperado até
+                // voltar.
+                let result = match tokio::time::timeout(warning, &mut call.future).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        warn!(
+                            target: "live",
+                            "a partida cancelada ainda não voltou após {} ms; a espera continua",
+                            warning.as_millis()
+                        );
+                        (&mut call.future).await
+                    }
+                };
                 debug!(target: "live", "a partida cancelada voltou: {result:?}");
             }
         };
@@ -1105,6 +1163,7 @@ mod tests {
     use live_publish::{FailReason, PublishError, PublishStats};
     use serde_json::{json, Value};
     use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -1143,6 +1202,7 @@ mod tests {
             end_budget: s(2),
             me_max_age: s(300),
             exit_end_budget: s(1),
+            start_back_warning: s(3),
         }
     }
 
@@ -1279,6 +1339,8 @@ mod tests {
         Fail(MediaProblem),
         /// Fica pendurada até o `Cancel` e volta `Cancelled` esse tempo depois dele.
         AfterCancel(Duration),
+        /// Fica pendurada até o `Cancel` e só volta `Cancelled` depois do sinal.
+        AfterSignal(Arc<Notify>),
         /// Entra em pânico.
         Panic,
     }
@@ -1394,6 +1456,12 @@ mod tests {
                         tokio::time::sleep(delay).await;
                         Err(MediaProblem::Cancelled)
                     }
+                    StartPlan::AfterSignal(signal) => {
+                        cancel.cancelled().await;
+                        probe.cancel_seen.store(true, Ordering::SeqCst);
+                        signal.notified().await;
+                        Err(MediaProblem::Cancelled)
+                    }
                 };
                 watch.armed = false;
                 lock(&probe.returned).push(result);
@@ -1454,6 +1522,8 @@ mod tests {
         facts: Mutex<LiveSessionFacts>,
         gpu: AtomicBool,
         encoder: Mutex<Option<PathBuf>>,
+        /// A próxima leitura do codificador para aqui até o sinal; as seguintes não param.
+        hold: Mutex<Option<Arc<Notify>>>,
         /// A sincronização entra em pânico.
         dies: AtomicBool,
         trail: Arc<Trail>,
@@ -1479,7 +1549,14 @@ mod tests {
         }
 
         fn encoder(&self) -> BoxFuture<'_, Option<PathBuf>> {
-            Box::pin(async move { lock(&self.encoder).clone() })
+            Box::pin(async move {
+                let hold = lock(&self.hold).take();
+                if let Some(hold) = hold {
+                    self.trail.push("leitura parada");
+                    hold.notified().await;
+                }
+                lock(&self.encoder).clone()
+            })
         }
     }
 
@@ -1540,6 +1617,7 @@ mod tests {
                 facts: Mutex::new(playing()),
                 gpu: AtomicBool::new(false),
                 encoder: Mutex::new(Some(PathBuf::from("ffmpeg-de-teste"))),
+                hold: Mutex::new(None),
                 dies: AtomicBool::new(false),
                 trail: Arc::clone(&trail),
             });
@@ -1713,6 +1791,20 @@ mod tests {
         fn stops(&self) -> Vec<bool> {
             lock(&self.media.stops).clone()
         }
+
+        /// Um `refresh` numa tarefa própria, parado dentro da leitura (no codificador) até o
+        /// sinal devolvido. Volta quando ele já parou, com os fatos da sessão de jogo lidos.
+        async fn held_refresh(&self) -> (Arc<Notify>, tokio::task::JoinHandle<()>) {
+            let hold = Arc::new(Notify::new());
+            *lock(&self.session.hold) = Some(Arc::clone(&hold));
+            let service = Arc::clone(&self.service);
+            let refresh = tokio::spawn(async move { service.refresh().await });
+            assert!(
+                self.trail_has("leitura parada").await,
+                "o refresh não parou na leitura"
+            );
+            (hold, refresh)
+        }
     }
 
     // ---- O portão ----
@@ -1780,6 +1872,47 @@ mod tests {
         assert_eq!(rig.hits("GET", ALLOWANCE).await, 1);
         // A vista muda antes de `on_change` ser chamada, no mesmo passo do laço.
         assert!(wait_for(|| lock(&rig.views).iter().any(|v| v.phase == Phase::Ready)).await);
+    }
+
+    // ---- A ordem dos fatos ----
+
+    #[tokio::test]
+    async fn a_refresh_that_read_before_the_unload_never_reopens_the_gate() {
+        let rig = Rig::new().await;
+        rig.serve_happy_path().await;
+        rig.ready().await;
+        rig.quiet().await;
+        let allowances = rig.hits("GET", ALLOWANCE).await;
+
+        // Este `refresh` já leu que o jogo está carregado quando o jogo fecha.
+        let (hold, stale) = rig.held_refresh().await;
+        lock(&rig.session.facts).in_game = false;
+        rig.game_unloaded().await;
+        assert_eq!(rig.phase(), Phase::Unavailable);
+        hold.notify_one();
+        within("o refresh parado", stale).await.unwrap();
+        rig.quiet().await;
+
+        assert_eq!(rig.phase(), Phase::Unavailable);
+        assert_eq!(rig.hits("GET", ALLOWANCE).await, allowances);
+    }
+
+    #[tokio::test]
+    async fn an_older_refresh_never_overwrites_a_newer_one() {
+        let rig = Rig::new().await;
+        rig.serve_happy_path().await;
+
+        // O mais antigo leu o check-in automático ligado; o mais novo, desligado.
+        let (hold, older) = rig.held_refresh().await;
+        lock(&rig.session.facts).auto_checkin = false;
+        rig.refresh().await;
+        assert_eq!(rig.phase(), Phase::Blocked(Block::AutoCheckinOff));
+        hold.notify_one();
+        within("o refresh parado", older).await.unwrap();
+        rig.quiet().await;
+
+        assert_eq!(rig.phase(), Phase::Blocked(Block::AutoCheckinOff));
+        assert_eq!(rig.hits("GET", ALLOWANCE).await, 0);
     }
 
     // ---- Começar ----
@@ -1975,6 +2108,61 @@ mod tests {
             rig.trail.names()
         );
         assert!(!rig.media.start_dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_start_that_takes_long_is_reported_and_still_awaited() {
+        const SLOW: &str = "a partida cancelada ainda não voltou";
+        let slow_lines = || {
+            crate::sync::test_support::captured_logs()
+                .iter()
+                .filter(|line| line.contains(SLOW))
+                .count()
+        };
+        let before = slow_lines();
+        let rig = Rig::with(
+            &ALL_SCOPES,
+            Timing {
+                start_back_warning: ms(100),
+                ..quick()
+            },
+        )
+        .await;
+        rig.serve_happy_path().await;
+        let signal = Arc::new(Notify::new());
+        rig.media
+            .plan_start(StartPlan::AfterSignal(Arc::clone(&signal)));
+        rig.ready().await;
+        rig.press_start().await;
+        assert!(rig.trail_has("media.start").await);
+
+        let service = Arc::clone(&rig.service);
+        let unload = tokio::spawn(async move { service.game_unloaded().await });
+        assert!(
+            wait_for(|| slow_lines() > before).await,
+            "o aviso da partida demorada não saiu"
+        );
+        // O aviso não larga a partida: o descarregar segue esperando por ela.
+        assert!(rig.media.cancel_seen.load(Ordering::SeqCst));
+        assert!(!unload.is_finished());
+        assert!(!rig.trail.has("media.start voltou"));
+        assert!(!rig.media.start_dropped.load(Ordering::SeqCst));
+
+        signal.notify_one();
+        within("game_unloaded()", unload).await.unwrap();
+        let back = rig.trail.position("media.start voltou");
+        let stopped = rig.trail.position("media.stop(false)");
+        assert!(
+            back.is_some() && stopped.is_some() && back < stopped,
+            "{:?}",
+            rig.trail.names()
+        );
+        assert_eq!(
+            lock(&rig.media.returned).as_slice(),
+            [Err(MediaProblem::Cancelled)]
+        );
+        assert!(!rig.media.start_dropped.load(Ordering::SeqCst));
+        assert_eq!(rig.phase(), Phase::Unavailable);
     }
 
     #[tokio::test]
