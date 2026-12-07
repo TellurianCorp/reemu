@@ -643,9 +643,12 @@ Infra:
       congelamentos de 0,5 a 0,8 s em 45 s.
     - A correção: os três leitores UDP do publicador esperam sem prazo e são
       acordados para parar por um datagrama ao próprio soquete; a parada tem
-      teto (2 s por leitor, depois um aviso). O publicador agora conta os
-      pacotes que faltam na entrada (`PublishStats::missing`) e a linha de
-      estatísticas mostra o número ao lado dos descartes locais.
+      teto: as duas leitoras do recebimento dividem um limite só de 2 s, e a
+      leitora da rede do publicador tem o seu, de 2 s, com um aviso por leitora
+      que não saiu. Se o endereço da máquina some, o datagrama de despertar não
+      chega e parar tudo custa até dois limites em seguida, 4 s. O publicador
+      agora conta os pacotes que faltam na entrada (`PublishStats::missing`) e
+      a linha de estatísticas mostra o número ao lado dos descartes locais.
     - Depois da correção, mesmo jogo: 240 s, 23025 pacotes no servidor, 0
       perdidos, 0 faltando; mais 110 s com a máquina carregada por 20 laços
       ocupados: 35065 pacotes, 0 perdidos, 0 faltando. Quem assistia, 50 s: 1500
@@ -777,11 +780,12 @@ Infra:
       (19%), de forma contínua; a imagem fica certa. O caminho do alto-falante
       do app (`audio-desktop`) estima a taxa real de entrada, mas limita a
       estimativa a 12% acima ou abaixo da declarada, e este caso é de 19,8%, a
-      razão 60/50: o core declara 50 quadros por segundo e roda a 60. Seguir o caminho do alto-falante como
-      ele é ainda descartaria cerca de 7% do som. Antes de qualquer usuário
-      alcançar o recurso: descobrir por que um core que declara 50 roda a 60
-      (também no caminho do alto-falante), e então fazer a entrada ao vivo
-      seguir o que os alto-falantes tocam, com teste a mais e a menos 20%.
+      razão 60/50: o core declara 50 quadros por segundo e roda a 60. Seguir o
+      caminho do alto-falante como ele é ainda descartaria cerca de 7% do som.
+      Antes de qualquer usuário alcançar o recurso: descobrir por que um core
+      que declara 50 roda a 60 (também no caminho do alto-falante), e então
+      fazer a entrada ao vivo seguir o que os alto-falantes tocam, com teste a
+      mais e a menos 20%.
     - A imagem sai do codificador em grupos de dois ou três quadros. Medido
       com uma ferramenta fora do repositório, os mesmos argumentos do FFmpeg,
       loopback, 12 s no teto de 2500 kbps:
@@ -815,13 +819,14 @@ Infra:
       jogador.
     - Os quadros só são oferecidos com o jogo em jogo (não sob o menu de pausa do
       caminho nativo); nesse tempo a transmissão repete o último quadro.
-    - Os caminhos de quadro do próprio app (OpenGL, Direct3D 11 e Vulkan)
-      entregam um quadro de CPU entre quadros de textura quando o anel de
-      quadros compartilhado está cheio; por isso a marca vale para a sessão e
-      só 90 quadros de CPU seguidos a desfazem. Uma sequência de quadros de
-      reserva mais longa que isso deixaria uma transmissão começar, e ela
-      terminaria no quadro de textura seguinte. A recusa nunca encontrou um
-      quadro de textura de verdade (ver "Não verificado").
+    - Os caminhos de quadro do próprio app em OpenGL e Vulkan entregam um
+      quadro de CPU entre quadros de textura quando o anel de quadros
+      compartilhado está cheio; no Direct3D 11 o quadro é descartado quando não
+      há vaga, e os quadros de CPU vêm por outro caminho. Por isso a marca vale
+      para a sessão e só 90 quadros de CPU seguidos a desfazem. Uma sequência
+      de quadros de reserva mais longa que isso deixaria uma transmissão
+      começar, e ela terminaria no quadro de textura seguinte. A recusa nunca
+      encontrou um quadro de textura de verdade (ver "Não verificado").
     - O nível do som leva de 5 a 15 s para assentar depois do início quando o
       core roda 0,8% lento.
     - A conferência dos dois codificadores no FFmpeg não tem prazo.

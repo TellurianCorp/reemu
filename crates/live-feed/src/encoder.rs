@@ -236,8 +236,9 @@ pub fn encoder_args(
 pub(crate) trait Encoder: Send {
     /// `Some(código)` quando o processo já saiu.
     fn exited(&mut self) -> Option<Option<i32>>;
-    /// Mata o processo e o recolhe. Nunca espera sem limite: quem chama pode segurar a trava
-    /// do processo.
+    /// Mata o processo e o recolhe. Depois de um `kill` aceito espera o fim do processo, que
+    /// vem logo; se o sistema recusa matar, olha uma vez, sem esperar. Quem chama pode segurar a
+    /// trava do processo.
     fn kill(&mut self);
 }
 

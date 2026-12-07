@@ -7,8 +7,10 @@
 //! para quadros de verdade terem passado pela torneira) e a torneira não marca a sessão como de
 //! placa de vídeo, ele começa a transmissão; depois de uma falha ou de um fim, só tenta de novo
 //! no jogo seguinte. A espera do primeiro `Connected` (15 s) é da `Pipeline`; a de um novo
-//! `Connected` 10 s depois de um `Disconnected` é dele, que então encerra a transmissão. O endereço pode levar a credencial de publicação: nunca vai para
-//! o log.
+//! `Connected` 10 s depois de um `Disconnected` é dele, que então encerra a transmissão. O
+//! endereço pode levar a credencial de publicação: nunca vai para o log. Uma credencial escrita
+//! como `usuario:senha@` no endereço do gatilho acompanha só o POST: o recurso que o servidor
+//! devolve é guardado sem ela, então o DELETE não a leva.
 //!
 //! Com `REEMU_LIVE_DEV_SWAP_AFTER_SECS` (também só em build de depuração), a transmissão no ar
 //! troca o publicador uma vez, para o mesmo endereço, essa quantidade de segundos depois do

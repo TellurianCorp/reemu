@@ -8,8 +8,10 @@
 //!
 //! A torneira também marca o jogo que desenha pela placa de vídeo: esses jogos não são
 //! transmitidos. Um quadro da placa de vídeo liga a marca, e ela vale para a sessão: os caminhos
-//! de quadro do app entregam um quadro de CPU avulso entre duas texturas (a leitura de reserva
-//! quando o anel de quadros compartilhados está cheio), e esse quadro não pode apagá-la. Com a
+//! OpenGL e Vulkan do app entregam um quadro de CPU avulso entre duas texturas (a leitura de
+//! reserva quando o anel de quadros compartilhados está cheio), e esse quadro não pode
+//! apagá-la. No Direct3D 11 o quadro é descartado quando não há vaga, e os quadros de CPU vêm
+//! por outro caminho (a cópia pela CPU, enquanto o anel não está em uso). Com a
 //! marca ligada, nenhum quadro de CPU é copiado. A marca se desfaz de dois jeitos: `reset_session`
 //! (nenhum jogo rodando) ou `GPU_MARK_HEAL_FRAMES` quadros de CPU seguidos, sem nenhum da placa
 //! de vídeo no meio.
