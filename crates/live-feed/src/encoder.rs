@@ -551,6 +551,24 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_ends_in_time_returns_all_its_output() {
+        // O próprio executável de teste, listando os testes: termina logo e escreve bastante.
+        let mut cmd = Command::new(std::env::current_exe().expect("executável de teste"));
+        cmd.arg("--list");
+        let out = run_with_deadline(cmd, Duration::from_secs(30)).expect("o comando termina");
+        let text = String::from_utf8(out).expect("saída em UTF-8");
+        assert!(
+            text.contains("encoder::tests::a_command_that_ends_in_time_returns_all_its_output"),
+            "faltou este teste na lista: {text}"
+        );
+        let last = text.trim_end().lines().last().expect("linha de resumo");
+        assert!(
+            last.contains(" tests, ") && last.ends_with(" benchmarks"),
+            "a saída não termina no resumo: {last:?}"
+        );
+    }
+
+    #[test]
     #[ignore]
     fn real_ffmpeg_lists_both_codecs() {
         let check = check_codecs(&ffmpeg_bin()).expect("ffmpeg roda");
