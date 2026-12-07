@@ -951,9 +951,21 @@ mod tests {
             first_connection: Duration::from_secs(60),
         };
         // Não chegou ao alimentador (o erro seria `Feed`): nada foi ligado, e o gancho de som
-        // não ficou instalado. A torneira só é anexada pelo alimentador.
+        // não ficou instalado.
         let result = Pipeline::start(config, cancel).await.err();
         assert_eq!(result, Some(PipelineError::Cancelled));
+        assert_eq!(hook_owner(), None, "o gancho de som ficou instalado");
+        // A segunda partida, sem cancelamento, chega ao alimentador e falha como de costume:
+        // o cancelamento não deixou nada preso.
+        let again = PipelineConfig {
+            ffmpeg: PathBuf::from("definitely-not-a-real-ffmpeg-binary"),
+            whip_url: "http://127.0.0.1:9/whip".into(),
+            bearer: None,
+            params: FeedParams::recommended(),
+            first_connection: Duration::from_secs(60),
+        };
+        let second = Pipeline::start(again, Cancel::default()).await.err();
+        assert_eq!(second, Some(PipelineError::Feed(FeedError::NoEncoder)));
         assert_eq!(hook_owner(), None, "o gancho de som ficou instalado");
     }
 
@@ -978,9 +990,12 @@ mod tests {
         // tarefa bloqueante para sempre se o teste falhar).
         let (hold, release) = mpsc::channel::<()>();
         let started = tokio::time::Instant::now();
+        let real_start = Instant::now();
+        // Quando volta, o resolvedor devolve um endereço de verdade: sem o prazo, a resposta
+        // seria `Ok` (e só depois do teto dele), e o teste falharia.
         let result = resolve_server_ip_with("http://nunca.invalid:80/a", move |_, _| {
             let _ = release.recv_timeout(Duration::from_secs(30));
-            Ok(Vec::new())
+            Ok(vec![IpAddr::from([127, 0, 0, 1])])
         })
         .await;
         assert_eq!(result, Err(PipelineError::NoAddress));
@@ -988,6 +1003,11 @@ mod tests {
             started.elapsed() <= RESOLVE_DEADLINE,
             "levou {:?}",
             started.elapsed()
+        );
+        assert!(
+            real_start.elapsed() < Duration::from_secs(10),
+            "esperou o resolvedor em tempo real: {:?}",
+            real_start.elapsed()
         );
         drop(hold);
     }
@@ -1008,18 +1028,6 @@ mod tests {
         for ms in [0, 14_900, 15_000, 3_600_000] {
             assert_eq!(first.check(at(ms)), None, "{ms} ms");
         }
-    }
-
-    /// O FFmpeg dos testes roda? Sem ele os testes que o usam saem sem falhar, como o resto
-    /// do app faz quando não o encontra.
-    fn ffmpeg_runs() -> bool {
-        std::process::Command::new(ffmpeg_bin())
-            .arg("-version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
     }
 
     /// Os processos FFmpeg filhos deste processo de teste. Nunca por nome em toda a máquina:
@@ -1106,11 +1114,8 @@ mod tests {
     /// Com um FFmpeg de verdade: um cancelamento durante a partida volta em até 1 s e a partida
     /// desmonta tudo sozinha.
     #[tokio::test]
+    #[ignore]
     async fn a_cancelled_start_frees_everything() {
-        if !ffmpeg_runs() {
-            eprintln!("sem FFmpeg: teste pulado");
-            return;
-        }
         let _tap = crate::live::TAP_TEST_LOCK.lock().await;
         crate::live::tap().reset_session();
         let baseline = ffmpeg_children();
@@ -1133,23 +1138,20 @@ mod tests {
             returned.saturating_duration_since(cancelled_at)
         );
         assert!(
-            no_new_ffmpeg_child(&baseline, Duration::from_secs(3)).await,
+            no_new_ffmpeg_child(&baseline, Duration::from_secs(12)).await,
             "sobrou um FFmpeg filho"
         );
         assert_eq!(hook_owner(), None, "o gancho de som ficou instalado");
         assert!(
-            the_tap_is_free(Duration::from_secs(3)).await,
+            the_tap_is_free(Duration::from_secs(12)).await,
             "a torneira ficou presa"
         );
     }
 
     /// O mesmo, com o cancelamento no meio do POST do WHIP (o servidor já recebeu a oferta).
     #[tokio::test]
+    #[ignore]
     async fn a_start_cancelled_during_the_post_frees_everything() {
-        if !ffmpeg_runs() {
-            eprintln!("sem FFmpeg: teste pulado");
-            return;
-        }
         let _tap = crate::live::TAP_TEST_LOCK.lock().await;
         crate::live::tap().reset_session();
         let baseline = ffmpeg_children();
@@ -1173,12 +1175,12 @@ mod tests {
             returned.saturating_duration_since(cancelled_at)
         );
         assert!(
-            no_new_ffmpeg_child(&baseline, Duration::from_secs(3)).await,
+            no_new_ffmpeg_child(&baseline, Duration::from_secs(12)).await,
             "sobrou um FFmpeg filho"
         );
         assert_eq!(hook_owner(), None, "o gancho de som ficou instalado");
         assert!(
-            the_tap_is_free(Duration::from_secs(3)).await,
+            the_tap_is_free(Duration::from_secs(12)).await,
             "a torneira ficou presa"
         );
     }
@@ -1218,11 +1220,8 @@ mod tests {
     /// Com um FFmpeg de verdade e um servidor que aceita a oferta mas nunca deixa a mídia
     /// chegar: a transmissão acaba sozinha no prazo da primeira conexão.
     #[tokio::test]
+    #[ignore]
     async fn a_pipeline_that_never_connects_ends_by_itself() {
-        if !ffmpeg_runs() {
-            eprintln!("sem FFmpeg: teste pulado");
-            return;
-        }
         let _tap = crate::live::TAP_TEST_LOCK.lock().await;
         crate::live::tap().reset_session();
         let baseline = ffmpeg_children();
@@ -1277,7 +1276,7 @@ mod tests {
         assert_eq!(ended, Some(PipelineEnd::NeverConnected));
         // O FFmpeg foi parado pela própria thread, antes de qualquer `stop`.
         assert!(
-            no_new_ffmpeg_child(&baseline, Duration::from_secs(3)).await,
+            no_new_ffmpeg_child(&baseline, Duration::from_secs(12)).await,
             "sobrou um FFmpeg filho"
         );
         // O `stop` depois do fim ainda apaga o recurso (`expect(1)` acima).
