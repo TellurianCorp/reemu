@@ -3,6 +3,9 @@
 //! A torneira é uma só porque o jogo é apresentado por dois caminhos (a bomba de
 //! vídeo e o `poll_frame`) e os dois precisam enxergar a mesma marca de placa de vídeo.
 
+// O consumidor vem na camada de sessão; até lá nada fora dos testes usa o cliente.
+#[allow(dead_code)]
+pub mod api;
 pub mod dev;
 pub mod pipeline;
 pub mod whip;
