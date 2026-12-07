@@ -19,7 +19,8 @@
 //! depois de três janelas seguidas, do mesmo lado, a mais de 1,5% da taxa nominal, a
 //! nominal passa a ser a média delas. Uma média a mais de 25% da taxa declarada é avanço
 //! rápido ou câmera lenta: não é adotada e zera a sequência. Uma janela em que o jogo
-//! parou de entregar não vale: não conta e deixa a sequência como estava (ver `measure_rate`). A conversão e o nível do anel
+//! parou de entregar não vale: não conta, e só a segunda seguida zera a sequência (ver
+//! `measure_rate`). A conversão e o nível do anel
 //! contam o som na taxa nominal, que começa na declarada e volta a ela quando a
 //! declarada muda.
 
@@ -158,6 +159,8 @@ pub struct AudioPacer {
     last_delivered: u64,
     stall_run: u32,
     window_stalled: bool,
+    /// A janela fechada por último não valeu (ver `measure_rate`).
+    prev_window_void: bool,
     silence_frames: u64,
     underruns: u64,
 }
@@ -190,6 +193,7 @@ pub fn audio_pair() -> (AudioInput, AudioPacer) {
         last_delivered: 0,
         stall_run: 0,
         window_stalled: false,
+        prev_window_void: false,
         silence_frames: 0,
         underruns: 0,
     };
@@ -285,6 +289,7 @@ impl AudioPacer {
         self.last_delivered = delivered;
         self.stall_run = 0;
         self.window_stalled = false;
+        self.prev_window_void = false;
     }
 
     /// Conta um bloco na janela de medida e, ao fechá-la, compara a taxa que o jogo entregou
@@ -293,10 +298,12 @@ impl AudioPacer {
     /// faz uma janela ler a mais e a seguinte a menos, e isso não move nada. Sem relógio: a
     /// janela são blocos pedidos, e o relógio de quem pede é a agenda. Uma janela em que a
     /// contagem entregue ficou parada `RATE_STALL_CHUNKS` blocos seguidos (pausa, estado
-    /// carregado, escritor atrasado) não vale: não conta como medida e não mexe na sequência,
-    /// que segue, com o mesmo lado, na próxima janela que valer. Uma janela que vale e está
-    /// dentro da faixa, ou do outro lado, zera a sequência. Assim uma fonte fora da taxa que
-    /// engasga de tempos em tempos ainda é seguida.
+    /// carregado, escritor atrasado) não vale: não conta como medida. Uma janela que não vale,
+    /// sozinha entre janelas que valem, não mexe na sequência, que segue na próxima que valer.
+    /// A segunda janela que não vale seguida é pausa ou estado carregado, e zera a sequência,
+    /// como uma janela que vale e está dentro da faixa ou do outro lado. Não é seguida, portanto,
+    /// uma fonte fora da taxa cujas paradas deixam duas janelas seguidas sem valor (um
+    /// engasgo com período menor que duas janelas).
     fn measure_rate(&mut self) {
         let (rate, delivered) = {
             let ring = lock(&self.ring);
@@ -329,11 +336,16 @@ impl AudioPacer {
         let measured = (delivered - self.window_start) as f64 / window_secs;
         self.window_chunks = 0;
         self.window_start = delivered;
-        // A janela que não vale não conta e não mexe na sequência: a próxima que valer
-        // continua de onde ela parou.
+        // Uma janela que não vale, sozinha entre janelas que valem, não conta e não mexe na
+        // sequência; a segunda seguida é pausa ou estado carregado, e zera a sequência.
         if std::mem::take(&mut self.window_stalled) {
+            if self.prev_window_void {
+                self.streak_len = 0;
+            }
+            self.prev_window_void = true;
             return;
         }
+        self.prev_window_void = false;
 
         let deviation = measured / self.nominal - 1.0;
         if deviation.abs() <= f64::from(RATE_SNAP_THRESHOLD) {
@@ -891,6 +903,41 @@ mod tests {
         // Uma janela que vale e está na faixa zera a sequência.
         let clean = run_with(1.0);
         assert_nominal_held(&clean);
+    }
+
+    #[test]
+    fn two_void_windows_in_a_row_reset_the_streak() {
+        // Janelas de 2 s: 0 e 1 a 10% a mais, 2 e 3 sem som, e da 4 em diante a 10% a mais.
+        let shape = |k: u64| match k * 16_667 / 2_000_000 {
+            2 | 3 => 0.0,
+            _ => 1.1,
+        };
+        let mut sim = Sim::new();
+        // Até o fim da janela 5 só há duas janelas fora desde o reinício: nada se move.
+        let early = run_shaped(&mut sim, 610, &shape);
+        assert_nominal_held(&early);
+        // A janela 6 completa três seguidas (4, 5 e 6) e a nominal vai até a medida.
+        let late = run_shaped(&mut sim, 100, &shape);
+        let after = *late.last().expect("blocos");
+        assert!(
+            (52_000.0..=53_600.0).contains(&after),
+            "a sequência recomeçada não chegou a três: nominal {after}"
+        );
+    }
+
+    #[test]
+    fn a_pause_between_off_rate_windows_does_not_join_them() {
+        // Duas janelas 10% acima (como um avanço rápido sobre a fronteira), uma pausa de 6 s e
+        // uma janela 20% acima: a fonte é honesta e a média das três (13% acima) não vale.
+        let shape = |k: u64| match k * 16_667 / 2_000_000 {
+            0 | 1 => 1.1,
+            2..=4 => 0.0,
+            5 => 1.2,
+            _ => 1.0,
+        };
+        let mut sim = Sim::new();
+        let nominals = run_shaped(&mut sim, 640, &shape);
+        assert_nominal_held(&nominals);
     }
 
     #[test]

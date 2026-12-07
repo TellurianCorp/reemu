@@ -52,8 +52,9 @@ pub const RATE_WINDOW_CHUNKS: u32 = 100;
 pub const RATE_SNAP_THRESHOLD: f32 = 0.015;
 /// Janelas seguidas, do mesmo lado, fora do limite para a taxa nominal ir até a medida.
 pub const RATE_SNAP_WINDOWS: u32 = 3;
-/// Blocos seguidos sem som novo que tornam a janela corrente não medida: não conta e zera a
-/// sequência. Uma fonte que entrega som a cada quadro de jogo traz som novo a cada bloco ou a
+/// Blocos seguidos sem som novo que tornam a janela corrente não medida: não conta, e só
+/// a segunda janela assim seguida zera a sequência de janelas fora do limite (uma sozinha, entre
+/// janelas que valem, a deixa como está). Uma fonte que entrega som a cada quadro de jogo traz som novo a cada bloco ou a
 /// cada dois; 60 ms sem nada é pausa, estado carregado ou travada, e o escritor que se atrasa
 /// e recupera cai aqui também, porque os blocos da rajada de recuperação não veem som novo.
 pub const RATE_STALL_CHUNKS: u32 = 3;
