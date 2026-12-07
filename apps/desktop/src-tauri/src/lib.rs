@@ -25,6 +25,7 @@ mod gpu;
 /// **Não verificado:** a validar no Windows. No Linux, a subsurface do
 /// Wayland troca o buffer no commit: 1 basta.
 const SHOW_AFTER_PRESENTS: u32 = if cfg!(target_os = "windows") { 2 } else { 1 };
+mod netplay;
 mod netplay_dev;
 mod perf;
 mod play_clock;
