@@ -710,16 +710,18 @@ Infra:
       ele, a transmissão termina sozinha com `NeverConnected`. A thread dona
       acorda a cada 50 ms.
     - Troca do publicador sem reiniciar o codificador: app de verdade, jogo de
-      NES, gatilho de desenvolvimento com as duas variáveis. Medida uma vez, no
-      servidor de teste local, com o código de antes da regra do fechamento
-      guardado; essa regra só tem teste puro (nenhum servidor falso fecha a
-      sessão antiga).
+      NES, gatilho de desenvolvimento com as duas variáveis. Medida duas vezes,
+      no servidor de teste local: a tabela é da primeira, com o código de antes
+      da regra do fechamento guardado; a segunda, com a regra no lugar, vem
+      logo abaixo dela. Essa regra só tem teste puro (nenhum servidor falso
+      fecha a sessão antiga), e nas duas medidas a troca foi aceita antes de o
+      fechamento do publicador antigo chegar: a regra não foi exercitada.
 
       | Medida | Resultado |
       |---|---|
       | Processo do FFmpeg | o mesmo antes e depois da troca (o mesmo identificador de processo) |
       | Tempo | troca pedida num segundo, reconectado no segundo seguinte |
-      | Caminho no servidor de teste local | pronto o tempo todo |
+      | Caminho no servidor de teste local | pronto em todas as amostras (uma por segundo) |
       | Publicador | faltando 0, envios recusados 0, carimbados pela chegada 0 |
       | Pacotes locais descartados | 96 no início e 81 no segundo da troca |
       | Quem já assistia | os pacotes param, "disconnected" 7 s depois, "failed" 17 s depois |
@@ -730,6 +732,19 @@ Infra:
       local não leva quem assiste para o publicador novo: é preciso sessão
       nova. Os contadores do publicador recomeçam do zero depois de uma troca.
       O teto da passagem de um publicador ao outro é de 15 s.
+
+      A segunda medida, com a regra do fechamento guardado no lugar (70 s no
+      ar antes da troca): o mesmo processo do FFmpeg do início ao fim; troca
+      pedida e reconectada no mesmo segundo; o caminho saiu da lista do
+      servidor em uma amostra e estava pronto na seguinte, 1 s depois; pacotes
+      locais descartados 0 antes da troca e 43 no segundo dela; faltando 0,
+      envios recusados 0 e carimbados pela chegada 0 nas 14 linhas de
+      estatística; para quem já assistia, "disconnected" 7 s depois e "failed"
+      17 s depois; para quem entrou cerca de 20 s depois, 30 quadros por
+      segundo e 0 perdidos. Nos 70 s antes da troca: descartados 0, repetidos
+      0, descartes de som 0 e só 80 ms de silêncio no início. Ao descarregar o
+      jogo, o publicador terminou com 0 faltando, o processo do FFmpeg sumiu e
+      o caminho sumiu do servidor de teste local.
     - App de verdade, jogo de NES americano, 74 s no ar:
       - Linha de estatística a cada 10 s: descartados 0, faltando 0, envios
         recusados 0, carimbados pela chegada 0, repetidos 0, descartes de som
@@ -740,10 +755,20 @@ Infra:
         publicador termina com 0 faltando, o processo do FFmpeg some e o
         caminho some do servidor de teste local. Nenhum endereço, caminho ou
         linha de SDP nos arquivos de registro.
+    - De novo no fim desta parte, com a regra do fechamento guardado no lugar:
+      uma transmissão de 145 s com o padrão (110 pares) deu mediana de +20 ms,
+      p5 +7 e p95 +69, com os primeiros pares de +54 a +80 (o acerto de quem
+      entra); a partir de 30 s, mediana +16, p5 +7 e p95 +34. 1280x720, 29,99
+      quadros por segundo, 0 perdidos, 0 congelamentos; faltando 0, envios
+      recusados 0, carimbados pela chegada 0.
     - Testes automáticos: no commit da última tarefa desta parte,
       `cargo test --workspace` com 1367 passando, 0 falhando e 49 ignorados
       (60 binários de teste). A regra do fechamento guardado veio depois, com
-      cinco testes puros (sem thread, soquete nem espera).
+      cinco testes puros (sem thread, soquete nem espera): com ela, 1372
+      passando, 0 falhando e 49 ignorados. Os ignorados rodados à mão, todos
+      passando: 4 da `live-feed` e 6 do módulo `live` do app (FFmpeg de
+      verdade e servidores falsos no loopback) e o das leitoras por 60 s da
+      `live-publish`.
   - Achado à parte, relatado e não corrigido: um jogo europeu de GameCube roda
     20% rápido com o core Dolphin, imagem e som, também nos alto-falantes. O
     core declara 50 quadros por segundo, pede em tempo de execução 59,94, e o
