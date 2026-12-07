@@ -742,8 +742,11 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    const W: u32 = 64;
-    const H: u32 = 36;
+    // O quadro tem 160 KB, mais que o cano de qualquer sistema (64 KiB no Linux): o quadro preto
+    // da partida só termina de ser escrito quando o codificador de mentira lê, e é isso que
+    // `frames_offered_while_the_first_frame_is_being_written_are_not_counted_as_dropped` exige.
+    const W: u32 = 200;
+    const H: u32 = 200;
     const FRAME_LEN: usize = (W * H * 4) as usize;
     /// Bytes de um bloco de som: 960 quadros estéreo de 16 bits.
     const CHUNK_BYTES: u64 = (AUDIO_CHUNK_FRAMES * 4) as u64;
