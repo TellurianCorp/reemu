@@ -167,6 +167,8 @@ pub fn run() {
                 app.manage(alvanista::Alvanista::new(alvanista::client::Client::new(
                     store,
                 )));
+                // A transmissão ao vivo alcança a conta pelo estado, então vem depois dela.
+                live::commands::install(app.handle());
                 // O cloud save: a máquina vira um aparelho da conta. O token do
                 // aparelho vai para o mesmo chaveiro, em outra conta.
                 let sync_service = std::sync::Arc::new(sync::SyncService::new(
@@ -406,6 +408,10 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            live::commands::live_state,
+            live::commands::live_start,
+            live::commands::live_end,
+            live::commands::live_open_page,
             alvanista::alvanista_connect,
             alvanista::alvanista_status,
             alvanista::alvanista_cached_status,
@@ -714,7 +720,16 @@ pub fn run() {
         // flush periódico (10s) protegia. Idempotente se já não há jogo.
         tauri::RunEvent::ExitRequested { .. } => {
             tauri::async_runtime::block_on(async {
-                crate::live::on_game_unloaded().await;
+                // A transmissão primeiro, com teto: o app não espera mais que isto por ela.
+                if tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    crate::live::on_app_exit(app_handle),
+                )
+                .await
+                .is_err()
+                {
+                    log::warn!(target: "live", "o encerramento da transmissão passou de 2 s ao fechar o app");
+                }
                 gamelog::on_game_unloaded(app_handle).await;
                 presence::on_app_exit(app_handle).await;
             });

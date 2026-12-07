@@ -4,12 +4,10 @@
 //! vídeo e o `poll_frame`) e os dois precisam enxergar a mesma marca de placa de vídeo.
 
 pub mod api;
+pub mod commands;
 pub mod dev;
 pub mod machine;
 pub mod pipeline;
-// Os comandos e o ciclo de vida do app que montam o condutor vêm a seguir; até lá nada fora dos
-// testes o chama.
-#[allow(dead_code)]
 pub mod session;
 pub mod whip;
 
@@ -35,14 +33,33 @@ pub fn offer_frame(frame: &domain::frame_source::Frame) {
     tap().offer(frame);
 }
 
-/// Um jogo está sendo descarregado: encerra a transmissão de desenvolvimento, se houver, e
-/// zera a marca de placa de vídeo. Um quadro de placa de vídeo do jogo antigo que chegue
-/// depois liga a marca de novo; ela se desfaz sozinha depois de
+/// O que sobra a fazer, com ou sem transmissão: encerra a transmissão de desenvolvimento, se
+/// houver, e zera a marca de placa de vídeo. Um quadro de placa de vídeo do jogo antigo que
+/// chegue depois liga a marca de novo; ela se desfaz sozinha depois de
 /// `live_feed::GPU_MARK_HEAL_FRAMES` quadros de CPU seguidos do jogo seguinte (cerca de 1,5 s
 /// a 60 quadros por segundo).
-pub async fn on_game_unloaded() {
+async fn reset_local() {
     dev::stop_if_running().await;
     tap().reset_session();
+}
+
+/// Um jogo está sendo descarregado: encerra a transmissão no ar (volta depois de o `live/end`
+/// ter sido tentado e a mídia parada), se o serviço existe, e então zera o resto.
+pub async fn on_game_unloaded(app: &tauri::AppHandle) {
+    if let Some(service) = commands::service_of(app) {
+        service.game_unloaded().await;
+    }
+    reset_local().await;
+}
+
+/// O app está fechando. Como `on_game_unloaded`, mas o `live/end` tem o orçamento curto de saída
+/// e o DELETE do recurso de mídia é esperado, porque depois disto o processo acaba. Quem chama
+/// põe um teto em volta.
+pub async fn on_app_exit(app: &tauri::AppHandle) {
+    if let Some(service) = commands::service_of(app) {
+        service.app_exiting().await;
+    }
+    reset_local().await;
 }
 
 #[cfg(test)]
@@ -85,7 +102,7 @@ mod tests {
         );
         assert!(std::ptr::eq(tap(), tap()));
 
-        on_game_unloaded().await;
+        reset_local().await;
         assert!(!tap().gpu_session());
     }
 }
