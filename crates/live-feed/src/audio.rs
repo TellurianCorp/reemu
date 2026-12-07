@@ -19,8 +19,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use audio_desktop::{RateControl, Resampler};
 
 use crate::{
-    AUDIO_CHUNK_FRAMES, AUDIO_RATE, RATE_CORRECTION_MAX, RATE_INTEGRAL_GAIN, RING_CAPACITY_MS,
-    RING_TARGET_MS,
+    AUDIO_CHUNK_FRAMES, AUDIO_RATE, RATE_CORRECTION_MAX, RATE_INTEGRAL_GAIN,
+    RATE_NOMINAL_MAX_DEVIATION, RATE_SNAP_THRESHOLD, RATE_SNAP_WINDOWS, RATE_WINDOW_CHUNKS,
+    RING_CAPACITY_MS, RING_TARGET_MS,
 };
 
 /// Amostras intercaladas (dois canais) de um bloco de saída.
@@ -35,6 +36,11 @@ fn frames_in(rate: u32, ms: u32) -> usize {
     (u64::from(rate) * u64::from(ms) / 1000) as usize
 }
 
+/// Quadros que cabem em `ms` milissegundos na taxa nominal `rate`, que pode não ser inteira.
+fn nominal_frames(rate: f64, ms: u32) -> usize {
+    (rate * f64::from(ms) / 1000.0) as usize
+}
+
 /// O anel dividido entre a thread de áudio e o escritor do som.
 struct Ring {
     /// Quadros estéreo, do mais antigo ao mais novo.
@@ -45,6 +51,9 @@ struct Ring {
     capacity: usize,
     /// Quadros jogados fora por anel cheio ou troca de taxa.
     dropped: u64,
+    /// Quadros entregues ao `push` desde o começo, tenham ficado no anel ou não: é o que o
+    /// jogo de fato produz, e dele sai a taxa medida.
+    delivered: u64,
 }
 
 /// Toma a trava do anel. Ninguém entra em pânico com ela tomada, mas uma trava
@@ -68,6 +77,7 @@ impl AudioInput {
         }
         let mut guard = lock(&self.ring);
         let ring = &mut *guard;
+        ring.delivered += frames as u64;
         if ring.rate != rate {
             // O que havia era de outra taxa e não se mistura com o que chegou.
             ring.dropped += ring.frames.len() as u64;
@@ -116,8 +126,20 @@ pub struct AudioPacer {
     pending: Vec<f32>,
     /// Parte integral da correção de ritmo: o desvio do relógio aprendido até aqui.
     integral: f32,
-    /// Taxa declarada a que a parte integral se refere; zero antes da primeira tomada.
+    /// Taxa declarada a que a parte integral e a taxa nominal se referem; zero antes de
+    /// o primeiro bloco ver o anel com som.
     rate: u32,
+    /// Taxa em que o anel e a conversão contam o som: a declarada, até o jogo entregar de
+    /// forma sustentada outra taxa.
+    nominal: f64,
+    /// Blocos pedidos na janela de medida corrente.
+    window_chunks: u32,
+    /// `delivered` do anel no começo da janela corrente.
+    window_start: u64,
+    /// Janelas seguidas fora do limite do mesmo lado, e a soma das taxas medidas nelas.
+    streak_len: u32,
+    streak_above: bool,
+    streak_sum: f64,
     silence_frames: u64,
     underruns: u64,
 }
@@ -129,6 +151,7 @@ pub fn audio_pair() -> (AudioInput, AudioPacer) {
         rate: 0,
         capacity: 1,
         dropped: 0,
+        delivered: 0,
     }));
     let pacer = AudioPacer {
         ring: Arc::clone(&ring),
@@ -140,6 +163,12 @@ pub fn audio_pair() -> (AudioInput, AudioPacer) {
         pending: Vec::with_capacity(CHUNK_SAMPLES * 2),
         integral: 0.0,
         rate: 0,
+        nominal: 0.0,
+        window_chunks: 0,
+        window_start: 0,
+        streak_len: 0,
+        streak_above: false,
+        streak_sum: 0.0,
         silence_frames: 0,
         underruns: 0,
     };
@@ -149,10 +178,11 @@ pub fn audio_pair() -> (AudioInput, AudioPacer) {
 impl AudioPacer {
     /// Preenche `out` com o próximo bloco de 20 ms.
     pub fn next_chunk(&mut self, out: &mut [i16; AUDIO_CHUNK_FRAMES * 2]) {
+        self.measure_rate();
         if !self.playing {
             let ring = lock(&self.ring);
             let level = ring.frames.len();
-            self.playing = level > 0 && level >= frames_in(ring.rate, RING_TARGET_MS);
+            self.playing = level > 0 && level >= nominal_frames(self.nominal, RING_TARGET_MS);
             drop(ring);
             if !self.playing {
                 out.fill(0);
@@ -218,6 +248,77 @@ impl AudioPacer {
         }
     }
 
+    /// Taxa em que o som trata o que o jogo entrega, em Hz.
+    #[cfg(test)]
+    pub(crate) fn nominal_rate(&self) -> f64 {
+        self.nominal
+    }
+
+    /// A taxa declarada passou a ser `rate`: é outra fonte, e nem o desvio aprendido nem a
+    /// taxa medida valem para ela. A janela de medida recomeça daqui.
+    fn adopt_rate(&mut self, rate: u32, delivered: u64) {
+        self.rate = rate;
+        self.integral = 0.0;
+        self.nominal = f64::from(rate);
+        self.window_chunks = 0;
+        self.window_start = delivered;
+        self.streak_len = 0;
+    }
+
+    /// Conta um bloco na janela de medida e, ao fechá-la, compara a taxa que o jogo entregou
+    /// com a nominal. Só uma fonte que foge da nominal por janelas seguidas, do mesmo lado,
+    /// e dentro do limite da declarada move a nominal: um escritor que se atrasa e recupera
+    /// faz uma janela ler a mais e a seguinte a menos, e isso não move nada. Sem relógio: a
+    /// janela são blocos pedidos, e o relógio de quem pede é a agenda.
+    fn measure_rate(&mut self) {
+        let (rate, delivered) = {
+            let ring = lock(&self.ring);
+            (ring.rate, ring.delivered)
+        };
+        if rate == 0 {
+            return;
+        }
+        if rate != self.rate {
+            self.adopt_rate(rate, delivered);
+            return;
+        }
+        self.window_chunks += 1;
+        if self.window_chunks < RATE_WINDOW_CHUNKS {
+            return;
+        }
+        let window_secs =
+            f64::from(RATE_WINDOW_CHUNKS) * AUDIO_CHUNK_FRAMES as f64 / f64::from(AUDIO_RATE);
+        let measured = (delivered - self.window_start) as f64 / window_secs;
+        self.window_chunks = 0;
+        self.window_start = delivered;
+
+        let deviation = measured / self.nominal - 1.0;
+        if deviation.abs() <= f64::from(RATE_SNAP_THRESHOLD) {
+            self.streak_len = 0;
+            return;
+        }
+        let above = deviation > 0.0;
+        if self.streak_len > 0 && above != self.streak_above {
+            self.streak_len = 0;
+        }
+        if self.streak_len == 0 {
+            self.streak_above = above;
+            self.streak_sum = 0.0;
+        }
+        self.streak_len += 1;
+        self.streak_sum += measured;
+        if self.streak_len < RATE_SNAP_WINDOWS {
+            return;
+        }
+        let mean = self.streak_sum / f64::from(self.streak_len);
+        self.streak_len = 0;
+        let from_declared = mean / f64::from(self.rate) - 1.0;
+        if from_declared.abs() <= f64::from(RATE_NOMINAL_MAX_DEVIATION) {
+            self.nominal = mean;
+            self.integral = 0.0;
+        }
+    }
+
     /// Quadros guardados no anel agora, na taxa declarada.
     pub(crate) fn level_frames(&self) -> usize {
         lock(&self.ring).frames.len()
@@ -227,7 +328,9 @@ impl AudioPacer {
     /// razão de conversão a usar com ela. `None` com o anel vazio. Com `integrate`, a
     /// parte integral da correção dá o passo deste bloco.
     fn take(&mut self, missing: usize, integrate: bool) -> Option<f64> {
-        let mut guard = lock(&self.ring);
+        // Uma segunda posse do anel, para a trava não emprestar `self` enquanto ele muda.
+        let shared = Arc::clone(&self.ring);
+        let mut guard = lock(&shared);
         let ring = &mut *guard;
         let level = ring.frames.len();
         if level == 0 || ring.rate == 0 {
@@ -235,12 +338,12 @@ impl AudioPacer {
         }
         if ring.rate != self.rate {
             // Outra taxa declarada é outra fonte: o desvio aprendido não vale para ela.
-            self.rate = ring.rate;
-            self.integral = 0.0;
+            self.adopt_rate(ring.rate, ring.delivered);
         }
-        // Anel acima do alvo (metade da capacidade): correção negativa, cada quadro de
-        // saída consome mais entrada.
-        let fill = level as f32 / ring.capacity as f32;
+        // Anel acima do alvo (metade da capacidade na taxa nominal): correção negativa, cada
+        // quadro de saída consome mais entrada. Com a nominal igual à declarada, a capacidade
+        // do anel e a de referência são a mesma.
+        let fill = level as f32 / nominal_frames(self.nominal, RING_CAPACITY_MS) as f32;
         let proportional = self.control.factor(fill) - 1.0;
         if integrate {
             self.integral = (self.integral + RATE_INTEGRAL_GAIN * (0.5 - fill))
@@ -248,7 +351,7 @@ impl AudioPacer {
         }
         let correction =
             (proportional + self.integral).clamp(-RATE_CORRECTION_MAX, RATE_CORRECTION_MAX);
-        let ratio = f64::from(AUDIO_RATE) / f64::from(ring.rate) * f64::from(1.0 + correction);
+        let ratio = f64::from(AUDIO_RATE) / self.nominal * f64::from(1.0 + correction);
         // Duas a mais cobrem o quadro que o conversor segura para interpolar.
         let wanted = (missing as f64 / ratio).ceil() as usize + 2;
         self.taken.clear();
@@ -485,6 +588,122 @@ mod tests {
             assert_eq!(end.silence_frames, settled.silence_frames, "{seen}");
             assert!(lowest >= 1 && highest <= 119, "{seen}");
         }
+    }
+
+    /// Roda `chunks` blocos de uma fonte que declara `nominal` Hz e entrega `nominal × factor`,
+    /// devolvendo os contadores de cada bloco.
+    fn run(sim: &mut Sim, nominal: u32, factor: f64, chunks: usize) -> Vec<AudioCounters> {
+        (0..chunks).map(|_| sim.step(nominal, factor)).collect()
+    }
+
+    /// `level_ms` dos contadores é lido depois da tomada e em milissegundos da taxa declarada;
+    /// numa fonte 20% lenta, o fundo do ciclo (53 ms nominais antes da tomada, 20 ms a menos
+    /// depois) cai a 28 ms declarados mesmo com o anel no alvo. A faixa de 30 a 90 ms vale na
+    /// taxa nominal, que é a em que o anel é governado.
+    fn in_nominal_ms(sim: &Sim, level_ms: u32) -> bool {
+        let nominal_ms = f64::from(level_ms) * f64::from(sim.pacer.rate) / sim.pacer.nominal_rate();
+        (30.0..=90.0).contains(&nominal_ms)
+    }
+
+    #[test]
+    fn a_source_twenty_percent_fast_settles_without_drops() {
+        let mut sim = Sim::new();
+        let counters = run(&mut sim, 48_000, 1.2, 3000);
+        let at_10s = counters[499];
+        let end = counters[2999];
+        let seen = format!(
+            "aos 10 s {at_10s:?}, no fim {end:?}, nominal {}",
+            sim.pacer.nominal_rate()
+        );
+        assert_eq!(at_10s.dropped_frames, end.dropped_frames, "{seen}");
+        assert_eq!(at_10s.silence_frames, end.silence_frames, "{seen}");
+        assert!(in_nominal_ms(&sim, end.level_ms), "{seen}");
+        assert!(
+            (57_000.0..=58_200.0).contains(&sim.pacer.nominal_rate()),
+            "{seen}"
+        );
+    }
+
+    #[test]
+    fn a_source_twenty_percent_slow_settles_without_silence() {
+        let mut sim = Sim::new();
+        let mut tail = Vec::new();
+        let mut counters = Vec::new();
+        for chunk in 0..3000 {
+            counters.push(sim.step(48_000, 0.8));
+            if chunk >= 2500 {
+                tail.push(sim.before_take_ms);
+            }
+        }
+        let at_10s = counters[499];
+        let end = counters[2999];
+        let seen = format!(
+            "aos 10 s {at_10s:?}, no fim {end:?}, nominal {}, antes da tomada de {:.1} a {:.1} ms nominais",
+            sim.pacer.nominal_rate(),
+            tail.iter().copied().fold(f64::MAX, f64::min) * 48_000.0 / sim.pacer.nominal_rate(),
+            tail.iter().copied().fold(0.0, f64::max) * 48_000.0 / sim.pacer.nominal_rate(),
+        );
+        assert_eq!(at_10s.dropped_frames, end.dropped_frames, "{seen}");
+        assert_eq!(at_10s.silence_frames, end.silence_frames, "{seen}");
+        assert!(in_nominal_ms(&sim, end.level_ms), "{seen}");
+        assert!(
+            (38_000.0..=38_800.0).contains(&sim.pacer.nominal_rate()),
+            "{seen}"
+        );
+    }
+
+    #[test]
+    fn a_source_at_the_declared_rate_never_moves_the_nominal() {
+        let mut sim = Sim::new();
+        for chunk in 0..3000 {
+            sim.step(48_000, 1.0);
+            assert_eq!(sim.pacer.nominal_rate(), 48_000.0, "bloco {chunk}");
+        }
+    }
+
+    #[test]
+    fn a_stalled_writer_does_not_move_the_nominal() {
+        let mut sim = Sim::new();
+        // Um segundo de rajadas sem nenhum bloco pedido: o escritor travou.
+        for _ in 0..60 {
+            sim.push(sim.pushes, 48_000.0, 48_000);
+            sim.pushes += 1;
+        }
+        // Os blocos atrasados saem de uma vez, sem rajada nenhuma entre eles; ao fim os
+        // dois relógios simulados estão de novo no mesmo instante (1 s).
+        for _ in 0..50 {
+            sim.chunk(48_000);
+        }
+        let mut seen = Vec::new();
+        for _ in 0..500 {
+            sim.step(48_000, 1.0);
+            seen.push(sim.pacer.nominal_rate());
+        }
+        assert!(
+            seen.iter().all(|&n| n == 48_000.0),
+            "nominal viu {:?}",
+            seen.iter().copied().fold(f64::NAN, f64::max)
+        );
+    }
+
+    #[test]
+    fn a_source_twice_as_fast_keeps_the_nominal_and_drops() {
+        let mut sim = Sim::new();
+        let counters = run(&mut sim, 48_000, 2.0, 500);
+        assert_eq!(sim.pacer.nominal_rate(), 48_000.0);
+        assert!(counters[499].dropped_frames > counters[249].dropped_frames);
+    }
+
+    #[test]
+    fn a_declared_rate_change_resets_the_nominal() {
+        let mut sim = Sim::new();
+        run(&mut sim, 44_100, 1.2, 250);
+        assert!(
+            sim.pacer.nominal_rate() > 50_000.0,
+            "a fonte rápida moveu a nominal"
+        );
+        run(&mut sim, 32_040, 1.0, 3);
+        assert_eq!(sim.pacer.nominal_rate(), 32_040.0);
     }
 
     #[test]

@@ -46,6 +46,15 @@ pub const RATE_CORRECTION_MAX: f32 = 0.01;
 /// Ganho da parte integral da correção de ritmo do som: quanto ela anda a cada bloco
 /// por unidade de erro de enchimento do anel.
 pub const RATE_INTEGRAL_GAIN: f32 = 1.0e-4;
+/// Blocos de 20 ms em cada janela em que o som mede a taxa que o jogo entrega (2 s de agenda).
+pub const RATE_WINDOW_CHUNKS: u32 = 100;
+/// Desvio relativo, entre a taxa medida e a nominal, acima do qual a janela conta como fora.
+pub const RATE_SNAP_THRESHOLD: f32 = 0.015;
+/// Janelas seguidas, do mesmo lado, fora do limite para a taxa nominal ir até a medida.
+pub const RATE_SNAP_WINDOWS: u32 = 2;
+/// Quanto a taxa nominal pode se afastar da declarada (25%); além disso é avanço rápido ou
+/// câmera lenta, não um core que declara errado, e o som continua descartando.
+pub const RATE_NOMINAL_MAX_DEVIATION: f32 = 0.25;
 /// Quantos quadros de imagem o atraso de vídeo segura.
 pub const VIDEO_DELAY_SLOTS: usize = 1;
 /// A partir deste número de pixels o quadro é "grande" e amostrado a 30 por segundo.
