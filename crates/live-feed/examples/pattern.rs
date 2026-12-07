@@ -80,6 +80,8 @@ fn run(url: &str, duration: Duration) -> Result<(), String> {
     let mut config = FeederConfig::new(ffmpeg, intake.video_port(), intake.audio_port());
     config.stats_interval = STATS_EVERY;
     let feeder = Feeder::start(config, &tap).map_err(|e| format!("alimentador: {e}"))?;
+    // O publicador carimba os pacotes pelo tempo de mídia, contado deste instante.
+    intake.set_media_origin(feeder.time_zero());
     log(t0, "alimentador no ar (FFmpeg rodando)");
 
     let stop = Arc::new(AtomicBool::new(false));

@@ -70,6 +70,12 @@ pub fn check_codecs(ffmpeg: &Path) -> Result<CodecCheck, FeedError> {
 }
 
 /// A linha de comando do FFmpeg: imagem pelo `stdin`, som pela porta TCP local, RTP nas portas dadas.
+///
+/// Cada trilha tem o seu multiplexador RTP, com a sua saída: um `tee` só para as duas segura
+/// cada quadro de imagem até chegar o som do mesmo instante, e a imagem sai em grupos de dois
+/// ou três quadros. Com saídas separadas, cada pacote sai assim que o seu codificador o entrega.
+/// Todas as saídas são RTP, e por isso o FFmpeg escreve um SDP no `stdout`, que `spawn_encoder`
+/// descarta.
 pub fn encoder_args(
     p: &FeedParams,
     sound_port: u16,
@@ -80,9 +86,8 @@ pub fn encoder_args(
     let fps = p.fps.to_string();
     let kbps = format!("{}k", p.video_kbps);
     let bufsize = format!("{}k", p.video_kbps * 2);
-    let tee = format!(
-        "[select=v:f=rtp:payload_type=96]rtp://127.0.0.1:{video_rtp}?pkt_size=1200|[select=a:f=rtp:payload_type=111]rtp://127.0.0.1:{audio_rtp}?pkt_size=1200"
-    );
+    let video_out = format!("rtp://127.0.0.1:{video_rtp}?pkt_size=1200");
+    let audio_out = format!("rtp://127.0.0.1:{audio_rtp}?pkt_size=1200");
     let mut args: Vec<String> = Vec::new();
     let mut add = |items: &[&str]| args.extend(items.iter().map(|s| s.to_string()));
     add(&["-hide_banner", "-loglevel", "warning"]);
@@ -90,8 +95,9 @@ pub fn encoder_args(
     add(&["-framerate", &fps, "-i", "pipe:0"]);
     add(&["-f", "s16le", "-ar", "48000", "-ac", "2", "-i"]);
     add(&[&format!("tcp://127.0.0.1:{sound_port}")]);
-    add(&["-map", "0:v:0", "-map", "1:a:0"]);
     add(&[
+        "-map",
+        "0:v:0",
         "-c:v",
         "libx264",
         "-profile:v",
@@ -111,9 +117,12 @@ pub fn encoder_args(
         "0",
     ]);
     add(&["-b:v", &kbps, "-maxrate", &kbps, "-bufsize", &bufsize]);
-    add(&["-c:a", "libopus", "-ar", "48000", "-ac", "2"]);
+    add(&["-f", "rtp", "-payload_type", "96", &video_out]);
+    add(&[
+        "-map", "1:a:0", "-c:a", "libopus", "-ar", "48000", "-ac", "2",
+    ]);
     add(&["-b:a", &format!("{}k", p.audio_kbps)]);
-    add(&["-f", "tee", &tee]);
+    add(&["-f", "rtp", "-payload_type", "111", &audio_out]);
     args
 }
 
@@ -285,21 +294,33 @@ mod tests {
     }
 
     #[test]
+    fn encoder_args_have_one_rtp_output_per_track() {
+        let args = encoder_args(&FeedParams::recommended(), 5004, 6000, 6002);
+        let pos = |needle: &str| args.iter().position(|a| a == needle).expect(needle);
+        let video = pos("rtp://127.0.0.1:6000?pkt_size=1200");
+        let audio = pos("rtp://127.0.0.1:6002?pkt_size=1200");
+        assert!(args.iter().all(|a| !a.contains("tee")));
+        assert!(pos("0:v:0") < video && video < pos("1:a:0") && pos("1:a:0") < audio);
+        assert_eq!(args[video - 1], "96");
+        assert_eq!(args[audio - 1], "111");
+        assert_eq!(args.iter().filter(|a| *a == "rtp").count(), 2);
+    }
+
+    #[test]
     fn args_are_the_measured_command() {
         let mut want = Vec::new();
         for line in [
             "-hide_banner -loglevel warning",
             "-f rawvideo -pix_fmt rgba -s 1280x720 -framerate 30 -i pipe:0",
             "-f s16le -ar 48000 -ac 2 -i tcp://127.0.0.1:5000",
-            "-map 0:v:0 -map 1:a:0",
-            "-c:v libx264 -profile:v baseline -pix_fmt yuv420p -preset veryfast -tune zerolatency",
+            "-map 0:v:0 -c:v libx264 -profile:v baseline -pix_fmt yuv420p -preset veryfast -tune zerolatency",
             "-bf 0 -g 30 -keyint_min 30 -sc_threshold 0 -b:v 2500k -maxrate 2500k -bufsize 5000k",
-            "-c:a libopus -ar 48000 -ac 2 -b:a 96k",
-            "-f tee",
+            "-f rtp -payload_type 96 rtp://127.0.0.1:6000?pkt_size=1200",
+            "-map 1:a:0 -c:a libopus -ar 48000 -ac 2 -b:a 96k",
+            "-f rtp -payload_type 111 rtp://127.0.0.1:6002?pkt_size=1200",
         ] {
             want.extend(words(line));
         }
-        want.push("[select=v:f=rtp:payload_type=96]rtp://127.0.0.1:6000?pkt_size=1200|[select=a:f=rtp:payload_type=111]rtp://127.0.0.1:6002?pkt_size=1200".to_string());
         assert_eq!(
             encoder_args(&FeedParams::recommended(), 5000, 6000, 6002),
             want

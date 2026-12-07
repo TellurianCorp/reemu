@@ -137,6 +137,8 @@ pub struct Feeder {
     /// Soltar este lado acorda o supervisor para ele encerrar.
     wake: Option<Sender<()>>,
     threads: Vec<JoinHandle<()>>,
+    /// O tempo zero dos dois relógios.
+    zero: Instant,
 }
 
 impl Feeder {
@@ -166,6 +168,13 @@ impl Feeder {
             stats_interval: config.stats_interval,
         };
         run(io, config.params, timing, tap)
+    }
+
+    /// O instante do tempo zero: quando o FFmpeg abriu as duas entradas. O quadro `k` da imagem
+    /// e o bloco `j` do som estão na agenda de `zero + k / fps` e `zero + j × 20 ms`; é daí que o
+    /// publicador conta o tempo de mídia. Não muda durante a transmissão.
+    pub fn time_zero(&self) -> Instant {
+        self.zero
     }
 
     /// Onde o gancho de som do jogo entrega as amostras.
@@ -220,8 +229,6 @@ pub(crate) fn run(
             return Err(e);
         }
     };
-    // A torneira nasce com a contagem zerada ao anexar; a base guarda o que já estiver lá.
-    let dropped_base = tap.dropped();
     let shared = Arc::new(Shared::new(tap.clone(), process));
     let mut threads = Vec::with_capacity(3);
     let parts = Parts {
@@ -230,15 +237,15 @@ pub(crate) fn run(
         sound,
         params,
         timing,
-        dropped_base,
     };
     match launch(&shared, &mut threads, parts) {
-        Ok((audio, events, wake)) => Ok(Feeder {
+        Ok((audio, events, wake, zero)) => Ok(Feeder {
             shared,
             audio,
             events,
             wake: Some(wake),
             threads,
+            zero,
         }),
         Err(e) => {
             shared.halt();
@@ -257,23 +264,22 @@ struct Parts {
     sound: TcpListener,
     params: FeedParams,
     timing: Timing,
-    dropped_base: u64,
 }
 
 /// Sobe as três threads na ordem que o FFmpeg pede. Cada thread que sobe entra em
-/// `threads`; num erro, quem chamou desfaz a partida e espera o que já subiu.
+/// `threads`; num erro, quem chamou desfaz a partida e espera o que já subiu. Devolve também o
+/// tempo zero.
 fn launch(
     shared: &Arc<Shared>,
     threads: &mut Vec<JoinHandle<()>>,
     parts: Parts,
-) -> Result<(AudioInput, Receiver<FeedEvent>, Sender<()>), FeedError> {
+) -> Result<(AudioInput, Receiver<FeedEvent>, Sender<()>, Instant), FeedError> {
     let Parts {
         picture,
         frames,
         sound,
         params,
         timing,
-        dropped_base,
     } = parts;
     let fps = params.fps.max(1);
     // Solto sem envio (qualquer erro abaixo), a thread do vídeo desiste depois do quadro preto.
@@ -316,13 +322,12 @@ fn launch(
         zero,
         fps,
         timing,
-        dropped_base,
         events: events_tx,
     };
     threads.push(spawn("live-feed-supervisor", move || {
         supervisor.run(&wake_rx)
     })?);
-    Ok((audio, events, wake))
+    Ok((audio, events, wake, zero))
 }
 
 /// Espera o FFmpeg conectar na porta do som, vigiando o processo e o prazo.
@@ -424,7 +429,13 @@ struct Shared {
     audio: Position,
     pacer: Mutex<PacerCounters>,
     sound_counters: Mutex<AudioCounters>,
+    /// O que a torneira já tinha descartado quando a thread do vídeo recebeu o tempo zero;
+    /// `NOT_YET` até lá. O que ela descarta antes disso é a partida, não a transmissão.
+    dropped_at_zero: AtomicU64,
 }
+
+/// `dropped_at_zero` antes de a thread do vídeo receber o tempo zero.
+const NOT_YET: u64 = u64::MAX;
 
 impl Shared {
     fn new(tap: FrameTap, process: Box<dyn Encoder>) -> Self {
@@ -438,6 +449,15 @@ impl Shared {
             audio: Position::default(),
             pacer: Mutex::new(PacerCounters::default()),
             sound_counters: Mutex::new(AudioCounters::default()),
+            dropped_at_zero: AtomicU64::new(NOT_YET),
+        }
+    }
+
+    /// Quadros que a torneira descartou desde que a thread do vídeo recebeu o tempo zero.
+    fn frames_dropped(&self) -> u64 {
+        match self.dropped_at_zero.load(Ordering::Acquire) {
+            NOT_YET => 0,
+            base => self.tap.dropped().saturating_sub(base),
         }
     }
 
@@ -506,6 +526,10 @@ impl VideoWriter {
         loop {
             match zero.try_recv() {
                 Ok(at) => {
+                    // Daqui em diante o que a torneira descartar conta para a transmissão.
+                    self.shared
+                        .dropped_at_zero
+                        .store(self.shared.tap.dropped(), Ordering::Release);
                     if let Some(frame) = newest {
                         self.pacer.push(frame);
                     }
@@ -597,7 +621,6 @@ struct Supervisor {
     zero: Instant,
     fps: u32,
     timing: Timing,
-    dropped_base: u64,
     events: Sender<FeedEvent>,
 }
 
@@ -696,7 +719,7 @@ impl Supervisor {
             frames_repeated: pacer.repeated,
             frames_blended: pacer.blended,
             frames_refused: pacer.refused,
-            frames_dropped: self.shared.tap.dropped().saturating_sub(self.dropped_base),
+            frames_dropped: self.shared.frames_dropped(),
             chunks_out: self.shared.audio.next(),
             sound: *lock(&self.shared.sound_counters),
             backlog_ms: u32::try_from(self.backlog(now).as_millis()).unwrap_or(u32::MAX),
@@ -852,6 +875,9 @@ mod tests {
         HoldsZero,
         /// Lê o primeiro quadro e sai com o código 3, sem conectar na porta do som.
         DiesBeforeConnecting,
+        /// Só começa a ler o primeiro quadro quando o teste solta; depois, como o `Normal`: a
+        /// escrita do quadro preto fica presa e a torneira enche.
+        SlowFirstRead,
     }
 
     /// O código de saída do modo `DiesBeforeConnecting`.
@@ -959,6 +985,9 @@ mod tests {
     fn read_picture(fake: Arc<Fake>, mut pipe: PipeReader, addr: SocketAddr, mode: Mode) {
         if mode == Mode::NeverReads {
             fake.wait_exit();
+            return close_picture(&fake, pipe);
+        }
+        if mode == Mode::SlowFirstRead && !fake.wait_release() {
             return close_picture(&fake, pipe);
         }
         let mut buf = vec![0u8; FRAME_LEN * 2];
@@ -1333,8 +1362,9 @@ mod tests {
                 let frame = game_frame(200);
                 for _ in 0..12 {
                     tap.offer(&frame);
-                    // O ritmo do jogo, 60 quadros por segundo, não uma espera.
-                    thread::sleep(Duration::from_millis(16));
+                    // O ritmo do jogo, não uma espera; a margem de 33 ms não depende de
+                    // agendamento fino.
+                    thread::sleep(Duration::from_millis(33));
                 }
                 fake.release();
                 held
@@ -1345,6 +1375,56 @@ mod tests {
         let stats = stats_within(&feeder, Duration::from_secs(2), |_| true);
         feeder.stop();
         assert!(held, "o codificador de mentira não leu o quadro preto");
+        let stats = stats.expect("um Stats");
+        assert_eq!(stats.frames_dropped, 0, "{stats:?}");
+    }
+
+    #[test]
+    fn time_zero_is_when_the_encoder_opened_both_inputs() {
+        let tap = FrameTap::new();
+        let (fake, io) = FakeEncoder::start(Mode::Normal);
+        let before = Instant::now();
+        let feeder = run(io, params(), timing(), &tap).unwrap_or_else(|e| panic!("partida: {e}"));
+        let after = Instant::now();
+        let zero = feeder.time_zero();
+        let connected = fake.connected_at().expect("conectou");
+        let again = feeder.time_zero();
+        feeder.stop();
+        assert!(before <= zero && zero <= after, "fora da partida");
+        assert!(
+            connected <= zero,
+            "o tempo zero veio antes da conexão do som"
+        );
+        assert_eq!(zero, again);
+    }
+
+    #[test]
+    fn frames_offered_while_the_first_frame_is_being_written_are_not_counted_as_dropped() {
+        let tap = FrameTap::new();
+        let (fake, io) = FakeEncoder::start(Mode::SlowFirstRead);
+        let quick = Timing {
+            stats_interval: Duration::from_millis(300),
+            ..timing()
+        };
+        let game = {
+            let (tap, fake) = (tap.clone(), fake.share());
+            thread::spawn(move || {
+                let frame = game_frame(200);
+                // Com o quadro preto preso na escrita, a torneira guarda um quadro e descarta o
+                // resto; só então o codificador de mentira começa a ler.
+                let full = wait_for(Duration::from_secs(2), || {
+                    tap.offer(&frame);
+                    tap.dropped() >= 3
+                });
+                fake.release();
+                full
+            })
+        };
+        let feeder = run(io, params(), quick, &tap).unwrap_or_else(|e| panic!("partida: {e}"));
+        let full = game.join().expect("a thread do jogo");
+        let stats = stats_within(&feeder, Duration::from_secs(2), |_| true);
+        feeder.stop();
+        assert!(full, "a torneira não chegou a descartar quadros");
         let stats = stats.expect("um Stats");
         assert_eq!(stats.frames_dropped, 0, "{stats:?}");
     }

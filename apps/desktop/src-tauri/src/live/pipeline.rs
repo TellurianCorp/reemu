@@ -139,6 +139,9 @@ impl Pipeline {
             feed.params = params;
             feed.stats_interval = FEED_STATS_INTERVAL;
             let feeder = Feeder::start(feed, super::tap())?;
+            // O publicador carimba os pacotes pelo tempo de mídia, contado do tempo zero do
+            // alimentador.
+            intake.set_media_origin(feeder.time_zero());
             Ok((intake, feeder))
         })
         .await
