@@ -9,6 +9,10 @@
 //! no jogo seguinte. A espera do primeiro `Connected` (15 s) é da `Pipeline`; a de um novo
 //! `Connected` 10 s depois de um `Disconnected` é dele, que então encerra a transmissão. O endereço pode levar a credencial de publicação: nunca vai para
 //! o log.
+//!
+//! Com `REEMU_LIVE_DEV_SWAP_AFTER_SECS` (também só em build de depuração), a transmissão no ar
+//! troca o publicador uma vez, para o mesmo endereço, essa quantidade de segundos depois do
+//! primeiro `Connected`: exercita a troca com o codificador rodando.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -24,6 +28,9 @@ use crate::commands::AppState;
 
 /// A variável com o recurso WHIP do gatilho.
 pub const DEV_WHIP_URL_ENV: &str = "REEMU_LIVE_DEV_WHIP_URL";
+/// A variável, também só de depuração, com os segundos que a transmissão no ar espera antes de
+/// trocar o publicador, uma vez, para o mesmo endereço.
+pub const DEV_SWAP_AFTER_SECS_ENV: &str = "REEMU_LIVE_DEV_SWAP_AFTER_SECS";
 
 /// De quanto em quanto tempo o vigia olha a sessão e a transmissão.
 const TICK: Duration = Duration::from_millis(500);
@@ -47,6 +54,14 @@ pub(crate) fn requested_url(debug_build: bool, value: Option<&str>) -> Option<St
     matches!(url.scheme(), "http" | "https").then(|| value.to_owned())
 }
 
+/// A espera da troca de publicador do gatilho, só em build de depuração: um número de segundos.
+pub(crate) fn requested_swap_after(debug_build: bool, value: Option<&str>) -> Option<Duration> {
+    if !debug_build {
+        return None;
+    }
+    value?.trim().parse().ok().map(Duration::from_secs)
+}
+
 /// Liga o vigia do gatilho, se pedido. Chamado uma vez no `setup`.
 pub fn spawn_if_requested(app: &tauri::AppHandle) {
     let value = std::env::var(DEV_WHIP_URL_ENV).ok();
@@ -54,7 +69,12 @@ pub fn spawn_if_requested(app: &tauri::AppHandle) {
         return;
     };
     info!(target: "live", "gatilho de desenvolvimento da transmissão ligado ({DEV_WHIP_URL_ENV})");
-    tauri::async_runtime::spawn(watch(app.clone(), url));
+    let swap_value = std::env::var(DEV_SWAP_AFTER_SECS_ENV).ok();
+    let swap_after = requested_swap_after(cfg!(debug_assertions), swap_value.as_deref());
+    if swap_after.is_some() {
+        info!(target: "live", "troca de publicador de desenvolvimento ligada ({DEV_SWAP_AFTER_SECS_ENV})");
+    }
+    tauri::async_runtime::spawn(watch(app.clone(), url, swap_after));
 }
 
 /// Encerra a transmissão de desenvolvimento, se houver uma.
@@ -69,11 +89,11 @@ pub(crate) async fn stop_if_running() {
 }
 
 /// O vigia: vive o app inteiro.
-async fn watch(app: tauri::AppHandle, url: String) {
+async fn watch(app: tauri::AppHandle, url: String, swap_after: Option<Duration>) {
     let mut watch = Watch::default();
     loop {
         tokio::time::sleep(TICK).await;
-        let streaming = report_events().await;
+        let streaming = report_events(&url).await;
         let idle = match app.try_state::<AppState>() {
             Some(state) => matches!(state.session.state(), SessionState::Idle),
             None => true,
@@ -87,14 +107,17 @@ async fn watch(app: tauri::AppHandle, url: String) {
             Step::NoteGpu => {
                 info!(target: "live", "este jogo desenha pela placa de vídeo e não transmite")
             }
-            Step::Start => start(&app, &url, game).await,
+            Step::Start => start(&app, &url, game, swap_after).await,
         }
     }
 }
 
 /// Registra o que a transmissão no ar contou e a encerra se ela acabou ou se uma das esperas
-/// da conexão venceu. `true` se ainda há uma transmissão.
-async fn report_events() -> bool {
+/// da conexão venceu. `true` se ainda há uma transmissão. Com a troca de publicador pedida e o
+/// tempo dela vencido, faz a troca para `url` aqui, com a trava de `RUNNING` na mão: um
+/// descarregamento do jogo espera os prazos da troca (resolução, POST e entrega, todos
+/// limitados) e depois para a transmissão.
+async fn report_events(url: &str) -> bool {
     let mut running = RUNNING.lock().await;
     let Some(live) = running.as_mut() else {
         return false;
@@ -105,6 +128,7 @@ async fn report_events() -> bool {
         match event {
             PipelineEvent::Connected => {
                 if live.link.connected() {
+                    live.swap.on_air(now);
                     info!(target: "live", "transmissão de desenvolvimento no ar");
                 } else {
                     info!(target: "live", "transmissão de desenvolvimento reconectada");
@@ -143,11 +167,20 @@ async fn report_events() -> bool {
         }
         return false;
     }
+    if live.swap.due(now) {
+        info!(target: "live", "transmissão de desenvolvimento: trocando o publicador");
+        match live.pipeline.swap_publisher(url, None).await {
+            Ok(()) => info!(target: "live", "transmissão de desenvolvimento: publicador trocado"),
+            Err(e) => {
+                warn!(target: "live", "transmissão de desenvolvimento: a troca falhou: {e}")
+            }
+        }
+    }
     true
 }
 
 /// Uma tentativa de transmitir o jogo `game`.
-async fn start(app: &tauri::AppHandle, url: &str, game: u64) {
+async fn start(app: &tauri::AppHandle, url: &str, game: u64, swap_after: Option<Duration>) {
     info!(target: "live", "transmissão de desenvolvimento: começando");
     let app_for_dir = app.clone();
     // Achar o FFmpeg roda o executável (`-version`): fica fora do runtime assíncrono.
@@ -179,6 +212,7 @@ async fn start(app: &tauri::AppHandle, url: &str, game: u64) {
                 *running = Some(Live {
                     pipeline,
                     link: Link::default(),
+                    swap: SwapTimer::new(swap_after),
                 });
             } else {
                 // O jogo foi descarregado durante a partida: esta transmissão já não é dele.
@@ -268,6 +302,42 @@ impl Watch {
 struct Live {
     pipeline: Pipeline,
     link: Link,
+    swap: SwapTimer,
+}
+
+/// A espera da troca de publicador de desenvolvimento: conta do primeiro `Connected` e vale uma
+/// vez só.
+struct SwapTimer {
+    after: Option<Duration>,
+    on_air: Option<Instant>,
+    done: bool,
+}
+
+impl SwapTimer {
+    fn new(after: Option<Duration>) -> SwapTimer {
+        SwapTimer {
+            after,
+            on_air: None,
+            done: false,
+        }
+    }
+
+    /// A transmissão foi ao ar em `now`. Só o primeiro conta.
+    fn on_air(&mut self, now: Instant) {
+        self.on_air.get_or_insert(now);
+    }
+
+    /// `true`, uma única vez, quando a espera pedida venceu depois de a transmissão ir ao ar.
+    fn due(&mut self, now: Instant) -> bool {
+        let (Some(after), Some(since)) = (self.after, self.on_air) else {
+            return false;
+        };
+        if self.done || now.saturating_duration_since(since) < after {
+            return false;
+        }
+        self.done = true;
+        true
+    }
 }
 
 /// A espera da volta da conexão, que a `Pipeline` deixa para quem chama.
@@ -388,6 +458,38 @@ mod tests {
         // Com uma transmissão no ar, não começa outra.
         assert_eq!(watch.step(at(31000), 4, false, false, true), Step::Wait);
         assert_eq!(watch.step(at(34000), 4, false, false, true), Step::Wait);
+    }
+
+    #[test]
+    fn dev_swap_needs_a_debug_build_and_a_number_of_seconds() {
+        assert_eq!(
+            requested_swap_after(true, Some(" 20 ")),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(requested_swap_after(false, Some("20")), None);
+        assert_eq!(requested_swap_after(true, None), None);
+        assert_eq!(requested_swap_after(true, Some("")), None);
+        assert_eq!(requested_swap_after(true, Some("-1")), None);
+        assert_eq!(requested_swap_after(true, Some("logo")), None);
+    }
+
+    #[test]
+    fn the_dev_swap_comes_once_after_the_wait_counted_from_going_on_air() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut timer = SwapTimer::new(Some(Duration::from_secs(10)));
+        // Antes de ir ao ar, a espera não conta.
+        assert!(!timer.due(at(60_000)));
+        timer.on_air(at(1_000));
+        // Um segundo `Connected` não recomeça a espera.
+        timer.on_air(at(5_000));
+        assert!(!timer.due(at(10_900)));
+        assert!(timer.due(at(11_000)));
+        assert!(!timer.due(at(12_000)), "a troca é uma só");
+        // Sem a variável, nunca.
+        let mut off = SwapTimer::new(None);
+        off.on_air(t0);
+        assert!(!off.due(at(3_600_000)));
     }
 
     fn ms(t: Instant, ms: u64) -> Instant {

@@ -18,7 +18,7 @@
 use std::io::ErrorKind;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -45,6 +45,11 @@ const FEED_STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// próprio e roda numa tarefa bloqueante que não se interrompe; passado o prazo, a partida
 /// segue sem ele.
 const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
+/// Quanto `swap_publisher` espera a thread da transmissão aceitar e concluir a troca. Ela só
+/// precisa de uma volta do relógio, de iniciar o publicador novo e de parar o antigo (que
+/// volta em poucos segundos mesmo sem rede); passado o prazo, uma troca ainda não aceita é
+/// desistida.
+const SWAP_HANDOVER_DEADLINE: Duration = Duration::from_secs(15);
 
 /// O pedido de cancelamento de uma partida. Clones compartilham o mesmo pedido: quem inicia a
 /// transmissão guarda um e quem a cancela usa outro.
@@ -147,6 +152,9 @@ pub enum PipelineError {
     Whip(#[from] WhipError),
     #[error("a partida foi cancelada")]
     Cancelled,
+    /// A transmissão já tinha acabado quando a troca de publicador chegou a ela.
+    #[error("a transmissão já acabou")]
+    Ended,
 }
 
 /// Alimentador + publicador + troca WHIP. Não conhece o Alvanista: recebe a URL e a credencial prontas.
@@ -160,12 +168,16 @@ pub enum PipelineError {
 pub struct Pipeline {
     events: Receiver<PipelineEvent>,
     hook: HookTicket,
-    /// Soltar este lado pede à thread da transmissão que pare.
-    wake: Option<Sender<()>>,
+    /// Os comandos para a thread da transmissão. Soltar este lado pede a ela que pare.
+    wake: Option<Sender<Command>>,
     thread: Option<JoinHandle<()>>,
-    /// O alvo do DELETE, se o servidor deu um recurso da mesma origem.
-    whip: Option<WhipSession>,
+    /// O alvo do DELETE, se o servidor deu um recurso da mesma origem. Dividido com a thread
+    /// da transmissão: é ela quem o troca ao aceitar uma troca de publicador.
+    whip: WhipSlot,
 }
+
+/// A sessão WHIP guardada da transmissão, com a thread dona como outra escritora.
+type WhipSlot = Arc<Mutex<Option<WhipSession>>>;
 
 impl Pipeline {
     /// Sobe o FFmpeg, liga o som do jogo, faz a troca WHIP e começa a publicar. Numa falha,
@@ -266,7 +278,7 @@ impl Pipeline {
                     hook,
                     wake: Some(running.wake),
                     thread: Some(running.thread),
-                    whip,
+                    whip: Arc::new(Mutex::new(whip)),
                 };
                 if cancel.is_cancelled() {
                     pipeline.stop().await;
@@ -294,9 +306,84 @@ impl Pipeline {
     /// WHIP (melhor esforço: o servidor pode já ter soltado a sessão).
     pub async fn stop(mut self) {
         self.stop_local().await;
-        if let Some(session) = self.whip.take() {
+        let session = lock(&self.whip).take();
+        if let Some(session) = session {
             session.delete().await;
         }
+    }
+
+    /// Troca o publicador por um novo (outro servidor, outra credencial) sem tocar no
+    /// alimentador nem no FFmpeg: a mídia passa para a sessão nova sem que o codificador saiba.
+    ///
+    /// Nesta ordem: resolve o endereço do servidor novo, monta o publicador pendente, faz o POST
+    /// da oferta com a credencial nova e entrega à thread da transmissão o pendente e a
+    /// resposta. A thread inicia o publicador novo (a mídia passa a ir para ele), aposenta o
+    /// antigo (os eventos dele deixam de contar a partir daí) e o para; a sessão WHIP antiga é
+    /// solta, e o `Drop` dela apaga o recurso antigo.
+    ///
+    /// Qualquer falha antes de a thread aceitar a troca deixa o publicador antigo como estava,
+    /// apaga o recurso novo (se o servidor chegou a criar) e devolve o erro. Largar este futuro
+    /// em qualquer espera é uma desistência legítima, com o mesmo resultado; só uma troca que a
+    /// thread já aceitou vale até o fim, e então a sessão guardada já é a nova. Os contadores do
+    /// publicador (pacotes, descartes) recomeçam do zero; os do alimentador seguem.
+    pub async fn swap_publisher(
+        &mut self,
+        whip_url: &str,
+        bearer: Option<&str>,
+    ) -> Result<(), PipelineError> {
+        let ip = resolve_server_ip(whip_url).await?;
+        let pending =
+            PendingPublisher::new(PublisherConfig::new(ip)).map_err(PipelineError::Publish)?;
+        let offer = pending.offer_sdp().to_owned();
+        let http = whip::http_client()?;
+        let WhipAnswer { sdp, resource } =
+            whip::post_offer(&http, whip_url, bearer, &offer).await?;
+        // Daqui em diante qualquer saída apaga o recurso novo: o `Drop` da sessão cobre as que
+        // largam o futuro ou voltam com erro.
+        let session =
+            resource.map(|resource| WhipSession::new(http, resource, bearer.map(str::to_owned)));
+
+        let state = Arc::new(AtomicU8::new(SWAP_PENDING));
+        let abandon = AbandonSwap(Arc::clone(&state));
+        let (reply, mut answered) = tokio::sync::oneshot::channel();
+        let command = Command::Swap(Box::new(SwapCommand {
+            pending,
+            answer: sdp,
+            session,
+            slot: Arc::clone(&self.whip),
+            state: Arc::clone(&state),
+            reply,
+        }));
+        // Sem thread (a transmissão acabou), o comando volta no erro e é solto aqui: o
+        // publicador pendente fecha e a sessão nova apaga o recurso.
+        let sent = self.wake.as_ref().map(|wake| wake.send(command));
+        if !matches!(sent, Some(Ok(()))) {
+            return Err(PipelineError::Ended);
+        }
+        let outcome = match tokio::time::timeout(SWAP_HANDOVER_DEADLINE, &mut answered).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                // A thread não aceitou a tempo: desiste, a não ser que ela tenha aceitado
+                // agora mesmo, caso em que a resposta já vem.
+                if state
+                    .compare_exchange(
+                        SWAP_PENDING,
+                        SWAP_ABANDONED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    return Err(PipelineError::Publish(PublishError::Socket(
+                        ErrorKind::TimedOut,
+                    )));
+                }
+                answered.await
+            }
+        };
+        drop(abandon);
+        // Sem resposta: a thread acabou sem responder, e a troca não chegou a valer.
+        outcome.unwrap_or(Err(PipelineError::Ended))
     }
 
     /// A mesma parada local de `stop` (o gancho, o publicador, o alimentador e a thread), mas
@@ -305,7 +392,7 @@ impl Pipeline {
     pub async fn stop_detached(mut self) {
         self.stop_local().await;
         // Soltar a sessão solta o DELETE.
-        drop(self.whip.take());
+        drop(lock(&self.whip).take());
     }
 
     async fn stop_local(&mut self) {
@@ -436,8 +523,49 @@ async fn undo(hook: HookTicket, feeder: Feeder, intake: RtpIntake) {
 /// A thread da transmissão no ar.
 struct Running {
     events: Receiver<PipelineEvent>,
-    wake: Sender<()>,
+    wake: Sender<Command>,
     thread: JoinHandle<()>,
+}
+
+/// O que a `Pipeline` pede à thread da transmissão. Soltar o lado que envia é o pedido de parar.
+enum Command {
+    /// Passar a mídia para um publicador novo.
+    Swap(Box<SwapCommand>),
+}
+
+/// A troca ainda não foi aceita nem desistida.
+const SWAP_PENDING: u8 = 0;
+/// A thread aceitou a troca: vale até o fim, mesmo que quem pediu largue a espera.
+const SWAP_COMMITTED: u8 = 1;
+/// Quem pediu desistiu antes de a thread aceitar: a thread recusa.
+const SWAP_ABANDONED: u8 = 2;
+
+/// Uma troca de publicador a caminho da thread da transmissão. Guarda o SDP da resposta e a
+/// sessão WHIP nova: não deriva `Debug`.
+struct SwapCommand {
+    pending: PendingPublisher,
+    answer: String,
+    /// A sessão do recurso novo. Solta sem entrar em uso, apaga o recurso.
+    session: Option<WhipSession>,
+    /// Onde a sessão em uso fica guardada; a thread a troca ao aceitar.
+    slot: WhipSlot,
+    state: Arc<AtomicU8>,
+    reply: tokio::sync::oneshot::Sender<Result<(), PipelineError>>,
+}
+
+/// Soltar este guarda (o `swap_publisher` largado numa espera) desiste de uma troca que a thread
+/// ainda não aceitou. Uma já aceita não é desfeita.
+struct AbandonSwap(Arc<AtomicU8>);
+
+impl Drop for AbandonSwap {
+    fn drop(&mut self) {
+        let _ = self.0.compare_exchange(
+            SWAP_PENDING,
+            SWAP_ABANDONED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
 }
 
 /// Último passo da partida, fora do runtime assíncrono: aplica a resposta do servidor e entrega
@@ -462,14 +590,16 @@ fn launch(
     };
     let (events_tx, events) = mpsc::channel();
     let (wake, wake_rx) = mpsc::channel();
+    let generations = Generations::new(first_connection, Instant::now());
     let owner = Owner {
         publisher,
+        publisher_generation: generations.current(),
         feeder,
         intake,
         hook,
         events: events_tx,
         wake: wake_rx,
-        first: FirstConnection::new(first_connection, Instant::now()),
+        generations,
     };
     // Se a thread não nasce, o `Owner` é solto dentro do `spawn`, o que para o publicador e o
     // alimentador; o gancho sai quando quem chamou solta o bilhete.
@@ -488,18 +618,22 @@ fn launch(
 /// cuida dele.
 struct Owner {
     publisher: Publisher,
+    /// A geração do `publisher` em uso (ver `Generations`).
+    publisher_generation: u64,
     feeder: Feeder,
     intake: RtpIntake,
     hook: u64,
     events: Sender<PipelineEvent>,
-    wake: Receiver<()>,
-    first: FirstConnection,
+    wake: Receiver<Command>,
+    generations: Generations,
 }
 
 /// O prazo do primeiro `Connected`: uma regra pura do relógio que a thread dona alimenta.
 struct FirstConnection {
     limit: Duration,
-    /// De onde o prazo conta. Recomeçar o prazo é atribuir um novo instante.
+    /// De onde o prazo conta. Recomeçar o prazo é trocar o valor inteiro por
+    /// `FirstConnection::new(limit, agora)`: atribuir só um novo instante não rearma nada
+    /// depois de um `Connected`, que desliga o prazo para sempre.
     since: Instant,
     connected: bool,
 }
@@ -525,17 +659,86 @@ impl FirstConnection {
     }
 }
 
+/// O que o `Owner` fez com um evento de um publicador.
+#[derive(Debug, PartialEq, Eq)]
+enum Routed {
+    /// Vira este evento da transmissão.
+    Event(PipelineEvent),
+    /// A transmissão acabou por este motivo.
+    End(PipelineEnd),
+    /// Era de um publicador aposentado: não conta.
+    Ignored,
+}
+
+/// As regras que numeram os publicadores: cada publicador em uso tem uma geração, a troca
+/// aceita abre a seguinte, e nada que uma geração antiga conte vale. Junto vai o prazo do
+/// primeiro `Connected`, que recomeça a cada troca aceita. Puro: a thread dona o alimenta.
+struct Generations {
+    current: u64,
+    first: FirstConnection,
+}
+
+impl Generations {
+    /// A primeira geração é a do publicador com que a transmissão começa; `first_connection`
+    /// conta de `now`.
+    fn new(first_connection: Duration, now: Instant) -> Generations {
+        Generations {
+            current: 1,
+            first: FirstConnection::new(first_connection, now),
+        }
+    }
+
+    /// A geração do publicador em uso.
+    fn current(&self) -> u64 {
+        self.current
+    }
+
+    /// A troca foi aceita em `now`: abre a geração seguinte e devolve o número dela. O prazo do
+    /// primeiro `Connected` recomeça de `now`, qualquer que fosse a situação do anterior: a rede
+    /// do servidor novo ainda não provou nada.
+    fn accept_swap(&mut self, now: Instant) -> u64 {
+        self.current += 1;
+        self.first = FirstConnection::new(self.first.limit, now);
+        self.current
+    }
+
+    /// Traduz um evento do publicador da geração `generation`. Só a geração em uso conta.
+    fn route(&mut self, generation: u64, event: PublisherEvent, feed: &FeedStats) -> Routed {
+        if generation != self.current {
+            return Routed::Ignored;
+        }
+        match event {
+            PublisherEvent::Connected => {
+                self.first.connected();
+                Routed::Event(PipelineEvent::Connected)
+            }
+            PublisherEvent::Disconnected => Routed::Event(PipelineEvent::Disconnected),
+            PublisherEvent::Stats(publish) => Routed::Event(PipelineEvent::Stats {
+                publish,
+                feed: *feed,
+            }),
+            PublisherEvent::Failed(reason) => Routed::End(PipelineEnd::Publish(reason)),
+        }
+    }
+
+    /// `Some(NeverConnected)` se o prazo do primeiro `Connected` da geração em uso venceu.
+    fn check(&self, now: Instant) -> Option<PipelineEnd> {
+        self.first.check(now)
+    }
+}
+
 impl Owner {
     /// Repassa os eventos até alguém pedir a parada, um dos lados acabar ou o prazo da primeira
     /// conexão vencer; então para tudo, na ordem da parada, e, se foi um fim, o conta como
-    /// último evento.
+    /// último evento. No meio do caminho aceita a troca do publicador.
     fn run(mut self) {
         let mut feed = FeedStats::default();
         let end = loop {
             match self.wake.recv_timeout(OWNER_TICK) {
                 Err(RecvTimeoutError::Timeout) => {}
+                Ok(Command::Swap(swap)) => self.swap(*swap),
                 // `stop` ou o `Drop` da `Pipeline` soltaram o outro lado.
-                Ok(()) | Err(RecvTimeoutError::Disconnected) => break None,
+                Err(RecvTimeoutError::Disconnected) => break None,
             }
             if let Some(end) = self.feed_events(&mut feed) {
                 break Some(end);
@@ -544,7 +747,7 @@ impl Owner {
                 break Some(end);
             }
             // Depois dos eventos: um `Connected` que chegou junto com o prazo vence.
-            if let Some(end) = self.first.check(Instant::now()) {
+            if let Some(end) = self.generations.check(Instant::now()) {
                 break Some(end);
             }
         };
@@ -584,26 +787,72 @@ impl Owner {
     /// Repassa os eventos do publicador. `Some` se ele acabou.
     fn publish_events(&mut self, feed: &FeedStats) -> Option<PipelineEnd> {
         loop {
-            let event = match self.publisher.events().try_recv() {
-                Ok(PublisherEvent::Connected) => {
-                    self.first.connected();
-                    PipelineEvent::Connected
-                }
-                Ok(PublisherEvent::Disconnected) => PipelineEvent::Disconnected,
-                Ok(PublisherEvent::Stats(publish)) => PipelineEvent::Stats {
-                    publish,
-                    feed: *feed,
-                },
-                Ok(PublisherEvent::Failed(reason)) => return Some(PipelineEnd::Publish(reason)),
+            let received = self.publisher.events().try_recv();
+            let event = match received {
+                Ok(event) => event,
                 Err(TryRecvError::Empty) => return None,
                 // Canal fechado sem `Failed`: a publicação acabou (ver `Publisher::events`).
                 Err(TryRecvError::Disconnected) => {
                     return Some(PipelineEnd::Publish(FailReason::Engine))
                 }
             };
-            // Ninguém lendo (a `Pipeline` já foi solta): nada a fazer.
-            let _ = self.events.send(event);
+            match self
+                .generations
+                .route(self.publisher_generation, event, feed)
+            {
+                // Ninguém lendo (a `Pipeline` já foi solta): nada a fazer.
+                Routed::Event(event) => {
+                    let _ = self.events.send(event);
+                }
+                Routed::End(end) => return Some(end),
+                Routed::Ignored => {}
+            }
         }
+    }
+
+    /// Aceita a troca de publicador, na ordem: inicia o pendente no `intake` (a mídia passa para
+    /// a sessão nova), aposenta o antigo (os eventos dele deixam de contar), guarda a sessão
+    /// WHIP nova, para o antigo e só então solta a sessão antiga, o que apaga o recurso dela.
+    /// Se quem pediu já desistiu, ou se o pendente não inicia, o publicador antigo segue em uso e
+    /// a sessão nova, solta sem uso, apaga o recurso novo. O alimentador não é tocado.
+    fn swap(&mut self, swap: SwapCommand) {
+        let SwapCommand {
+            pending,
+            answer,
+            session,
+            slot,
+            state,
+            reply,
+        } = swap;
+        let committed = state.compare_exchange(
+            SWAP_PENDING,
+            SWAP_COMMITTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if committed.is_err() {
+            drop(pending);
+            drop(session);
+            let _ = reply.send(Err(PipelineError::Cancelled));
+            return;
+        }
+        let publisher = match pending.start(&answer, &self.intake) {
+            Ok(publisher) => publisher,
+            Err(e) => {
+                warn!(target: "live", "transmissão: a troca de publicador falhou ({e})");
+                drop(session);
+                let _ = reply.send(Err(PipelineError::Publish(e)));
+                return;
+            }
+        };
+        let old = std::mem::replace(&mut self.publisher, publisher);
+        self.publisher_generation = self.generations.accept_swap(Instant::now());
+        let old_session = std::mem::replace(&mut *lock(&slot), session);
+        old.stop();
+        // O `Drop` da sessão antiga apaga o recurso dela (um 404 conta como feito).
+        drop(old_session);
+        info!(target: "live", "transmissão: publicador trocado");
+        let _ = reply.send(Ok(()));
     }
 }
 
@@ -1030,6 +1279,85 @@ mod tests {
         }
     }
 
+    #[test]
+    fn events_of_a_retired_publisher_are_ignored() {
+        let t0 = Instant::now();
+        let feed = FeedStats::default();
+        let mut generations = Generations::new(Duration::from_secs(15), t0);
+        let first = generations.current();
+        assert_eq!(
+            generations.route(first, PublisherEvent::Connected, &feed),
+            Routed::Event(PipelineEvent::Connected)
+        );
+        let second = generations.accept_swap(t0 + Duration::from_secs(1));
+        assert_ne!(first, second);
+        // Nada que a geração antiga conte vale depois da troca: nem o fim, nem a queda, nem a
+        // volta, nem os números.
+        for event in [
+            PublisherEvent::Failed(FailReason::Closed),
+            PublisherEvent::Failed(FailReason::Engine),
+            PublisherEvent::Disconnected,
+            PublisherEvent::Connected,
+            PublisherEvent::Stats(PublishStats::default()),
+        ] {
+            let label = format!("{event:?}");
+            assert_eq!(
+                generations.route(first, event, &feed),
+                Routed::Ignored,
+                "{label}"
+            );
+        }
+        // A geração nova conta.
+        assert_eq!(
+            generations.route(second, PublisherEvent::Connected, &feed),
+            Routed::Event(PipelineEvent::Connected)
+        );
+        assert_eq!(
+            generations.route(second, PublisherEvent::Disconnected, &feed),
+            Routed::Event(PipelineEvent::Disconnected)
+        );
+        assert_eq!(
+            generations.route(second, PublisherEvent::Failed(FailReason::Closed), &feed),
+            Routed::End(PipelineEnd::Publish(FailReason::Closed))
+        );
+    }
+
+    // depois de um Connected da geração 1 e de a troca para a geração 2 ser aceita: sem Connected da
+    // geração 2 até first_connection depois da troca -> Some(PipelineEnd::NeverConnected); com um
+    // Connected da geração 2 antes disso -> None para sempre
+    #[test]
+    fn a_swap_restarts_the_first_connection_deadline() {
+        let t0 = Instant::now();
+        let limit = Duration::from_secs(15);
+        let feed = FeedStats::default();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let build = || {
+            let mut generations = Generations::new(limit, t0);
+            let first = generations.current();
+            generations.route(first, PublisherEvent::Connected, &feed);
+            // Com a primeira geração conectada, o prazo não vale mais.
+            assert_eq!(generations.check(at(60_000)), None);
+            let second = generations.accept_swap(at(100_000));
+            (generations, first, second)
+        };
+        // Sem `Connected` da geração nova: o prazo conta da troca.
+        let (mut generations, first, _) = build();
+        assert_eq!(generations.check(at(100_000)), None);
+        assert_eq!(generations.check(at(114_900)), None);
+        // Um `Connected` da geração antiga que chegue tarde não desliga o prazo novo.
+        generations.route(first, PublisherEvent::Connected, &feed);
+        assert_eq!(
+            generations.check(at(115_000)),
+            Some(PipelineEnd::NeverConnected)
+        );
+        // Com um `Connected` da geração nova antes do prazo, nunca mais.
+        let (mut generations, _, second) = build();
+        generations.route(second, PublisherEvent::Connected, &feed);
+        for ms in [100_000, 114_900, 115_000, 3_600_000] {
+            assert_eq!(generations.check(at(ms)), None, "{ms} ms");
+        }
+    }
+
     /// Os processos FFmpeg filhos deste processo de teste. Nunca por nome em toda a máquina:
     /// outros FFmpeg podem estar rodando e não são destes testes.
     fn ffmpeg_children() -> Vec<sysinfo::Pid> {
@@ -1281,6 +1609,155 @@ mod tests {
         );
         // O `stop` depois do fim ainda apaga o recurso (`expect(1)` acima).
         pipeline.stop().await;
+    }
+
+    /// Um servidor de teste que aceita a oferta com a resposta guardada, dá `resource` como
+    /// recurso e aceita o DELETE dele.
+    async fn accepting_whip_server(resource: &'static str, dead_port: u16) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/whip"))
+            .respond_with(move |request: &wiremock::Request| {
+                let offer = String::from_utf8_lossy(&request.body).into_owned();
+                ResponseTemplate::new(201)
+                    .insert_header("Location", resource)
+                    .set_body_string(stored_answer_for(&offer, dead_port))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(resource))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Os DELETE que o servidor recebeu até agora.
+    async fn deletes_on(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .map(|r| r.url.path().to_owned())
+            .collect()
+    }
+
+    /// Uma porta UDP que acabou de ser solta: ninguém escuta nela.
+    fn dead_udp_port() -> u16 {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.local_addr().unwrap().port()
+    }
+
+    /// Com um FFmpeg de verdade: uma troca que o servidor novo recusa volta o erro e deixa a
+    /// transmissão como estava.
+    #[tokio::test]
+    #[ignore]
+    async fn a_refused_swap_leaves_the_broadcast_as_it_was() {
+        let _tap = crate::live::TAP_TEST_LOCK.lock().await;
+        crate::live::tap().reset_session();
+        let baseline = ffmpeg_children();
+        let first = accepting_whip_server("/whip/antigo", dead_udp_port()).await;
+        let refusing = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/whip"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&refusing)
+            .await;
+        let config = real_config(format!("{}/whip", first.uri()), Duration::from_secs(60));
+        let mut pipeline = Pipeline::start(config, Cancel::default())
+            .await
+            .unwrap_or_else(|e| panic!("a partida falhou: {e}"));
+        let encoder: Vec<_> = ffmpeg_children()
+            .into_iter()
+            .filter(|pid| !baseline.contains(pid))
+            .collect();
+        assert_eq!(encoder.len(), 1, "esperava um FFmpeg filho: {encoder:?}");
+
+        let result = pipeline
+            .swap_publisher(&format!("{}/whip", refusing.uri()), None)
+            .await;
+        assert_eq!(result, Err(PipelineError::Whip(WhipError::Status(403))));
+
+        // Nenhum fim chega em 1 s.
+        let mut ended = false;
+        wait_for(Duration::from_secs(1), || {
+            while let Some(event) = pipeline.try_event() {
+                ended |= matches!(event, PipelineEvent::Ended(_));
+            }
+            ended
+        })
+        .await;
+        assert!(!ended, "a transmissão acabou depois de uma troca recusada");
+        assert_eq!(deletes_on(&first).await, Vec::<String>::new());
+        let after: Vec<_> = ffmpeg_children()
+            .into_iter()
+            .filter(|pid| !baseline.contains(pid))
+            .collect();
+        assert_eq!(after, encoder, "o FFmpeg filho mudou");
+
+        // O recurso antigo continua o da transmissão: parar o apaga.
+        pipeline.stop().await;
+        assert_eq!(deletes_on(&first).await, vec!["/whip/antigo".to_owned()]);
+        assert!(
+            no_new_ffmpeg_child(&baseline, Duration::from_secs(12)).await,
+            "sobrou um FFmpeg filho"
+        );
+    }
+
+    /// Com um FFmpeg de verdade: uma troca aceita apaga o recurso antigo, mantém o codificador e
+    /// passa o recurso novo para a parada.
+    #[tokio::test]
+    #[ignore]
+    async fn an_accepted_swap_deletes_the_old_resource_and_keeps_the_encoder() {
+        let _tap = crate::live::TAP_TEST_LOCK.lock().await;
+        crate::live::tap().reset_session();
+        let baseline = ffmpeg_children();
+        let first = accepting_whip_server("/whip/antigo", dead_udp_port()).await;
+        let second = accepting_whip_server("/whip/novo", dead_udp_port()).await;
+        let config = real_config(format!("{}/whip", first.uri()), Duration::from_secs(60));
+        let mut pipeline = Pipeline::start(config, Cancel::default())
+            .await
+            .unwrap_or_else(|e| panic!("a partida falhou: {e}"));
+        let encoder: Vec<_> = ffmpeg_children()
+            .into_iter()
+            .filter(|pid| !baseline.contains(pid))
+            .collect();
+        assert_eq!(encoder.len(), 1, "esperava um FFmpeg filho: {encoder:?}");
+
+        let result = pipeline
+            .swap_publisher(&format!("{}/whip", second.uri()), None)
+            .await;
+        assert_eq!(result, Ok(()));
+
+        let end = tokio::time::Instant::now() + Duration::from_secs(5);
+        while deletes_on(&first).await.is_empty() && tokio::time::Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            deletes_on(&first).await,
+            vec!["/whip/antigo".to_owned()],
+            "o recurso antigo não foi apagado, ou foi apagado mais de uma vez"
+        );
+        let after: Vec<_> = ffmpeg_children()
+            .into_iter()
+            .filter(|pid| !baseline.contains(pid))
+            .collect();
+        assert_eq!(after, encoder, "o FFmpeg filho mudou");
+        assert_eq!(deletes_on(&second).await, Vec::<String>::new());
+        while let Some(event) = pipeline.try_event() {
+            assert!(!matches!(event, PipelineEvent::Ended(_)), "{event:?}");
+        }
+
+        pipeline.stop().await;
+        assert_eq!(deletes_on(&second).await, vec!["/whip/novo".to_owned()]);
+        assert_eq!(deletes_on(&first).await, vec!["/whip/antigo".to_owned()]);
+        assert!(
+            no_new_ffmpeg_child(&baseline, Duration::from_secs(12)).await,
+            "sobrou um FFmpeg filho"
+        );
     }
 
     #[test]
