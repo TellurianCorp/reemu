@@ -34,7 +34,7 @@ use live_publish::{
 };
 use log::{info, warn};
 
-use super::whip::{self, WhipAnswer, WhipError};
+use super::whip::{WhipAnswer, WhipClient, WhipError};
 
 /// De quanto em quanto tempo a thread da transmissão olha os eventos dos dois lados.
 const OWNER_TICK: Duration = Duration::from_millis(50);
@@ -229,7 +229,7 @@ impl Pipeline {
             }
         };
         let offer = pending.offer_sdp().to_owned();
-        let http = match whip::http_client() {
+        let http = match WhipClient::new() {
             Ok(http) => http,
             Err(e) => {
                 undo(hook, feeder, intake).await;
@@ -238,7 +238,7 @@ impl Pipeline {
         };
         let posted = tokio::select! {
             () = cancel.cancelled() => None,
-            posted = whip::post_offer(&http, &whip_url, bearer.as_deref(), &offer) => Some(posted),
+            posted = http.post_offer(&whip_url, bearer.as_deref(), &offer) => Some(posted),
         };
         let WhipAnswer { sdp, resource } = match posted {
             Some(Ok(answer)) => answer,
@@ -335,9 +335,8 @@ impl Pipeline {
         let pending =
             PendingPublisher::new(PublisherConfig::new(ip)).map_err(PipelineError::Publish)?;
         let offer = pending.offer_sdp().to_owned();
-        let http = whip::http_client()?;
-        let WhipAnswer { sdp, resource } =
-            whip::post_offer(&http, whip_url, bearer, &offer).await?;
+        let http = WhipClient::new()?;
+        let WhipAnswer { sdp, resource } = http.post_offer(whip_url, bearer, &offer).await?;
         // Daqui em diante qualquer saída apaga o recurso novo: o `Drop` da sessão cobre as que
         // largam o futuro ou voltam com erro.
         let session =
@@ -859,7 +858,7 @@ impl Owner {
 /// O que o DELETE do recurso precisa. Guarda a credencial: não deriva `Debug`.
 struct WhipSession {
     /// O cliente sem redirecionamento do POST.
-    http: reqwest::Client,
+    http: WhipClient,
     /// O recurso que o servidor deu, da mesma origem da oferta.
     resource: String,
     bearer: Option<String>,
@@ -868,7 +867,7 @@ struct WhipSession {
 }
 
 impl WhipSession {
-    fn new(http: reqwest::Client, resource: String, bearer: Option<String>) -> WhipSession {
+    fn new(http: WhipClient, resource: String, bearer: Option<String>) -> WhipSession {
         WhipSession {
             http,
             resource,
@@ -901,8 +900,8 @@ impl Drop for WhipSession {
 }
 
 /// O DELETE do recurso. A falha é só registrada, sem a URL: `WhipError` não a carrega.
-async fn delete_resource(http: &reqwest::Client, resource: &str, bearer: Option<&str>) {
-    if let Err(e) = whip::delete(http, resource, bearer).await {
+async fn delete_resource(http: &WhipClient, resource: &str, bearer: Option<&str>) {
+    if let Err(e) = http.delete(resource, bearer).await {
         warn!(target: "live", "transmissão: o recurso WHIP não foi apagado ({e})");
     }
 }
@@ -1140,7 +1139,7 @@ mod tests {
 
     fn session_for(server: &MockServer, resource: &str) -> WhipSession {
         WhipSession::new(
-            whip::http_client().unwrap(),
+            WhipClient::new().unwrap(),
             format!("{}{resource}", server.uri()),
             Some("abc".into()),
         )

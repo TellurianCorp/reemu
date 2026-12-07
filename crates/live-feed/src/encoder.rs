@@ -5,10 +5,13 @@
 
 use crate::{FeedError, FeedParams};
 use log::{debug, warn};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Flag do Windows que impede o FFmpeg de abrir uma janela de console.
 #[cfg(windows)]
@@ -54,19 +57,122 @@ fn spawn_error(e: &std::io::Error) -> FeedError {
     }
 }
 
-/// Roda `ffmpeg -hide_banner -encoders`, sem janela, e confere os codecs.
+/// Quanto a conferência dos codecs espera pelo FFmpeg antes de matá-lo.
+pub const CODEC_CHECK_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Quanto se espera, depois que o processo saiu, pelo que ele escreveu no cano.
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
+
+/// Intervalo entre duas olhadas no processo enquanto se espera pelo fim dele.
+const POLL: Duration = Duration::from_millis(10);
+
+/// Roda `ffmpeg -hide_banner -encoders`, sem janela, e confere os codecs. Um FFmpeg que não
+/// responde em `CODEC_CHECK_DEADLINE` é morto e a conferência falha com `EncoderDidNotStart`.
+/// O resultado certo fica guardado por caminho (mais a data de modificação do arquivo): as
+/// conferências seguintes não rodam o FFmpeg de novo.
 pub fn check_codecs(ffmpeg: &Path) -> Result<CodecCheck, FeedError> {
-    let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-hide_banner", "-encoders"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    check_codecs_cached(ffmpeg, |path| {
+        let mut cmd = Command::new(path);
+        cmd.args(["-hide_banner", "-encoders"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = run_with_deadline(cmd, CODEC_CHECK_DEADLINE)?;
+        Ok(parse_encoders(&String::from_utf8_lossy(&out)))
+    })
+}
+
+/// Chave do cache: o caminho e, quando o arquivo existe, a data em que foi modificado (um
+/// FFmpeg trocado no mesmo caminho é conferido de novo).
+type CodecKey = (PathBuf, Option<SystemTime>);
+
+/// O cache do processo. Só guarda conferências que deram certo.
+static CODEC_CACHE: Mutex<Option<HashMap<CodecKey, CodecCheck>>> = Mutex::new(None);
+
+/// Devolve o resultado guardado para o caminho ou roda `run` e guarda o que ele devolver, se
+/// for `Ok`. Um `Err` nunca fica no cache: a próxima chamada tenta de novo. A trava não fica
+/// segura enquanto `run` roda, então duas conferências do mesmo caminho ao mesmo tempo podem
+/// rodar as duas.
+fn check_codecs_cached(
+    ffmpeg: &Path,
+    run: impl FnOnce(&Path) -> Result<CodecCheck, FeedError>,
+) -> Result<CodecCheck, FeedError> {
+    let modified = std::fs::metadata(ffmpeg)
+        .and_then(|meta| meta.modified())
+        .ok();
+    let key: CodecKey = (ffmpeg.to_path_buf(), modified);
+    let cached = {
+        let guard = CODEC_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|map| map.get(&key).copied())
+    };
+    if let Some(check) = cached {
+        return Ok(check);
     }
-    let out = cmd.output().map_err(|e| spawn_error(&e))?;
-    Ok(parse_encoders(&String::from_utf8_lossy(&out.stdout)))
+    let check = run(ffmpeg)?;
+    let mut guard = CODEC_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(key, check);
+    Ok(check)
+}
+
+/// Roda o comando com o `stdout` em cano e devolve o que ele escreveu, esperando no máximo
+/// `deadline`. Passado o prazo o processo é morto e recolhido, e o resultado é
+/// `EncoderDidNotStart`.
+fn run_with_deadline(mut cmd: Command, deadline: Duration) -> Result<Vec<u8>, FeedError> {
+    cmd.stdout(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| spawn_error(&e))?;
+    collect_with_deadline(&mut child, deadline)
+}
+
+/// A espera de `run_with_deadline`, sobre um processo já iniciado com o `stdout` em cano. Uma
+/// thread lê o cano até o fim, para que um FFmpeg que escreve muito não trave no cano cheio.
+/// Quando esta função volta, o processo já terminou e foi recolhido, de um jeito ou de outro.
+fn collect_with_deadline(child: &mut Child, deadline: Duration) -> Result<Vec<u8>, FeedError> {
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_and_reap(child);
+        return Err(FeedError::Spawn(ErrorKind::Other));
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::Builder::new()
+        .name("live-feed-codec-check".into())
+        .spawn(move || {
+            let mut out = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
+            let _ = tx.send(out);
+        });
+    if let Err(e) = reader {
+        kill_and_reap(child);
+        return Err(FeedError::Spawn(e.kind()));
+    }
+    let limit = Instant::now() + deadline;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(_) => {
+                kill_and_reap(child);
+                return Err(FeedError::EncoderDidNotStart);
+            }
+        }
+        if Instant::now() >= limit {
+            kill_and_reap(child);
+            return Err(FeedError::EncoderDidNotStart);
+        }
+        std::thread::sleep(POLL);
+    }
+    // O processo saiu; o que ele escreveu já está no cano. Se um neto herdou o cano e o mantém
+    // aberto, a leitura não termina: o resultado é o mesmo de um processo que não respondeu.
+    rx.recv_timeout(OUTPUT_GRACE)
+        .map_err(|_| FeedError::EncoderDidNotStart)
+}
+
+/// Mata o processo e o recolhe. O `wait` volta logo depois de um `kill` aceito.
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// A linha de comando do FFmpeg: imagem pelo `stdin`, som pela porta TCP local, RTP nas portas dadas.
@@ -252,7 +358,7 @@ mod tests {
     use crate::{FeedError, FeedParams};
     use std::net::UdpSocket;
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     const LISTING: &str = " V....D libx264              libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (codec h264)\n V....D libx264rgb           libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 RGB (codec h264)\n A..X.D opus                 Opus\n A....D libopus              libopus Opus (codec opus)\n";
 
@@ -362,6 +468,85 @@ mod tests {
             spawn_encoder(nope, &FeedParams::recommended(), 6000, 6002),
             Err(FeedError::NoEncoder)
         ));
+    }
+
+    #[test]
+    fn the_codec_check_is_cached_per_path() {
+        let runs = std::cell::Cell::new(0u32);
+        let ok = CodecCheck {
+            libx264: true,
+            libopus: true,
+        };
+        let count_and_succeed = |_: &Path| {
+            runs.set(runs.get() + 1);
+            Ok(ok)
+        };
+        let a = Path::new("cached-per-path-test-a");
+        let b = Path::new("cached-per-path-test-b");
+        assert_eq!(check_codecs_cached(a, count_and_succeed), Ok(ok));
+        assert_eq!(check_codecs_cached(a, count_and_succeed), Ok(ok));
+        assert_eq!(runs.get(), 1);
+        assert_eq!(check_codecs_cached(b, count_and_succeed), Ok(ok));
+        assert_eq!(runs.get(), 2);
+
+        // Um erro não fica guardado: a próxima chamada roda de novo.
+        let c = Path::new("cached-per-path-test-c");
+        let failures = std::cell::Cell::new(0u32);
+        let fail = |_: &Path| {
+            failures.set(failures.get() + 1);
+            Err(FeedError::EncoderDidNotStart)
+        };
+        assert_eq!(
+            check_codecs_cached(c, fail),
+            Err(FeedError::EncoderDidNotStart)
+        );
+        assert_eq!(
+            check_codecs_cached(c, fail),
+            Err(FeedError::EncoderDidNotStart)
+        );
+        assert_eq!(failures.get(), 2);
+        assert_eq!(check_codecs_cached(c, count_and_succeed), Ok(ok));
+        assert_eq!(runs.get(), 3);
+    }
+
+    /// Variável com que o teste do prazo liga o filho que dorme: sem ela, o teste auxiliar
+    /// volta na hora e uma rodada com `--ignored` não dorme 30 s.
+    const HANG_ENV: &str = "LIVE_FEED_TEST_HANG";
+
+    /// Roda só como filho de `a_command_that_hangs_is_killed_at_the_deadline`.
+    #[test]
+    #[ignore]
+    fn hang_helper_sleeps_when_asked() {
+        if std::env::var_os(HANG_ENV).is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    fn hanging_command() -> Command {
+        let mut cmd = Command::new(std::env::current_exe().expect("executável de teste"));
+        cmd.args([
+            "--ignored",
+            "--exact",
+            "encoder::tests::hang_helper_sleeps_when_asked",
+        ])
+        .env(HANG_ENV, "1");
+        cmd
+    }
+
+    #[test]
+    fn a_command_that_hangs_is_killed_at_the_deadline() {
+        let started = Instant::now();
+        let result = run_with_deadline(hanging_command(), Duration::from_millis(300));
+        assert_eq!(result.err(), Some(FeedError::EncoderDidNotStart));
+        assert!(started.elapsed() < Duration::from_secs(2), "passou do teto");
+
+        // O filho que o prazo alcançou já terminou e foi recolhido.
+        let mut cmd = hanging_command();
+        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = cmd.spawn().expect("filho");
+        let result = collect_with_deadline(&mut child, Duration::from_millis(300));
+        assert_eq!(result.err(), Some(FeedError::EncoderDidNotStart));
+        assert!(matches!(child.try_wait(), Ok(Some(_))));
     }
 
     #[test]
