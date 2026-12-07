@@ -64,6 +64,10 @@ impl WhipClient {
     /// origem é descartado (`resource` fica `None`): a credencial não sai da origem da oferta. O
     /// recurso guardado nunca leva usuário nem senha. Uma credencial que não é valor de
     /// cabeçalho válido é `BadCredential`, sem pedido nenhum.
+    ///
+    /// Um 201 com recurso cujo corpo é recusado devolve o erro da leitura, e o recurso, que o
+    /// servidor já criou, é apagado com a mesma credencial: melhor esforço, numa tarefa do
+    /// runtime, sem esperar o DELETE.
     pub async fn post_offer(
         &self,
         url: &str,
@@ -93,8 +97,27 @@ impl WhipClient {
             .get(LOCATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|loc| resource_from(&base, loc));
-        let sdp = read_answer(resp).await?;
-        Ok(WhipAnswer { sdp, resource })
+        match read_answer(resp).await {
+            Ok(sdp) => Ok(WhipAnswer { sdp, resource }),
+            Err(e) => {
+                // Sem uma resposta aceita, ninguém mais apagaria o recurso.
+                if let Some(resource) = resource {
+                    self.delete_detached(resource, bearer.map(str::to_owned));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// O DELETE de `resource` numa tarefa do runtime, sem esperar. A falha é só registrada, sem
+    /// a URL: `WhipError` não a carrega.
+    fn delete_detached(&self, resource: String, bearer: Option<String>) {
+        let http = self.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = http.delete(&resource, bearer.as_deref()).await {
+                log::warn!(target: "live", "transmissão: o recurso WHIP não foi apagado ({e})");
+            }
+        });
     }
 
     /// Encerra a sessão. Aceita 200, 204 e 404: depois de parar o publicador o servidor
@@ -335,6 +358,125 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err, WhipError::BadAnswer, "{body}");
         }
+    }
+
+    /// Os DELETE que o servidor recebeu, esperando até que um deles vá a `until` por no máximo
+    /// `ceiling`.
+    async fn deletes_until(
+        server: &MockServer,
+        until: &str,
+        ceiling: Duration,
+    ) -> Vec<wiremock::Request> {
+        let end = tokio::time::Instant::now() + ceiling;
+        loop {
+            let deletes: Vec<wiremock::Request> = server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| r.method.as_str() == "DELETE")
+                .collect();
+            if deletes.iter().any(|r| r.url.path() == until) || tokio::time::Instant::now() >= end {
+                return deletes;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Um 201 com recurso e um corpo que não é SDP: o erro é o da resposta, e o recurso que o
+    /// servidor criou recebe um DELETE com a mesma credencial, só no cabeçalho.
+    #[tokio::test]
+    async fn a_refused_answer_deletes_the_resource() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .insert_header("Location", "/whip/sessao-1")
+                    .set_body_string("<html>erro</html>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let err = WhipClient::new()
+            .unwrap()
+            .post_offer(&whip_url(&server), Some("tok"), OFFER)
+            .await
+            .unwrap_err();
+        assert_eq!(err, WhipError::BadAnswer);
+        let deletes = deletes_until(&server, "/whip/sessao-1", Duration::from_secs(5)).await;
+        assert!(
+            !deletes.is_empty(),
+            "o recurso da resposta recusada não recebeu DELETE"
+        );
+        assert_eq!(deletes.len(), 1, "mais de um DELETE");
+        let delete = &deletes[0];
+        assert!(
+            delete.url.path() == "/whip/sessao-1",
+            "o DELETE não foi ao recurso da resposta"
+        );
+        let auth = delete
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok());
+        assert!(
+            auth == Some("Bearer tok"),
+            "o DELETE não levou a credencial no cabeçalho"
+        );
+        assert!(
+            delete.url.query().is_none() && !delete.url.as_str().contains("tok"),
+            "a credencial foi para o endereço do DELETE"
+        );
+    }
+
+    /// O mesmo sem `Location`: o erro é o da resposta, e sem recurso conhecido nenhum DELETE sai.
+    #[tokio::test]
+    async fn a_refused_answer_without_a_location_deletes_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/live/x/whip"))
+            .respond_with(ResponseTemplate::new(201).set_body_string("<html>erro</html>"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/sentinela"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .insert_header("Location", "/fim")
+                    .set_body_string("<html>erro</html>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let http = WhipClient::new().unwrap();
+        let err = http
+            .post_offer(&whip_url(&server), Some("tok"), OFFER)
+            .await
+            .unwrap_err();
+        assert_eq!(err, WhipError::BadAnswer);
+        // Para saber que nenhum DELETE vem a caminho, uma resposta recusada com recurso vem
+        // depois, de sentinela: quando o DELETE dela chega, o que viesse da primeira já teria
+        // chegado.
+        let sentinel = http
+            .post_offer(&format!("{}/sentinela", server.uri()), Some("tok"), OFFER)
+            .await
+            .unwrap_err();
+        assert_eq!(sentinel, WhipError::BadAnswer);
+        let deletes = deletes_until(&server, "/fim", Duration::from_secs(5)).await;
+        assert!(
+            deletes.iter().any(|r| r.url.path() == "/fim"),
+            "o sentinela não chegou"
+        );
+        assert_eq!(
+            deletes.len(),
+            1,
+            "uma resposta recusada sem recurso mandou DELETE"
+        );
     }
 
     #[tokio::test]

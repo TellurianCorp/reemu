@@ -193,6 +193,7 @@ impl Pipeline {
     /// Sobe o FFmpeg, liga o som do jogo, faz a troca WHIP e começa a publicar. Numa falha,
     /// desfaz o que já tinha ligado: o gancho de som sai, o alimentador para (o que mata o FFmpeg
     /// e solta a torneira) e, se o servidor já tinha aceitado a oferta, o recurso é apagado.
+    /// Nenhuma saída espera o DELETE do recurso; ele segue sozinho numa tarefa do runtime.
     ///
     /// Voltar `Ok` quer dizer que o servidor aceitou a oferta, não que a mídia chega lá: a
     /// espera depois de um `Disconnected` é de quem chama (ver o tipo). O primeiro `Connected`
@@ -267,14 +268,12 @@ impl Pipeline {
                 return Err(PipelineError::Cancelled);
             }
         };
-        // Daqui em diante qualquer saída apaga o recurso: o `Drop` da sessão cobre as que não
-        // esperam por ele.
+        // Daqui em diante qualquer saída apaga o recurso sem esperar o DELETE: soltar a sessão
+        // o solta numa tarefa do runtime.
         let whip = resource.map(|resource| WhipSession::new(http, resource, bearer));
         if cancel.is_cancelled() {
             undo(hook, feeder, intake).await;
-            if let Some(session) = whip {
-                session.delete().await;
-            }
+            drop(whip);
             return Err(PipelineError::Cancelled);
         }
         let hook_id = hook.id();
@@ -296,16 +295,15 @@ impl Pipeline {
                     swapping: running.swapping,
                 };
                 if cancel.is_cancelled() {
-                    pipeline.stop().await;
+                    pipeline.stop_detached().await;
                     return Err(PipelineError::Cancelled);
                 }
                 Ok(pipeline)
             }
             Err(e) => {
+                // `launch` já parou o alimentador; o gancho sai e a sessão solta o DELETE.
                 drop(hook);
-                if let Some(session) = whip {
-                    session.delete().await;
-                }
+                drop(whip);
                 Err(e)
             }
         }
@@ -334,22 +332,30 @@ impl Pipeline {
     /// marca de troca em andamento, faz o POST da oferta com a credencial nova e entrega à
     /// thread da transmissão o pendente e a resposta. A thread inicia o publicador novo (a mídia
     /// passa a ir para ele), aposenta o antigo (os eventos dele deixam de contar a partir daí) e
-    /// o para; a sessão WHIP antiga é solta, e o `Drop` dela apaga o recurso antigo. A marca
-    /// desliga em qualquer saída deste método.
+    /// o para; a sessão WHIP antiga é solta, e o `Drop` dela apaga o recurso antigo, a não ser
+    /// que ele seja o mesmo do novo (ver `hand_over`). A marca desliga em qualquer saída deste
+    /// método.
     ///
     /// Uma falha antes do POST deixa o publicador antigo como estava e devolve o erro. Uma troca
-    /// que falha ou é largada depois do POST aceito apaga o recurso novo e devolve o erro; o
-    /// publicador antigo segue em uso se o servidor não o fechou. Num servidor que fecha a
-    /// sessão anterior quando a oferta nova chega (o servidor de teste local faz isso), ele já
-    /// foi fechado, e essa troca termina a transmissão com `Publish(Closed)`: com a marca
-    /// ligada, a thread guarda o fechamento do publicador em uso em vez de terminar na hora, e
-    /// ele só vira o fim se a troca acabar sem ser aceita (ver `Generations`).
+    /// que falha depois do POST aceito apaga o recurso novo e devolve o erro; o publicador
+    /// antigo segue em uso se o servidor não o fechou. Num servidor que fecha a sessão anterior
+    /// quando a oferta nova chega (o servidor de teste local faz isso), ele já foi fechado, e
+    /// essa troca termina a transmissão com `Publish(Closed)`: com a marca ligada, a thread
+    /// guarda o fechamento do publicador em uso em vez de terminar na hora, e ele só vira o fim
+    /// se a troca acabar sem ser aceita (ver `Generations`). O futuro largado não devolve nada:
+    /// largado antes de a thread aceitar a troca, o recurso novo é apagado; largado depois, a
+    /// troca vale até o fim, e a sessão guardada já é a nova.
     ///
-    /// Largar este futuro em qualquer espera continua sendo uma desistência legítima, com duas
-    /// ressalvas. Largado durante o POST, o recurso que o servidor já tenha criado não é
-    /// apagado: sem a resposta não há como saber onde ele está. Largado depois de a thread
-    /// aceitar a troca, ela vale até o fim, e então a sessão guardada já é a nova. Os contadores
-    /// do publicador (pacotes, descartes) recomeçam do zero; os do alimentador seguem.
+    /// Largar este futuro em qualquer espera continua sendo uma desistência legítima, com uma
+    /// ressalva: largado durante o POST, o recurso que o servidor já tenha criado não é apagado,
+    /// porque sem a resposta não há como saber onde ele está.
+    ///
+    /// O futuro é levado até o fim ou largado. Guardado sem ser consultado do POST em diante,
+    /// ele deixa a marca de troca em andamento ligada, e um fechamento guardado do publicador em
+    /// uso espera enquanto o futuro estiver parado.
+    ///
+    /// Os contadores do publicador (pacotes, descartes) recomeçam do zero; os do alimentador
+    /// seguem.
     pub async fn swap_publisher(
         &mut self,
         whip_url: &str,
@@ -933,10 +939,11 @@ impl Owner {
     /// Aceita a troca de publicador, na ordem: inicia o pendente no `intake` (a mídia passa para
     /// a sessão nova), aposenta o antigo (os eventos dele deixam de contar, e um fechamento dele
     /// guardado durante a troca é descartado), guarda a sessão WHIP nova, para o antigo e só
-    /// então solta a sessão antiga, o que apaga o recurso dela. Se quem pediu já desistiu, ou se
-    /// o pendente não inicia, o publicador antigo segue em uso e a sessão nova, solta sem uso,
-    /// apaga o recurso novo; um fechamento do antigo guardado durante a troca continua guardado
-    /// e vira o fim quando a marca desligar. O alimentador não é tocado.
+    /// então solta a sessão antiga, o que apaga o recurso dela, a não ser que ele seja o mesmo da
+    /// sessão nova (ver `hand_over`). Se quem pediu já desistiu, ou se o pendente não inicia, o
+    /// publicador antigo segue em uso e a sessão nova, solta sem uso, apaga o recurso novo; um
+    /// fechamento do antigo guardado durante a troca continua guardado e vira o fim quando a
+    /// marca desligar. O alimentador não é tocado.
     fn swap(&mut self, swap: SwapCommand) {
         let SwapCommand {
             pending,
@@ -977,9 +984,10 @@ impl Owner {
                  descartado"
             );
         }
-        let old_session = std::mem::replace(&mut *lock(&slot), session);
+        let old_session = hand_over(&slot, session);
         old.stop();
-        // O `Drop` da sessão antiga apaga o recurso dela (um 404 conta como feito).
+        // A sessão antiga que `hand_over` devolve tem um recurso que não é o da nova: o `Drop`
+        // dela o apaga (um 404 conta como feito).
         drop(old_session);
         info!(target: "live", "transmissão: publicador trocado");
         let _ = reply.send(Ok(()));
@@ -993,8 +1001,9 @@ struct WhipSession {
     /// O recurso que o servidor deu, da mesma origem da oferta.
     resource: String,
     bearer: Option<String>,
-    /// O DELETE já foi tentado: soltar a sessão não manda outro.
-    deleted: bool,
+    /// O DELETE já foi tentado, ou a sessão foi aposentada porque o recurso dela segue com
+    /// outra: soltar a sessão não manda DELETE.
+    settled: bool,
 }
 
 impl WhipSession {
@@ -1003,7 +1012,7 @@ impl WhipSession {
             http,
             resource,
             bearer,
-            deleted: false,
+            settled: false,
         }
     }
 
@@ -1011,14 +1020,52 @@ impl WhipSession {
     /// larga a espera no meio, a sessão é solta sem ter sido marcada e o `Drop` apaga o recurso.
     async fn delete(mut self) {
         delete_resource(&self.http, &self.resource, self.bearer.as_deref()).await;
-        self.deleted = true;
+        self.settled = true;
+    }
+
+    /// Solta a sessão sem DELETE: o recurso dela segue em uso por outra sessão.
+    fn retire(mut self) {
+        self.settled = true;
+    }
+}
+
+/// O recurso de uma sessão antiga é o mesmo da nova quando as duas URLs guardadas são iguais.
+/// A comparação é exata: as duas já passaram por `resource_from` ao chegar. Sem recurso de um
+/// dos lados, não é o mesmo.
+fn same_resource(old: Option<&str>, new: Option<&str>) -> bool {
+    matches!((old, new), (Some(old), Some(new)) if old == new)
+}
+
+/// Guarda `session` em `slot` como a sessão em uso e devolve a antiga, para quem chama a soltar
+/// (o que apaga o recurso dela). Se o recurso da antiga é o mesmo da nova (`same_resource`), a
+/// antiga é aposentada aqui, sem DELETE, e nada volta: num servidor que dá uma URL de recurso
+/// por caminho, e não por sessão, esse DELETE apagaria a sessão nova.
+fn hand_over(slot: &WhipSlot, session: Option<WhipSession>) -> Option<WhipSession> {
+    let mut stored = lock(slot);
+    let same = same_resource(
+        stored.as_ref().map(|old| old.resource.as_str()),
+        session.as_ref().map(|new| new.resource.as_str()),
+    );
+    let old = std::mem::replace(&mut *stored, session);
+    drop(stored);
+    match old {
+        Some(old) if same => {
+            old.retire();
+            info!(
+                target: "live",
+                "transmissão: o recurso novo é o mesmo do antigo; o antigo não foi apagado"
+            );
+            None
+        }
+        old => old,
     }
 }
 
 impl Drop for WhipSession {
-    /// Uma sessão que ainda não apagou o recurso o apaga numa tarefa do runtime, sem esperar.
+    /// Uma sessão que não apagou o recurso nem foi aposentada o apaga numa tarefa do runtime,
+    /// sem esperar.
     fn drop(&mut self) {
-        if self.deleted {
+        if self.settled {
             return;
         }
         let http = self.http.clone();
@@ -1313,6 +1360,98 @@ mod tests {
             1,
             "{paths:?}"
         );
+    }
+
+    /// Os caminhos dos DELETE que o servidor recebeu, esperando até que um deles seja `until`
+    /// por no máximo `ceiling`.
+    async fn deletes_until(server: &MockServer, until: &str, ceiling: Duration) -> Vec<String> {
+        let end = tokio::time::Instant::now() + ceiling;
+        loop {
+            let got = deletes_on(server).await;
+            if got.iter().any(|p| p == until) || tokio::time::Instant::now() >= end {
+                return got;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Um servidor de teste que aceita todo DELETE.
+    async fn deleting_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[test]
+    fn sessions_are_the_same_resource_only_when_the_urls_are_equal() {
+        let one = "http://127.0.0.1:8889/whip/sessao-1";
+        assert!(same_resource(Some(one), Some(one)));
+        assert!(!same_resource(
+            Some(one),
+            Some("http://127.0.0.1:8889/whip/sessao-2")
+        ));
+        // A comparação é exata: as duas URLs já passaram por `resource_from`.
+        assert!(!same_resource(
+            Some(one),
+            Some("http://127.0.0.1:8889/whip/sessao-1/")
+        ));
+        assert!(!same_resource(Some(one), None));
+        assert!(!same_resource(None, Some(one)));
+        assert!(!same_resource(None, None));
+    }
+
+    #[tokio::test]
+    async fn an_old_session_with_the_same_resource_is_retired_without_a_delete() {
+        let server = deleting_server().await;
+        let slot: WhipSlot = Arc::new(Mutex::new(Some(session_for(&server, "/recurso"))));
+        drop(hand_over(&slot, Some(session_for(&server, "/recurso"))));
+        // Para saber que nenhum DELETE vem a caminho, uma sessão de sentinela é solta depois:
+        // quando o dela chega, o que viesse da antiga já teria chegado.
+        drop(session_for(&server, "/fim"));
+        let got = deletes_until(&server, "/fim", Duration::from_secs(2)).await;
+        assert!(got.iter().any(|p| p == "/fim"), "o sentinela não chegou");
+        assert_eq!(
+            got.iter().filter(|p| *p == "/recurso").count(),
+            0,
+            "a sessão antiga apagou o recurso que a nova usa"
+        );
+        // A sessão guardada é a nova. Aposentada aqui, para não mandar DELETE depois do teste.
+        let stored = lock(&slot).take();
+        assert!(stored.is_some(), "a sessão nova não ficou guardada");
+        if let Some(session) = stored {
+            session.retire();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_session_with_another_resource_is_deleted() {
+        let server = deleting_server().await;
+        let slot: WhipSlot = Arc::new(Mutex::new(Some(session_for(&server, "/antigo"))));
+        drop(hand_over(&slot, Some(session_for(&server, "/novo"))));
+        let got = deletes_until(&server, "/antigo", Duration::from_secs(2)).await;
+        assert!(
+            got.iter().any(|p| p == "/antigo"),
+            "o recurso antigo não foi apagado"
+        );
+        // O sentinela, para saber que nenhum DELETE do recurso novo vem a caminho.
+        drop(session_for(&server, "/fim"));
+        let got = deletes_until(&server, "/fim", Duration::from_secs(2)).await;
+        assert!(got.iter().any(|p| p == "/fim"), "o sentinela não chegou");
+        let count = |wanted: &str| got.iter().filter(|p| *p == wanted).count();
+        assert_eq!(
+            count("/antigo"),
+            1,
+            "o recurso antigo foi apagado mais de uma vez"
+        );
+        assert_eq!(count("/novo"), 0, "o recurso novo foi apagado");
+        let stored = lock(&slot).take();
+        assert!(stored.is_some(), "a sessão nova não ficou guardada");
+        if let Some(session) = stored {
+            session.retire();
+        }
     }
 
     #[tokio::test]
@@ -1708,6 +1847,72 @@ mod tests {
             returned.saturating_duration_since(cancelled_at) <= Duration::from_secs(1),
             "o cancelamento demorou {:?}",
             returned.saturating_duration_since(cancelled_at)
+        );
+        assert!(
+            no_new_ffmpeg_child(&baseline, Duration::from_secs(12)).await,
+            "sobrou um FFmpeg filho"
+        );
+        assert_eq!(hook_owner(), None, "o gancho de som ficou instalado");
+        assert!(
+            the_tap_is_free(Duration::from_secs(12)).await,
+            "a torneira ficou presa"
+        );
+    }
+
+    /// Um corpo que a leitura da resposta aceita como SDP (começa com `v=0`) e com o qual o
+    /// publicador não inicia.
+    const UNSTARTABLE_ANSWER: &str = "v=0\r\n";
+
+    /// O 201 de um servidor que dá `resource` como recurso e responde `UNSTARTABLE_ANSWER`.
+    fn unstartable(resource: &str) -> ResponseTemplate {
+        ResponseTemplate::new(201)
+            .insert_header("Location", resource)
+            .set_body_string(UNSTARTABLE_ANSWER)
+    }
+
+    /// Com um FFmpeg de verdade: o servidor aceita a oferta com uma resposta com que o
+    /// publicador não inicia e segura o DELETE por 5 s. A partida volta o erro sem esperar o
+    /// DELETE, que chega assim mesmo, e não deixa nada para trás.
+    #[tokio::test]
+    #[ignore]
+    async fn a_start_whose_answer_does_not_launch_returns_without_waiting_for_the_delete() {
+        let _tap = crate::live::TAP_TEST_LOCK.lock().await;
+        crate::live::tap().reset_session();
+        let baseline = ffmpeg_children();
+        let server = MockServer::start().await;
+        // A hora em que o servidor recebeu o POST.
+        let posted: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&posted);
+        Mock::given(method("POST"))
+            .and(path("/whip"))
+            .respond_with(move |_: &wiremock::Request| {
+                *lock(&seen) = Some(Instant::now());
+                unstartable("/whip/recurso")
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/whip/recurso"))
+            .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_secs(5)))
+            .mount(&server)
+            .await;
+        let config = real_config(format!("{}/whip", server.uri()), Duration::from_secs(60));
+        let result = Pipeline::start(config, Cancel::default()).await.err();
+        let returned = Instant::now();
+        assert!(
+            matches!(result, Some(PipelineError::Publish(_))),
+            "{result:?}"
+        );
+        let posted_at = (*lock(&posted)).expect("o POST não chegou ao servidor");
+        let waited = returned.saturating_duration_since(posted_at);
+        assert!(
+            waited <= Duration::from_secs(2),
+            "a partida voltou {waited:?} depois do POST: esperou o DELETE"
+        );
+        let deletes = deletes_until(&server, "/whip/recurso", Duration::from_secs(12)).await;
+        assert!(
+            deletes.iter().any(|p| p == "/whip/recurso"),
+            "o recurso não recebeu DELETE"
         );
         assert!(
             no_new_ffmpeg_child(&baseline, Duration::from_secs(12)).await,
