@@ -23,7 +23,9 @@
 //!   qualquer espera. A partida da mídia nunca é largada: o `live/end` (limitado pelo orçamento) e
 //!   a volta da partida cancelada são esperados juntos, e só depois a mídia para. Esse fim corre
 //!   dentro do laço: nenhum comando seguinte é atendido antes dele, e quem pediu (encerrar,
-//!   descarregar o jogo, fechar o app) só tem a resposta depois dele.
+//!   descarregar o jogo, fechar o app) só tem a resposta depois dele. Por isso a parada da mídia
+//!   é local e o DELETE do recurso WHIP segue sozinho, sem ser esperado; só a saída do app o
+//!   espera, porque depois dela o processo acaba.
 //! - Nada guarda acesso exclusivo à `Pipeline` enquanto um fim espera: a troca leva a `Pipeline`
 //!   emprestada e a devolve ao ser largada.
 //! - `refresh` lê os fatos no contexto de quem chama e só então os manda ao laço: um `/me` lento
@@ -216,7 +218,8 @@ impl LiveService {
             .await;
     }
 
-    /// Volta depois de o `live/end` ter sido tentado e a mídia parada.
+    /// Volta depois de o `live/end` ter sido tentado e a mídia parada, sem esperar o servidor de
+    /// mídia apagar a sessão.
     pub(crate) async fn press_end(&self) {
         self.press(Input::EndPressed, self.timing.end_budget).await;
     }
@@ -886,13 +889,13 @@ pub(crate) fn media_problem_from(e: &PipelineError) -> MediaProblem {
     }
 }
 
-/// O lugar da `Pipeline` em uso.
-type Slot = Arc<Mutex<Option<Pipeline>>>;
+/// O lugar de um valor que se empresta; na mídia de verdade, a `Pipeline` em uso.
+type Slot<T> = Arc<Mutex<Option<T>>>;
 
 /// A mídia de verdade: embrulha a `Pipeline`.
 #[derive(Default)]
 pub(crate) struct RealMedia {
-    slot: Slot,
+    slot: Slot<Pipeline>,
 }
 
 impl MediaPort for RealMedia {
@@ -934,10 +937,10 @@ impl MediaPort for RealMedia {
     fn swap(&mut self, ingest: Ingest) -> BoxFuture<'static, Result<(), MediaProblem>> {
         let slot = Arc::clone(&self.slot);
         Box::pin(async move {
-            let Some(mut lease) = Lease::take(&slot) else {
+            let Some(mut lease) = Lease::take(&slot, stop_surplus) else {
                 return Err(MediaProblem::Failed);
             };
-            let Some(pipeline) = lease.pipeline.as_mut() else {
+            let Some(pipeline) = lease.get() else {
                 return Err(MediaProblem::Failed);
             };
             let swapped = pipeline
@@ -967,41 +970,54 @@ impl MediaPort for RealMedia {
     }
 }
 
-/// A `Pipeline` emprestada a uma troca de publicador. Soltar o empréstimo (a troca acabou ou foi
-/// largada) a devolve ao lugar: nada fica preso a ela enquanto um encerramento espera.
-struct Lease {
-    slot: Slot,
-    pipeline: Option<Pipeline>,
+/// Uma `Pipeline` que sobrou depois de uma troca (outra ocupou o lugar): para sem esperar o
+/// servidor. O condutor faz uma chamada de mídia por vez, então isso não acontece.
+fn stop_surplus(pipeline: Pipeline) {
+    tauri::async_runtime::spawn(pipeline.stop_detached());
 }
 
-impl Lease {
-    fn take(slot: &Slot) -> Option<Lease> {
-        let pipeline = lock(slot).take()?;
+/// Um valor emprestado do lugar; na mídia de verdade, a `Pipeline` emprestada a uma troca de
+/// publicador. Soltar o empréstimo (a troca acabou ou foi largada) devolve o valor ao lugar,
+/// onde `stop` o encontra: nada fica preso a ele enquanto um encerramento espera. Se outro
+/// valor ocupou o lugar nesse meio tempo, o emprestado não o substitui e vai para `surplus`.
+struct Lease<T> {
+    slot: Slot<T>,
+    value: Option<T>,
+    surplus: fn(T),
+}
+
+impl<T> Lease<T> {
+    /// Tira o valor do lugar; `None` se o lugar está vazio.
+    fn take(slot: &Slot<T>, surplus: fn(T)) -> Option<Lease<T>> {
+        let value = lock(slot).take()?;
         Some(Lease {
             slot: Arc::clone(slot),
-            pipeline: Some(pipeline),
+            value: Some(value),
+            surplus,
         })
+    }
+
+    fn get(&mut self) -> Option<&mut T> {
+        self.value.as_mut()
     }
 }
 
-impl Drop for Lease {
+impl<T> Drop for Lease<T> {
     fn drop(&mut self) {
-        let Some(pipeline) = self.pipeline.take() else {
+        let Some(value) = self.value.take() else {
             return;
         };
-        let extra = {
+        let surplus = {
             let mut slot = lock(&self.slot);
             if slot.is_none() {
-                *slot = Some(pipeline);
+                *slot = Some(value);
                 None
             } else {
-                Some(pipeline)
+                Some(value)
             }
         };
-        // Outra `Pipeline` ocupou o lugar (o condutor faz uma chamada de mídia por vez, então
-        // não acontece): esta para sem esperar o servidor.
-        if let Some(extra) = extra {
-            tauri::async_runtime::spawn(extra.stop_detached());
+        if let Some(value) = surplus {
+            (self.surplus)(value);
         }
     }
 }
@@ -1762,7 +1778,8 @@ mod tests {
         assert_eq!(view.max_seconds, Some(180));
         assert_eq!(view.daily_seconds_left, Some(360));
         assert_eq!(rig.hits("GET", ALLOWANCE).await, 1);
-        assert!(lock(&rig.views).iter().any(|v| v.phase == Phase::Ready));
+        // A vista muda antes de `on_change` ser chamada, no mesmo passo do laço.
+        assert!(wait_for(|| lock(&rig.views).iter().any(|v| v.phase == Phase::Ready)).await);
     }
 
     // ---- Começar ----
@@ -1845,7 +1862,8 @@ mod tests {
         // O prazo de começar vence: só um `Tick` que chegue à máquina encerra a partida.
         rig.service.advance_clock(START_DEADLINE + s(1));
         rig.must_reach(Phase::Ended(EndCause::StartFailed)).await;
-        assert!(rig.media.cancel_seen.load(Ordering::SeqCst));
+        // A vista muda antes de o fim correr: a partida vê o cancelamento logo depois.
+        assert!(wait_for(|| rig.media.cancel_seen.load(Ordering::SeqCst)).await);
     }
 
     // ---- Encerrar ----
@@ -1858,12 +1876,14 @@ mod tests {
         rig.press_end().await;
         assert_eq!(rig.phase(), Phase::Ended(EndCause::Server(EndReason::Host)));
         let ended = rig.trail.position(&hit("POST", END));
-        let stopped = rig.trail.position("media.stop(true)");
+        let stopped = rig.trail.position("media.stop(false)");
         assert!(
             ended.is_some() && stopped.is_some() && ended < stopped,
             "{:?}",
             rig.trail.names()
         );
+        // O botão não espera o servidor de mídia apagar a sessão.
+        assert_eq!(rig.stops(), [false]);
     }
 
     #[tokio::test]
@@ -1916,7 +1936,7 @@ mod tests {
         rig.app_exiting().await;
         assert!(began.elapsed() < s(1), "{:?}", began.elapsed());
         assert!(rig.requests().await.contains(&hit("POST", END)));
-        assert!(rig.stops().contains(&true));
+        assert_eq!(rig.stops(), [true]);
         assert_eq!(rig.phase(), Phase::Unavailable);
     }
 
@@ -1981,7 +2001,7 @@ mod tests {
             "{:?}",
             rig.trail.names()
         );
-        assert!(rig.stops().contains(&true));
+        assert_eq!(rig.stops(), [false]);
     }
 
     #[tokio::test]
@@ -2308,6 +2328,62 @@ mod tests {
             .await
             .unwrap();
         assert!(media.try_event().is_none());
+    }
+
+    /// Um valor qualquer no lugar da `Pipeline`: o número dele e onde o excedente se anota.
+    struct Held {
+        id: u32,
+        surplus: Arc<Mutex<Vec<u32>>>,
+    }
+
+    fn note_surplus(held: Held) {
+        lock(&held.surplus).push(held.id);
+    }
+
+    fn held_id(slot: &Slot<Held>) -> Option<u32> {
+        lock(slot).as_ref().map(|held| held.id)
+    }
+
+    /// Uma troca largada enquanto espera o servidor (o condutor solta o futuro dela) devolve o
+    /// valor ao lugar, onde o encerramento o encontra.
+    #[tokio::test]
+    async fn a_lease_dropped_midway_puts_the_value_back() {
+        let surplus = Arc::new(Mutex::new(Vec::new()));
+        let slot: Slot<Held> = Arc::new(Mutex::new(Some(Held {
+            id: 1,
+            surplus: Arc::clone(&surplus),
+        })));
+        let lent = Arc::clone(&slot);
+        let mut swap = Box::pin(async move {
+            let mut lease = Lease::take(&lent, note_surplus).unwrap();
+            assert_eq!(lease.get().map(|held| held.id), Some(1));
+            std::future::pending::<()>().await;
+        });
+        let first = std::future::poll_fn(|cx| Poll::Ready(swap.as_mut().poll(cx))).await;
+        assert!(first.is_pending());
+        // Emprestado, o valor sai do lugar.
+        assert_eq!(held_id(&slot), None);
+        assert!(Lease::take(&slot, note_surplus).is_none());
+        drop(swap);
+        assert_eq!(held_id(&slot), Some(1));
+        assert!(lock(&surplus).is_empty());
+    }
+
+    /// Se outro valor ocupou o lugar durante o empréstimo, soltar o empréstimo não o troca: o
+    /// emprestado vai para o excedente.
+    #[test]
+    fn a_lease_never_overwrites_a_newer_value() {
+        let surplus = Arc::new(Mutex::new(Vec::new()));
+        let held = |id| Held {
+            id,
+            surplus: Arc::clone(&surplus),
+        };
+        let slot: Slot<Held> = Arc::new(Mutex::new(Some(held(1))));
+        let lease = Lease::take(&slot, note_surplus).unwrap();
+        *lock(&slot) = Some(held(2));
+        drop(lease);
+        assert_eq!(held_id(&slot), Some(2));
+        assert_eq!(*lock(&surplus), [1]);
     }
 
     fn ffmpeg_bin() -> PathBuf {

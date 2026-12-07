@@ -196,7 +196,9 @@ pub(crate) enum Effect {
     SwapMedia { ingest: Ingest },
     /// Cancelar o que ainda estiver a caminho de começar (sessão, `start`, partida da mídia).
     CancelStart,
-    /// Parar a mídia; com `wait_delete`, esperando o DELETE do recurso WHIP.
+    /// Parar a mídia; com `wait_delete`, esperando o DELETE do recurso WHIP. Só a saída do app
+    /// espera: o condutor executa o fim no próprio laço, e uma espera pelo servidor de mídia
+    /// seguraria qualquer comando seguinte. Nas outras saídas o DELETE segue sozinho.
     StopMedia { wait_delete: bool },
     /// Consultar o `current` e devolver `Input::Current`.
     PollCurrent,
@@ -372,6 +374,7 @@ struct Leave {
     cancel_start: bool,
     /// Pede `live/end`, se o `start` chegou a responder `Ok`.
     call_end: bool,
+    /// O `StopMedia` espera o DELETE: só na saída do app.
     wait_delete: bool,
 }
 
@@ -748,7 +751,7 @@ impl Machine {
             Input::StartPressed | Input::Tick => {}
             Input::EndPressed => self.leave(
                 Phase::Ended(EndCause::Server(EndReason::Host)),
-                Leave::giving_up(true),
+                Leave::giving_up(false),
                 out,
             ),
             Input::GameUnloaded => {
@@ -790,7 +793,8 @@ impl Machine {
         self.air = Air::default();
     }
 
-    /// O jogo saiu, ou o aplicativo está fechando: o cartão fica indisponível.
+    /// O jogo saiu, ou o aplicativo está fechando: o cartão fica indisponível. Só o fechar do
+    /// aplicativo espera o DELETE, porque depois dele o processo acaba.
     fn unload(&mut self, wait_delete: bool, out: &mut Out) {
         self.leave(Phase::Unavailable, Leave::giving_up(wait_delete), out);
         self.plan = PlanView::default();
@@ -1633,7 +1637,7 @@ mod tests {
         let mut ended = live(Kind::Limited);
         assert_eq!(
             ended.at(s(30)).send(Input::EndPressed),
-            ["CancelStart", "Changed", "CallEnd", STOP_WAITING]
+            ["CancelStart", "Changed", "CallEnd", STOP]
         );
         let mut unloaded = reconnecting();
         assert_eq!(
@@ -3124,7 +3128,7 @@ mod tests {
     }
 
     #[test]
-    fn the_end_button_calls_live_end_and_waits_the_delete() {
+    fn the_end_button_calls_live_end_and_does_not_wait_the_delete() {
         let host = Phase::Ended(EndCause::Server(EndReason::Host));
         // Antes de o `start` responder não há transmissão a encerrar nem mídia a parar.
         let mut rig = starting();
@@ -3134,7 +3138,7 @@ mod tests {
         for (label, mut rig) in on_air_with_media() {
             assert_eq!(
                 rig.send(Input::EndPressed),
-                ["CancelStart", "Changed", "CallEnd", STOP_WAITING],
+                ["CancelStart", "Changed", "CallEnd", STOP],
                 "{label}"
             );
             assert_eq!(rig.phase(), host, "{label}");
@@ -3446,7 +3450,7 @@ mod tests {
         let mut rig = media_requested(Kind::Limited);
         assert_eq!(
             rig.send(Input::EndPressed),
-            ["CancelStart", "Changed", "CallEnd", STOP_WAITING]
+            ["CancelStart", "Changed", "CallEnd", STOP]
         );
         assert_eq!(
             rig.send(Input::MediaStarted(Err(MediaProblem::Cancelled))),
@@ -3464,7 +3468,15 @@ mod tests {
 
     // ---- Toda saída do ar para a mídia ----
 
-    type Ending = fn() -> (Phase, Vec<String>);
+    /// Como uma saída do ar terminou: a fase, os efeitos e se a entrada que a causou foi a
+    /// saída do app.
+    struct Ended {
+        phase: Phase,
+        effects: Vec<String>,
+        app_exit: bool,
+    }
+
+    type Ending = fn() -> Ended;
 
     fn ending(
         label: &'static str,
@@ -3474,14 +3486,20 @@ mod tests {
         (label, run, stop)
     }
 
-    fn last(rig: &mut Rig, input: Input) -> (Phase, Vec<String>) {
+    fn last(rig: &mut Rig, input: Input) -> Ended {
+        let app_exit = matches!(input, Input::AppExiting);
         let effects = rig.send(input);
-        (rig.phase(), effects)
+        Ended {
+            phase: rig.phase(),
+            effects,
+            app_exit,
+        }
     }
 
-    #[test]
-    fn every_end_after_media_was_requested_stops_the_media() {
-        let cases = vec![
+    /// Toda saída do ar depois de a mídia ter sido pedida, com o `StopMedia` que ela emite. Uma
+    /// saída nova entra aqui, e os dois testes abaixo passam a valer para ela.
+    fn endings() -> Vec<(&'static str, Ending, &'static str)> {
+        vec![
             ending(
                 "a mídia não subiu: codificador",
                 || {
@@ -3679,12 +3697,27 @@ mod tests {
                 STOP,
             ),
             ending(
+                "a troca da renovação falhou e a sessão fechou",
+                || {
+                    let mut rig = renewing();
+                    rig.at(s(RENEW_AT + 1));
+                    let answer = fresh_answer(&rig);
+                    rig.send(Input::StartAnswered(Ok(answer)));
+                    rig.at(s(RENEW_AT + 2))
+                        .send(Input::MediaStarted(Err(MediaProblem::Failed)));
+                    rig.at(s(RENEW_AT + 3))
+                        .send(media_end(PipelineEnd::Publish(FailReason::Closed)));
+                    last(&mut rig, Input::Current(Err(Refusal::Network)))
+                },
+                STOP,
+            ),
+            ending(
                 "botão de encerrar",
                 || {
                     let mut rig = live(Kind::Limited);
                     last(&mut rig, Input::EndPressed)
                 },
-                STOP_WAITING,
+                STOP,
             ),
             ending(
                 "jogo descarregado",
@@ -3702,18 +3735,52 @@ mod tests {
                 },
                 STOP_WAITING,
             ),
-        ];
-        for (label, run, stop) in cases {
-            let (phase, effects) = run();
+        ]
+    }
+
+    /// Os `StopMedia` de uma lista de efeitos.
+    fn stops(effects: &[String]) -> Vec<&String> {
+        effects
+            .iter()
+            .filter(|e| e.starts_with("StopMedia"))
+            .collect()
+    }
+
+    #[test]
+    fn every_end_after_media_was_requested_stops_the_media() {
+        for (label, run, stop) in endings() {
+            let ended = run();
             assert!(
-                matches!(phase, Phase::Ended(_) | Phase::Unavailable),
-                "{label}: {phase:?}"
+                matches!(ended.phase, Phase::Ended(_) | Phase::Unavailable),
+                "{label}: {:?}",
+                ended.phase
             );
-            let stops: Vec<&String> = effects
-                .iter()
-                .filter(|e| e.starts_with("StopMedia"))
-                .collect();
-            assert_eq!(stops, [stop], "{label}: {effects:?}");
+            assert_eq!(
+                stops(&ended.effects),
+                [stop],
+                "{label}: {:?}",
+                ended.effects
+            );
         }
+    }
+
+    /// O condutor espera os efeitos de fim no próprio laço: uma saída que esperasse o DELETE
+    /// seguraria qualquer comando seguinte até o servidor de mídia responder. Só a saída do app
+    /// espera, porque ali o processo vai morrer.
+    #[test]
+    fn only_the_app_exit_waits_the_delete() {
+        let mut exits = 0;
+        for (label, run, _) in endings() {
+            let ended = run();
+            let expected = if ended.app_exit { STOP_WAITING } else { STOP };
+            assert_eq!(
+                stops(&ended.effects),
+                [expected],
+                "{label}: {:?}",
+                ended.effects
+            );
+            exits += usize::from(ended.app_exit);
+        }
+        assert_eq!(exits, 1, "a tabela precisa ter a saída do app");
     }
 }
