@@ -29,6 +29,11 @@ const END_PATH: &str = "/api/partner/v1/live/end";
 pub(crate) struct Secret(String);
 
 impl Secret {
+    /// Guarda o texto; daqui em diante ele só sai por `expose`.
+    pub(crate) fn new(value: String) -> Self {
+        Self(value)
+    }
+
     pub(crate) fn expose(&self) -> &str {
         &self.0
     }
@@ -310,8 +315,8 @@ pub(crate) async fn start(alva: &Alvanista, session_id: i64) -> Result<StartAnsw
         post_id: wire.post_id,
         state: wire.state,
         ingest: Ingest {
-            url: Secret(wire.ingest.url),
-            token: Secret(wire.ingest.token),
+            url: Secret::new(wire.ingest.url),
+            token: Secret::new(wire.ingest.token),
             token_expires_at,
         },
         max_seconds: wire.max_seconds,
@@ -606,7 +611,7 @@ mod tests {
 
     #[test]
     fn secrets_never_print() {
-        let s = Secret("SEGREDO-DE-TESTE-123".into());
+        let s = Secret::new("SEGREDO-DE-TESTE-123".into());
         assert_eq!(format!("{s:?}"), "<segredo>");
         assert_eq!(format!("{s}"), "<segredo>");
         assert_eq!(s.expose(), "SEGREDO-DE-TESTE-123");

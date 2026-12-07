@@ -7,6 +7,9 @@
 #[allow(dead_code)]
 pub mod api;
 pub mod dev;
+// O consumidor vem na camada de sessão; até lá nada fora dos testes usa a máquina.
+#[allow(dead_code)]
+pub mod machine;
 pub mod pipeline;
 pub mod whip;
 
