@@ -6,6 +6,10 @@
 //! uma thread própria é dona do alimentador, do publicador e das portas locais de RTP: lê os
 //! eventos dos dois e os repassa como eventos da transmissão.
 //!
+//! A `Pipeline` tem os próprios prazos: a resolução do nome, o POST do WHIP e a primeira conexão
+//! acabam sozinhos, uma partida em andamento pode ser cancelada (`Cancel`) e o recurso do
+//! servidor é apagado em qualquer saída, inclusive quando a `Pipeline` é solta sem `stop`.
+//!
 //! A URL do WHIP e a credencial chegam prontas de quem chama e nunca vão para log, erro nem
 //! evento; por isso os tipos que as guardam não derivam `Debug`. Tudo o que bloqueia (subir o
 //! FFmpeg, parar o alimentador ou o publicador, esperar a thread) roda numa tarefa bloqueante do
@@ -14,11 +18,11 @@
 use std::io::ErrorKind;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use audio_desktop::tap::{set_live_audio_hook, StreamAudioHook};
 use live_feed::{
@@ -37,6 +41,52 @@ const OWNER_TICK: Duration = Duration::from_millis(50);
 /// Intervalo dos `Stats` do alimentador. O `Stats` da transmissão sai no ritmo do publicador e
 /// leva o último número do alimentador; medido a cada segundo, esse número nunca está velho.
 const FEED_STATS_INTERVAL: Duration = Duration::from_secs(1);
+/// Quanto a resolução do nome do servidor pode levar. O resolvedor do sistema não tem prazo
+/// próprio e roda numa tarefa bloqueante que não se interrompe; passado o prazo, a partida
+/// segue sem ele.
+const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// O pedido de cancelamento de uma partida. Clones compartilham o mesmo pedido: quem inicia a
+/// transmissão guarda um e quem a cancela usa outro.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    shared: Arc<CancelShared>,
+}
+
+#[derive(Default)]
+struct CancelShared {
+    flag: AtomicBool,
+    wake: tokio::sync::Notify,
+}
+
+impl Cancel {
+    /// Pede o cancelamento. Vale para sempre e acorda quem espera em `cancelled`. Ainda sem
+    /// chamador fora dos testes: o gatilho de desenvolvimento não cancela partidas.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn cancel(&self) {
+        self.shared.flag.store(true, Ordering::SeqCst);
+        self.shared.wake.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.shared.flag.load(Ordering::SeqCst)
+    }
+
+    /// Volta quando o cancelamento foi pedido, antes ou depois de a espera começar.
+    pub async fn cancelled(&self) {
+        loop {
+            // O registro vem antes da leitura da bandeira: um `cancel` entre as duas acorda
+            // esta espera em vez de se perder.
+            let woken = self.shared.wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            woken.await;
+        }
+    }
+}
 
 /// Como iniciar uma transmissão. Guarda a URL do WHIP e a credencial: não deriva `Debug`.
 pub struct PipelineConfig {
@@ -48,11 +98,17 @@ pub struct PipelineConfig {
     pub bearer: Option<String>,
     /// Tamanho, ritmo e taxas da transmissão.
     pub params: FeedParams,
+    /// Quanto esperar o primeiro `Connected` depois que a oferta foi aceita. Sem ele nesse
+    /// tempo, a transmissão acaba com `PipelineEnd::NeverConnected`.
+    pub first_connection: Duration,
 }
 
 /// Por que a transmissão acabou sem ninguém pedir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineEnd {
+    /// Nenhum `Connected` no prazo da primeira conexão: a rede pode estar bloqueada mesmo com a
+    /// troca WHIP aceita.
+    NeverConnected,
     /// O alimentador acabou (o FFmpeg saiu ou travou, ou o jogo passou a desenhar pela placa).
     Feed(FeedEnd),
     /// A publicação acabou (o servidor encerrou a sessão ou a biblioteca WebRTC falhou).
@@ -89,21 +145,18 @@ pub enum PipelineError {
     Publish(PublishError),
     #[error(transparent)]
     Whip(#[from] WhipError),
+    #[error("a partida foi cancelada")]
+    Cancelled,
 }
 
 /// Alimentador + publicador + troca WHIP. Não conhece o Alvanista: recebe a URL e a credencial prontas.
 ///
-/// A `Pipeline` não tem prazo próprio para a conexão: as duas esperas são de quem chama.
-///
-/// - Do `start` até o primeiro `Connected`. Sem ele nada chega ao servidor (a rede pode estar
-///   bloqueada mesmo com a troca WHIP aceita) e o FFmpeg codifica à toa; os `Stats` continuam
-///   saindo nesse tempo e não contam como progresso.
 /// - Depois de um `Disconnected`. Um novo `Connected` pode vir; se não vier, quem chama para a
 ///   transmissão, e uma nova tentativa é outra `Pipeline`.
 ///
 /// Não deriva `Debug`: guarda o recurso WHIP e a credencial. Soltar sem `stop` encerra tudo do
-/// mesmo jeito, menos o DELETE do recurso, e espera o publicador e o alimentador pararem: em
-/// código assíncrono, chame `stop`.
+/// mesmo jeito, apaga o recurso numa tarefa do runtime e espera o publicador e o alimentador
+/// pararem: em código assíncrono, chame `stop` ou `stop_detached`.
 pub struct Pipeline {
     events: Receiver<PipelineEvent>,
     hook: HookTicket,
@@ -120,34 +173,41 @@ impl Pipeline {
     /// e solta a torneira) e, se o servidor já tinha aceitado a oferta, o recurso é apagado.
     ///
     /// Voltar `Ok` quer dizer que o servidor aceitou a oferta, não que a mídia chega lá: a
-    /// espera até o primeiro `Connected`, e a de depois de um `Disconnected`, são de quem chama
-    /// (ver o tipo).
-    pub async fn start(config: PipelineConfig) -> Result<Pipeline, PipelineError> {
+    /// espera depois de um `Disconnected` é de quem chama (ver o tipo). O primeiro `Connected`
+    /// tem o prazo `first_connection`, contado do fim da partida, e a `Pipeline` o impõe
+    /// sozinha.
+    ///
+    /// `cancel` interrompe a partida em qualquer passo: a resolução do nome e o POST são
+    /// largados na hora, e a subida do FFmpeg (que roda numa tarefa bloqueante e não se
+    /// interrompe) deixa de ser esperada na hora e se desmonta sozinha quando acabar. Um
+    /// cancelamento volta `Cancelled`.
+    pub async fn start(config: PipelineConfig, cancel: Cancel) -> Result<Pipeline, PipelineError> {
         let PipelineConfig {
             ffmpeg,
             whip_url,
             bearer,
             params,
+            first_connection,
         } = config;
+        if cancel.is_cancelled() {
+            return Err(PipelineError::Cancelled);
+        }
         // 1. O endereço do servidor, para o publicador escolher a interface de rede.
-        let ip = resolve_server_ip(&whip_url).await?;
+        let ip = tokio::select! {
+            () = cancel.cancelled() => return Err(PipelineError::Cancelled),
+            ip = resolve_server_ip(&whip_url) => ip?,
+        };
+        if cancel.is_cancelled() {
+            return Err(PipelineError::Cancelled);
+        }
         // 2 e 3. As portas locais de RTP e o FFmpeg, que tem até 10 s para abrir as entradas.
-        // Se o alimentador não sobe, as portas fecham ali mesmo, fora do runtime assíncrono.
-        let (intake, feeder) = blocking(move || {
-            let intake = RtpIntake::bind().map_err(PipelineError::Publish)?;
-            let mut feed = FeederConfig::new(ffmpeg, intake.video_port(), intake.audio_port());
-            feed.params = params;
-            feed.stats_interval = FEED_STATS_INTERVAL;
-            let feeder = Feeder::start(feed, super::tap())?;
-            // O publicador carimba os pacotes pelo tempo de mídia, contado do tempo zero do
-            // alimentador.
-            intake.set_media_origin(feeder.time_zero());
-            Ok((intake, feeder))
-        })
-        .await
-        .unwrap_or(Err(PipelineError::Feed(FeedError::Spawn(ErrorKind::Other))))?;
+        let (intake, feeder) = bring_up(ffmpeg, params, &cancel).await?;
         // 4. O som do jogo passa a entrar no alimentador.
         let hook = HookTicket::install(feeder.audio_input());
+        if cancel.is_cancelled() {
+            undo(hook, feeder, intake).await;
+            return Err(PipelineError::Cancelled);
+        }
         // 5. A oferta, o POST do WHIP e a resposta.
         let pending = match PendingPublisher::new(PublisherConfig::new(ip)) {
             Ok(pending) => pending,
@@ -157,40 +217,62 @@ impl Pipeline {
             }
         };
         let offer = pending.offer_sdp().to_owned();
-        let posted = match whip::http_client() {
-            Ok(http) => whip::post_offer(&http, &whip_url, bearer.as_deref(), &offer)
-                .await
-                .map(|answer| (http, answer)),
-            Err(e) => Err(e),
-        };
-        let (http, WhipAnswer { sdp, resource }) = match posted {
-            Ok(posted) => posted,
+        let http = match whip::http_client() {
+            Ok(http) => http,
             Err(e) => {
                 undo(hook, feeder, intake).await;
                 return Err(PipelineError::Whip(e));
             }
         };
+        let posted = tokio::select! {
+            () = cancel.cancelled() => None,
+            posted = whip::post_offer(&http, &whip_url, bearer.as_deref(), &offer) => Some(posted),
+        };
+        let WhipAnswer { sdp, resource } = match posted {
+            Some(Ok(answer)) => answer,
+            Some(Err(e)) => {
+                undo(hook, feeder, intake).await;
+                return Err(PipelineError::Whip(e));
+            }
+            // O servidor pode ter criado o recurso antes de o POST ser largado; sem a resposta
+            // não há como saber onde ele está.
+            None => {
+                undo(hook, feeder, intake).await;
+                return Err(PipelineError::Cancelled);
+            }
+        };
+        // Daqui em diante qualquer saída apaga o recurso: o `Drop` da sessão cobre as que não
+        // esperam por ele.
+        let whip = resource.map(|resource| WhipSession::new(http, resource, bearer));
+        if cancel.is_cancelled() {
+            undo(hook, feeder, intake).await;
+            if let Some(session) = whip {
+                session.delete().await;
+            }
+            return Err(PipelineError::Cancelled);
+        }
         let hook_id = hook.id();
-        let launched = blocking(move || launch(pending, &sdp, intake, feeder, hook_id))
-            .await
-            .unwrap_or(Err(PipelineError::Publish(PublishError::Socket(
-                ErrorKind::Other,
-            ))));
-        let whip = resource.map(|resource| WhipSession {
-            http,
-            resource,
-            bearer,
-        });
+        let launched =
+            blocking(move || launch(pending, &sdp, intake, feeder, hook_id, first_connection))
+                .await
+                .unwrap_or(Err(PipelineError::Publish(PublishError::Socket(
+                    ErrorKind::Other,
+                ))));
         match launched {
             Ok(running) => {
                 info!(target: "live", "transmissão iniciada");
-                Ok(Pipeline {
+                let pipeline = Pipeline {
                     events: running.events,
                     hook,
                     wake: Some(running.wake),
                     thread: Some(running.thread),
                     whip,
-                })
+                };
+                if cancel.is_cancelled() {
+                    pipeline.stop().await;
+                    return Err(PipelineError::Cancelled);
+                }
+                Ok(pipeline)
             }
             Err(e) => {
                 drop(hook);
@@ -211,20 +293,34 @@ impl Pipeline {
     /// alimentador (o que mata o FFmpeg e solta a torneira), espera a thread e apaga o recurso
     /// WHIP (melhor esforço: o servidor pode já ter soltado a sessão).
     pub async fn stop(mut self) {
+        self.stop_local().await;
+        if let Some(session) = self.whip.take() {
+            session.delete().await;
+        }
+    }
+
+    /// A mesma parada local de `stop` (o gancho, o publicador, o alimentador e a thread), mas
+    /// sem esperar o DELETE: ele segue sozinho numa tarefa do runtime. Para quem não pode
+    /// esperar o servidor, como o descarregar do jogo.
+    pub async fn stop_detached(mut self) {
+        self.stop_local().await;
+        // Soltar a sessão solta o DELETE.
+        drop(self.whip.take());
+    }
+
+    async fn stop_local(&mut self) {
         release_hook(self.hook.id());
         // A thread para o publicador e depois o alimentador, e termina.
         drop(self.wake.take());
         if let Some(thread) = self.thread.take() {
             let _ = blocking(move || thread.join()).await;
         }
-        if let Some(session) = self.whip.take() {
-            session.delete().await;
-        }
     }
 }
 
 impl Drop for Pipeline {
-    /// O caminho de quem soltou sem `stop`: a mesma parada, sem o DELETE, esperando aqui.
+    /// O caminho de quem soltou sem `stop`: a mesma parada, esperando aqui, e o DELETE do
+    /// recurso sai sozinho quando o campo `whip` é solto, depois deste método.
     fn drop(&mut self) {
         release_hook(self.hook.id());
         drop(self.wake.take());
@@ -236,6 +332,22 @@ impl Drop for Pipeline {
 
 /// IP do servidor a partir da URL, preferindo IPv4.
 pub(crate) async fn resolve_server_ip(url: &str) -> Result<IpAddr, PipelineError> {
+    resolve_server_ip_with(url, system_resolver).await
+}
+
+/// O resolvedor do sistema: todos os endereços de `name`.
+fn system_resolver(name: String, port: u16) -> std::io::Result<Vec<IpAddr>> {
+    (name.as_str(), port)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|addr| addr.ip()).collect())
+}
+
+/// `resolve_server_ip` com o resolvedor de nomes por parâmetro, para o teste do prazo. Um nome
+/// que não resolve em `RESOLVE_DEADLINE` é `NoAddress`.
+async fn resolve_server_ip_with(
+    url: &str,
+    resolver: impl FnOnce(String, u16) -> std::io::Result<Vec<IpAddr>> + Send + 'static,
+) -> Result<IpAddr, PipelineError> {
     let parsed = url::Url::parse(url).map_err(|_| PipelineError::BadUrl)?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(PipelineError::BadUrl);
@@ -247,14 +359,10 @@ pub(crate) async fn resolve_server_ip(url: &str) -> Result<IpAddr, PipelineError
         None => return Err(PipelineError::BadUrl),
     };
     let port = parsed.port_or_known_default().unwrap_or(80);
-    // O resolvedor do sistema bloqueia: roda numa tarefa bloqueante.
-    let found = blocking(move || {
-        (name.as_str(), port)
-            .to_socket_addrs()
-            .map(|addrs| addrs.map(|addr| addr.ip()).collect::<Vec<_>>())
-    })
-    .await;
-    let Some(Ok(ips)) = found else {
+    // O resolvedor do sistema bloqueia: roda numa tarefa bloqueante, e a espera por ela tem prazo.
+    let found =
+        tokio::time::timeout(RESOLVE_DEADLINE, blocking(move || resolver(name, port))).await;
+    let Ok(Some(Ok(ips))) = found else {
         return Err(PipelineError::NoAddress);
     };
     ips.iter()
@@ -268,6 +376,50 @@ pub(crate) async fn resolve_server_ip(url: &str) -> Result<IpAddr, PipelineError
 /// (um pânico, ou o runtime encerrando).
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     tauri::async_runtime::spawn_blocking(work).await.ok()
+}
+
+/// Abre as portas locais de RTP e sobe o FFmpeg numa tarefa bloqueante. Se `cancel` vem antes de
+/// ela acabar, volta `Cancelled` na hora e a tarefa, que ninguém espera mais, é desmontada por
+/// outra tarefa bloqueante: o alimentador para (o que mata o FFmpeg e solta a torneira) e as
+/// portas fecham, nunca numa thread do runtime assíncrono.
+async fn bring_up(
+    ffmpeg: PathBuf,
+    params: FeedParams,
+    cancel: &Cancel,
+) -> Result<(RtpIntake, Feeder), PipelineError> {
+    let (done, mut result) = tokio::sync::oneshot::channel();
+    tauri::async_runtime::spawn_blocking(move || {
+        // Sem ninguém recebendo (a partida foi largada), o valor devolvido por `send` é solto
+        // aqui mesmo, nesta thread bloqueante.
+        let _ = done.send(spin_up(ffmpeg, params));
+    });
+    tokio::select! {
+        () = cancel.cancelled() => {
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Ok(Ok((intake, feeder))) = result.blocking_recv() {
+                    feeder.stop();
+                    drop(intake);
+                }
+            });
+            Err(PipelineError::Cancelled)
+        }
+        brought = &mut result => brought.unwrap_or(Err(PipelineError::Feed(FeedError::Spawn(
+            ErrorKind::Other,
+        )))),
+    }
+}
+
+/// O trabalho bloqueante de `bring_up`. Se o alimentador não sobe, as portas fecham aqui mesmo.
+fn spin_up(ffmpeg: PathBuf, params: FeedParams) -> Result<(RtpIntake, Feeder), PipelineError> {
+    let intake = RtpIntake::bind().map_err(PipelineError::Publish)?;
+    let mut feed = FeederConfig::new(ffmpeg, intake.video_port(), intake.audio_port());
+    feed.params = params;
+    feed.stats_interval = FEED_STATS_INTERVAL;
+    let feeder = Feeder::start(feed, super::tap())?;
+    // O publicador carimba os pacotes pelo tempo de mídia, contado do tempo zero do
+    // alimentador.
+    intake.set_media_origin(feeder.time_zero());
+    Ok((intake, feeder))
 }
 
 /// Desfaz uma partida que já tinha o alimentador e o gancho de som: o gancho sai primeiro, e o
@@ -297,6 +449,7 @@ fn launch(
     intake: RtpIntake,
     feeder: Feeder,
     hook: u64,
+    first_connection: Duration,
 ) -> Result<Running, PipelineError> {
     let publisher = match pending.start(answer, &intake) {
         Ok(publisher) => publisher,
@@ -316,6 +469,7 @@ fn launch(
         hook,
         events: events_tx,
         wake: wake_rx,
+        first: FirstConnection::new(first_connection, Instant::now()),
     };
     // Se a thread não nasce, o `Owner` é solto dentro do `spawn`, o que para o publicador e o
     // alimentador; o gancho sai quando quem chamou solta o bilhete.
@@ -339,12 +493,43 @@ struct Owner {
     hook: u64,
     events: Sender<PipelineEvent>,
     wake: Receiver<()>,
+    first: FirstConnection,
+}
+
+/// O prazo do primeiro `Connected`: uma regra pura do relógio que a thread dona alimenta.
+struct FirstConnection {
+    limit: Duration,
+    /// De onde o prazo conta. Recomeçar o prazo é atribuir um novo instante.
+    since: Instant,
+    connected: bool,
+}
+
+impl FirstConnection {
+    fn new(limit: Duration, since: Instant) -> FirstConnection {
+        FirstConnection {
+            limit,
+            since,
+            connected: false,
+        }
+    }
+
+    /// Chegou um `Connected`: o prazo nunca mais vale.
+    fn connected(&mut self) {
+        self.connected = true;
+    }
+
+    /// `Some(NeverConnected)` se `now` passou do prazo sem nenhum `Connected`.
+    fn check(&self, now: Instant) -> Option<PipelineEnd> {
+        let late = now.saturating_duration_since(self.since) >= self.limit;
+        (!self.connected && late).then_some(PipelineEnd::NeverConnected)
+    }
 }
 
 impl Owner {
-    /// Repassa os eventos até alguém pedir a parada ou um dos lados acabar; então para tudo,
-    /// na ordem da parada, e, se foi um fim, o conta como último evento.
-    fn run(self) {
+    /// Repassa os eventos até alguém pedir a parada, um dos lados acabar ou o prazo da primeira
+    /// conexão vencer; então para tudo, na ordem da parada, e, se foi um fim, o conta como
+    /// último evento.
+    fn run(mut self) {
         let mut feed = FeedStats::default();
         let end = loop {
             match self.wake.recv_timeout(OWNER_TICK) {
@@ -356,6 +541,10 @@ impl Owner {
                 break Some(end);
             }
             if let Some(end) = self.publish_events(&feed) {
+                break Some(end);
+            }
+            // Depois dos eventos: um `Connected` que chegou junto com o prazo vence.
+            if let Some(end) = self.first.check(Instant::now()) {
                 break Some(end);
             }
         };
@@ -393,10 +582,13 @@ impl Owner {
     }
 
     /// Repassa os eventos do publicador. `Some` se ele acabou.
-    fn publish_events(&self, feed: &FeedStats) -> Option<PipelineEnd> {
+    fn publish_events(&mut self, feed: &FeedStats) -> Option<PipelineEnd> {
         loop {
             let event = match self.publisher.events().try_recv() {
-                Ok(PublisherEvent::Connected) => PipelineEvent::Connected,
+                Ok(PublisherEvent::Connected) => {
+                    self.first.connected();
+                    PipelineEvent::Connected
+                }
                 Ok(PublisherEvent::Disconnected) => PipelineEvent::Disconnected,
                 Ok(PublisherEvent::Stats(publish)) => PipelineEvent::Stats {
                     publish,
@@ -422,14 +614,47 @@ struct WhipSession {
     /// O recurso que o servidor deu, da mesma origem da oferta.
     resource: String,
     bearer: Option<String>,
+    /// O DELETE já foi tentado: soltar a sessão não manda outro.
+    deleted: bool,
 }
 
 impl WhipSession {
-    /// Melhor esforço: um 404 (sessão já solta pelo servidor) conta como feito.
-    async fn delete(self) {
-        if let Err(e) = whip::delete(&self.http, &self.resource, self.bearer.as_deref()).await {
-            warn!(target: "live", "transmissão: o recurso WHIP não foi apagado ({e})");
+    fn new(http: reqwest::Client, resource: String, bearer: Option<String>) -> WhipSession {
+        WhipSession {
+            http,
+            resource,
+            bearer,
+            deleted: false,
         }
+    }
+
+    /// Melhor esforço: um 404 (sessão já solta pelo servidor) conta como feito. Se quem espera
+    /// larga a espera no meio, a sessão é solta sem ter sido marcada e o `Drop` apaga o recurso.
+    async fn delete(mut self) {
+        delete_resource(&self.http, &self.resource, self.bearer.as_deref()).await;
+        self.deleted = true;
+    }
+}
+
+impl Drop for WhipSession {
+    /// Uma sessão que ainda não apagou o recurso o apaga numa tarefa do runtime, sem esperar.
+    fn drop(&mut self) {
+        if self.deleted {
+            return;
+        }
+        let http = self.http.clone();
+        let resource = std::mem::take(&mut self.resource);
+        let bearer = self.bearer.take();
+        tauri::async_runtime::spawn(async move {
+            delete_resource(&http, &resource, bearer.as_deref()).await;
+        });
+    }
+}
+
+/// O DELETE do recurso. A falha é só registrada, sem a URL: `WhipError` não a carrega.
+async fn delete_resource(http: &reqwest::Client, resource: &str, bearer: Option<&str>) {
+    if let Err(e) = whip::delete(http, resource, bearer).await {
+        warn!(target: "live", "transmissão: o recurso WHIP não foi apagado ({e})");
     }
 }
 
@@ -497,6 +722,9 @@ fn hook_owner() -> Option<u64> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
     async fn resolves_an_ip_literal() {
@@ -532,13 +760,14 @@ mod tests {
             whip_url: "http://127.0.0.1:9/whip".into(),
             bearer: None,
             params: FeedParams::recommended(),
+            first_connection: Duration::from_secs(60),
         };
-        let first = Pipeline::start(config()).await.err();
+        let first = Pipeline::start(config(), Cancel::default()).await.err();
         assert_eq!(first, Some(PipelineError::Feed(FeedError::NoEncoder)));
         // Só isto: o erro do alimentador chega como `Feed`, e uma falha antes de a torneira ser
         // anexada e de o gancho ser instalado não deixa nada para trás. A limpeza de uma falha
         // depois desses passos é de `a_refused_offer_frees_the_tap_and_the_hook`.
-        let second = Pipeline::start(config()).await.err();
+        let second = Pipeline::start(config(), Cancel::default()).await.err();
         assert_eq!(second, Some(PipelineError::Feed(FeedError::NoEncoder)));
         assert_eq!(hook_owner(), None, "o gancho de som ficou instalado");
     }
@@ -611,8 +840,9 @@ mod tests {
             whip_url: format!("http://127.0.0.1:{port}/whip"),
             bearer: None,
             params: FeedParams::recommended(),
+            first_connection: Duration::from_secs(60),
         };
-        let result = Pipeline::start(config).await.err();
+        let result = Pipeline::start(config, Cancel::default()).await.err();
         assert_eq!(result, Some(PipelineError::Whip(WhipError::Network)));
         assert_eq!(hook_owner(), None, "o gancho de som ficou instalado");
         // A torneira está livre: um alimentador novo a anexa, e ao parar a solta de novo.
@@ -626,6 +856,432 @@ mod tests {
         })
         .await;
         assert_eq!(attached, Some(Ok(())), "a torneira ficou presa");
+    }
+
+    /// Espera `condition`, olhando a cada 25 ms, por no máximo `ceiling`. `true` se ela valeu.
+    async fn wait_for(ceiling: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let end = tokio::time::Instant::now() + ceiling;
+        loop {
+            if condition() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= end {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Os pedidos que o servidor de teste recebeu, esperando até `want` deles por no máximo
+    /// `ceiling`.
+    async fn requests_within(
+        server: &MockServer,
+        ceiling: Duration,
+        want: usize,
+    ) -> Vec<wiremock::Request> {
+        let end = tokio::time::Instant::now() + ceiling;
+        loop {
+            let got = server.received_requests().await.unwrap_or_default();
+            if got.len() >= want || tokio::time::Instant::now() >= end {
+                return got;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    fn session_for(server: &MockServer, resource: &str) -> WhipSession {
+        WhipSession::new(
+            whip::http_client().unwrap(),
+            format!("{}{resource}", server.uri()),
+            Some("abc".into()),
+        )
+    }
+
+    #[tokio::test]
+    async fn dropping_a_whip_session_deletes_the_resource() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/recurso"))
+            .and(header("authorization", "Bearer abc"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        drop(session_for(&server, "/recurso"));
+        let got = requests_within(&server, Duration::from_secs(2), 1).await;
+        assert_eq!(got.len(), 1, "o DELETE não chegou");
+        assert_eq!(got[0].method.as_str(), "DELETE");
+        assert_eq!(got[0].url.path(), "/recurso");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_whip_session_does_not_delete_twice() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        session_for(&server, "/recurso").delete().await;
+        // A sessão apagada foi solta ao fim do `delete`. Para saber que nenhum segundo DELETE
+        // vem a caminho, uma sessão de sentinela é solta depois: quando o dela chega, o que
+        // viesse da primeira já teria chegado.
+        drop(session_for(&server, "/fim"));
+        let got = requests_within(&server, Duration::from_secs(2), 2).await;
+        let paths: Vec<&str> = got.iter().map(|r| r.url.path()).collect();
+        assert!(paths.contains(&"/fim"), "o sentinela não chegou: {paths:?}");
+        assert_eq!(
+            paths.iter().filter(|p| **p == "/recurso").count(),
+            1,
+            "{paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_cancelled_before_it_begins_returns_cancelled() {
+        let _tap = crate::live::TAP_TEST_LOCK.lock().await;
+        crate::live::tap().reset_session();
+        let cancel = Cancel::default();
+        cancel.cancel();
+        assert!(cancel.is_cancelled());
+        let config = PipelineConfig {
+            ffmpeg: PathBuf::from("definitely-not-a-real-ffmpeg-binary"),
+            whip_url: "http://127.0.0.1:9/whip".into(),
+            bearer: None,
+            params: FeedParams::recommended(),
+            first_connection: Duration::from_secs(60),
+        };
+        // Não chegou ao alimentador (o erro seria `Feed`): nada foi ligado, e o gancho de som
+        // não ficou instalado. A torneira só é anexada pelo alimentador.
+        let result = Pipeline::start(config, cancel).await.err();
+        assert_eq!(result, Some(PipelineError::Cancelled));
+        assert_eq!(hook_owner(), None, "o gancho de som ficou instalado");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_wakes_a_waiter_that_started_before_it() {
+        let cancel = Cancel::default();
+        let waiter = cancel.clone();
+        let task = tokio::spawn(async move { waiter.cancelled().await });
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        let woke = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert!(woke.is_ok(), "o cancelamento não acordou quem esperava");
+        // Quem pergunta depois também vê.
+        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_name_that_never_resolves_gives_no_address_within_the_deadline() {
+        // O resolvedor só volta quando o teste o solta (ou depois de 30 s, para não prender uma
+        // tarefa bloqueante para sempre se o teste falhar).
+        let (hold, release) = mpsc::channel::<()>();
+        let started = tokio::time::Instant::now();
+        let result = resolve_server_ip_with("http://nunca.invalid:80/a", move |_, _| {
+            let _ = release.recv_timeout(Duration::from_secs(30));
+            Ok(Vec::new())
+        })
+        .await;
+        assert_eq!(result, Err(PipelineError::NoAddress));
+        assert!(
+            started.elapsed() <= RESOLVE_DEADLINE,
+            "levou {:?}",
+            started.elapsed()
+        );
+        drop(hold);
+    }
+
+    #[test]
+    fn the_first_connection_deadline_ends_as_never_connected() {
+        let t0 = Instant::now();
+        let limit = Duration::from_secs(15);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let first = FirstConnection::new(limit, t0);
+        assert_eq!(first.check(at(0)), None);
+        assert_eq!(first.check(at(14_900)), None);
+        assert_eq!(first.check(at(15_000)), Some(PipelineEnd::NeverConnected));
+        assert_eq!(first.check(at(60_000)), Some(PipelineEnd::NeverConnected));
+        // Com um `Connected` antes do prazo, o prazo nunca mais vale.
+        let mut first = FirstConnection::new(limit, t0);
+        first.connected();
+        for ms in [0, 14_900, 15_000, 3_600_000] {
+            assert_eq!(first.check(at(ms)), None, "{ms} ms");
+        }
+    }
+
+    /// O FFmpeg dos testes roda? Sem ele os testes que o usam saem sem falhar, como o resto
+    /// do app faz quando não o encontra.
+    fn ffmpeg_runs() -> bool {
+        std::process::Command::new(ffmpeg_bin())
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Os processos FFmpeg filhos deste processo de teste. Nunca por nome em toda a máquina:
+    /// outros FFmpeg podem estar rodando e não são destes testes.
+    fn ffmpeg_children() -> Vec<sysinfo::Pid> {
+        let Ok(mut system) = sysinfo::System::new() else {
+            return Vec::new();
+        };
+        system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let me = sysinfo::Pid::from_u32(std::process::id());
+        system
+            .processes()
+            .values()
+            .filter(|p| p.parent() == Some(me))
+            .filter(|p| {
+                p.name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("ffmpeg")
+            })
+            .map(|p| p.pid())
+            .collect()
+    }
+
+    /// Nenhum FFmpeg filho novo (fora de `baseline`) está vivo, esperando até `ceiling`.
+    async fn no_new_ffmpeg_child(baseline: &[sysinfo::Pid], ceiling: Duration) -> bool {
+        wait_for(ceiling, || {
+            ffmpeg_children().iter().all(|pid| baseline.contains(pid))
+        })
+        .await
+    }
+
+    /// A torneira está livre: um alimentador novo a anexa e a solta ao parar.
+    async fn the_tap_is_free(ceiling: Duration) -> bool {
+        let end = tokio::time::Instant::now() + ceiling;
+        loop {
+            let tried = blocking(|| {
+                let intake = RtpIntake::bind().map_err(PipelineError::Publish)?;
+                let config =
+                    FeederConfig::new(ffmpeg_bin(), intake.video_port(), intake.audio_port());
+                let feeder = Feeder::start(config, crate::live::tap())?;
+                feeder.stop();
+                drop(intake);
+                Ok::<(), PipelineError>(())
+            })
+            .await;
+            match tried {
+                Some(Ok(())) => return true,
+                Some(Err(PipelineError::Feed(FeedError::Busy)))
+                    if tokio::time::Instant::now() < end =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Uma oferta de WHIP que o servidor de teste segura por 5 s antes de responder.
+    async fn slow_whip_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/whip"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_delay(Duration::from_secs(5))
+                    .set_body_string("v=0\r\n"),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn real_config(whip_url: String, first_connection: Duration) -> PipelineConfig {
+        PipelineConfig {
+            ffmpeg: ffmpeg_bin(),
+            whip_url,
+            bearer: None,
+            params: FeedParams::recommended(),
+            first_connection,
+        }
+    }
+
+    /// Com um FFmpeg de verdade: um cancelamento durante a partida volta em até 1 s e a partida
+    /// desmonta tudo sozinha.
+    #[tokio::test]
+    async fn a_cancelled_start_frees_everything() {
+        if !ffmpeg_runs() {
+            eprintln!("sem FFmpeg: teste pulado");
+            return;
+        }
+        let _tap = crate::live::TAP_TEST_LOCK.lock().await;
+        crate::live::tap().reset_session();
+        let baseline = ffmpeg_children();
+        let server = slow_whip_server().await;
+        let cancel = Cancel::default();
+        let trigger = cancel.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            trigger.cancel();
+            Instant::now()
+        });
+        let config = real_config(format!("{}/whip", server.uri()), Duration::from_secs(60));
+        let result = Pipeline::start(config, cancel).await.err();
+        let returned = Instant::now();
+        let cancelled_at = canceller.await.unwrap();
+        assert_eq!(result, Some(PipelineError::Cancelled));
+        assert!(
+            returned.saturating_duration_since(cancelled_at) <= Duration::from_secs(1),
+            "o cancelamento demorou {:?}",
+            returned.saturating_duration_since(cancelled_at)
+        );
+        assert!(
+            no_new_ffmpeg_child(&baseline, Duration::from_secs(3)).await,
+            "sobrou um FFmpeg filho"
+        );
+        assert_eq!(hook_owner(), None, "o gancho de som ficou instalado");
+        assert!(
+            the_tap_is_free(Duration::from_secs(3)).await,
+            "a torneira ficou presa"
+        );
+    }
+
+    /// O mesmo, com o cancelamento no meio do POST do WHIP (o servidor já recebeu a oferta).
+    #[tokio::test]
+    async fn a_start_cancelled_during_the_post_frees_everything() {
+        if !ffmpeg_runs() {
+            eprintln!("sem FFmpeg: teste pulado");
+            return;
+        }
+        let _tap = crate::live::TAP_TEST_LOCK.lock().await;
+        crate::live::tap().reset_session();
+        let baseline = ffmpeg_children();
+        let server = Arc::new(slow_whip_server().await);
+        let cancel = Cancel::default();
+        let trigger = cancel.clone();
+        let watched = Arc::clone(&server);
+        let canceller = tokio::spawn(async move {
+            requests_within(&watched, Duration::from_secs(30), 1).await;
+            trigger.cancel();
+            Instant::now()
+        });
+        let config = real_config(format!("{}/whip", server.uri()), Duration::from_secs(60));
+        let result = Pipeline::start(config, cancel).await.err();
+        let returned = Instant::now();
+        let cancelled_at = canceller.await.unwrap();
+        assert_eq!(result, Some(PipelineError::Cancelled));
+        assert!(
+            returned.saturating_duration_since(cancelled_at) <= Duration::from_secs(1),
+            "o cancelamento demorou {:?}",
+            returned.saturating_duration_since(cancelled_at)
+        );
+        assert!(
+            no_new_ffmpeg_child(&baseline, Duration::from_secs(3)).await,
+            "sobrou um FFmpeg filho"
+        );
+        assert_eq!(hook_owner(), None, "o gancho de som ficou instalado");
+        assert!(
+            the_tap_is_free(Duration::from_secs(3)).await,
+            "a torneira ficou presa"
+        );
+    }
+
+    /// A resposta guardada do servidor de teste local, para a oferta dada: os `mid` da oferta e
+    /// o candidato num endereço onde ninguém escuta.
+    fn stored_answer_for(offer: &str, dead_port: u16) -> String {
+        const STORED: &str = include_str!(
+            "../../../../../crates/live-publish/src/testdata/mediamtx-1.21.4-answer.sdp"
+        );
+        let mids = |sdp: &str| -> Vec<String> {
+            sdp.lines()
+                .filter_map(|l| l.trim_end().strip_prefix("a=mid:"))
+                .map(str::to_owned)
+                .collect()
+        };
+        let wanted = mids(offer);
+        let mut next = wanted.iter();
+        let mut out = String::new();
+        for line in STORED.lines().map(str::trim_end) {
+            if line.starts_with("a=group:BUNDLE") {
+                out.push_str("a=group:BUNDLE ");
+                out.push_str(&wanted.join(" "));
+            } else if line.starts_with("a=mid:") {
+                out.push_str("a=mid:");
+                out.push_str(next.next().map_or("", String::as_str));
+            } else if line.starts_with("a=candidate:") {
+                out.push_str(&line.replace(" 8189 ", &format!(" {dead_port} ")));
+            } else {
+                out.push_str(line);
+            }
+            out.push_str("\r\n");
+        }
+        out
+    }
+
+    /// Com um FFmpeg de verdade e um servidor que aceita a oferta mas nunca deixa a mídia
+    /// chegar: a transmissão acaba sozinha no prazo da primeira conexão.
+    #[tokio::test]
+    async fn a_pipeline_that_never_connects_ends_by_itself() {
+        if !ffmpeg_runs() {
+            eprintln!("sem FFmpeg: teste pulado");
+            return;
+        }
+        let _tap = crate::live::TAP_TEST_LOCK.lock().await;
+        crate::live::tap().reset_session();
+        let baseline = ffmpeg_children();
+        // Uma porta UDP que acabou de ser solta: ninguém escuta nela.
+        let dead_port = {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().port()
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/whip"))
+            .respond_with(move |request: &wiremock::Request| {
+                let offer = String::from_utf8_lossy(&request.body).into_owned();
+                ResponseTemplate::new(201)
+                    .insert_header("Location", "/whip/recurso")
+                    .set_body_string(stored_answer_for(&offer, dead_port))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/whip/recurso"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = real_config(format!("{}/whip", server.uri()), Duration::from_secs(1));
+        let pipeline = Pipeline::start(config, Cancel::default())
+            .await
+            .unwrap_or_else(|e| panic!("a partida falhou: {e}"));
+        // A busca de filhos enxerga o FFmpeg desta transmissão: sem isso, o "nenhum sobrou"
+        // abaixo valeria por nada.
+        assert!(
+            ffmpeg_children().iter().any(|pid| !baseline.contains(pid)),
+            "a busca não achou o FFmpeg filho"
+        );
+        let mut ended = None;
+        let arrived = wait_for(Duration::from_secs(3), || {
+            while let Some(event) = pipeline.try_event() {
+                match event {
+                    PipelineEvent::Ended(end) => {
+                        ended = Some(end);
+                        return true;
+                    }
+                    PipelineEvent::Connected => panic!("conectou a um endereço morto"),
+                    _ => {}
+                }
+            }
+            false
+        })
+        .await;
+        assert!(arrived, "a transmissão não acabou sozinha");
+        assert_eq!(ended, Some(PipelineEnd::NeverConnected));
+        // O FFmpeg foi parado pela própria thread, antes de qualquer `stop`.
+        assert!(
+            no_new_ffmpeg_child(&baseline, Duration::from_secs(3)).await,
+            "sobrou um FFmpeg filho"
+        );
+        // O `stop` depois do fim ainda apaga o recurso (`expect(1)` acima).
+        pipeline.stop().await;
     }
 
     #[test]

@@ -6,9 +6,8 @@
 //! Um vigia olha a sessão a cada meio segundo. Quando o jogo está há 2 s fora de `Idle` (tempo
 //! para quadros de verdade terem passado pela torneira) e a torneira não marca a sessão como de
 //! placa de vídeo, ele começa a transmissão; depois de uma falha ou de um fim, só tenta de novo
-//! no jogo seguinte. As duas esperas da conexão, que a `Pipeline` deixa para quem chama, são dele: sem
-//! o primeiro `Connected` em 15 s, ou sem um novo `Connected` 10 s depois de um `Disconnected`,
-//! ele encerra a transmissão. O endereço pode levar a credencial de publicação: nunca vai para
+//! no jogo seguinte. A espera do primeiro `Connected` (15 s) é da `Pipeline`; a de um novo
+//! `Connected` 10 s depois de um `Disconnected` é dele, que então encerra a transmissão. O endereço pode levar a credencial de publicação: nunca vai para
 //! o log.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +19,7 @@ use live_publish::PublishStats;
 use log::{debug, info, warn};
 use tauri::Manager;
 
-use super::pipeline::{Pipeline, PipelineConfig, PipelineEvent};
+use super::pipeline::{Cancel, Pipeline, PipelineConfig, PipelineEvent};
 use crate::commands::AppState;
 
 /// A variável com o recurso WHIP do gatilho.
@@ -30,8 +29,6 @@ pub const DEV_WHIP_URL_ENV: &str = "REEMU_LIVE_DEV_WHIP_URL";
 const TICK: Duration = Duration::from_millis(500);
 /// Quanto tempo o jogo fica fora de `Idle` antes de a transmissão começar.
 const SETTLE: Duration = Duration::from_secs(2);
-/// Quanto a transmissão espera o primeiro `Connected` depois de começar.
-const FIRST_CONNECTION_WAIT: Duration = Duration::from_secs(15);
 /// Quanto a transmissão espera um novo `Connected` depois de um `Disconnected`.
 const RECONNECTION_WAIT: Duration = Duration::from_secs(10);
 
@@ -67,7 +64,7 @@ pub(crate) async fn stop_if_running() {
     GAME.fetch_add(1, Ordering::SeqCst);
     if let Some(live) = running.take() {
         info!(target: "live", "transmissão de desenvolvimento encerrada: o jogo foi descarregado");
-        live.pipeline.stop().await;
+        live.pipeline.stop_detached().await;
     }
 }
 
@@ -131,11 +128,6 @@ async fn report_events() -> bool {
     if !finished {
         if let LinkStep::Stop(deadline) = live.link.check(now) {
             match deadline {
-                Deadline::FirstConnection => warn!(
-                    target: "live",
-                    "transmissão de desenvolvimento encerrada: sem conexão {} s depois de começar",
-                    FIRST_CONNECTION_WAIT.as_secs()
-                ),
                 Deadline::Reconnection => warn!(
                     target: "live",
                     "transmissão de desenvolvimento encerrada: a conexão não voltou em {} s",
@@ -174,8 +166,9 @@ async fn start(app: &tauri::AppHandle, url: &str, game: u64) {
         whip_url: url.to_owned(),
         bearer: None,
         params: FeedParams::recommended(),
+        first_connection: Duration::from_secs(15),
     };
-    match Pipeline::start(config).await {
+    match Pipeline::start(config, Cancel::default()).await {
         Ok(pipeline) => {
             let mut running = RUNNING.lock().await;
             if GAME.load(Ordering::SeqCst) == game {
@@ -185,7 +178,7 @@ async fn start(app: &tauri::AppHandle, url: &str, game: u64) {
                 );
                 *running = Some(Live {
                     pipeline,
-                    link: Link::started(Instant::now()),
+                    link: Link::default(),
                 });
             } else {
                 // O jogo foi descarregado durante a partida: esta transmissão já não é dele.
@@ -277,7 +270,8 @@ struct Live {
     link: Link,
 }
 
-/// As duas esperas da conexão, que a `Pipeline` deixa para quem chama.
+/// A espera da volta da conexão, que a `Pipeline` deixa para quem chama.
+#[derive(Default)]
 struct Link {
     /// A espera em curso e desde quando.
     waiting: Option<(Deadline, Instant)>,
@@ -288,8 +282,6 @@ struct Link {
 /// Qual espera venceu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Deadline {
-    /// Nenhum `Connected` desde o começo.
-    FirstConnection,
     /// Nenhum `Connected` depois de um `Disconnected`.
     Reconnection,
 }
@@ -297,7 +289,6 @@ enum Deadline {
 impl Deadline {
     fn limit(self) -> Duration {
         match self {
-            Deadline::FirstConnection => FIRST_CONNECTION_WAIT,
             Deadline::Reconnection => RECONNECTION_WAIT,
         }
     }
@@ -311,14 +302,6 @@ enum LinkStep {
 }
 
 impl Link {
-    /// A transmissão acabou de começar: espera o primeiro `Connected`.
-    fn started(now: Instant) -> Link {
-        Link {
-            waiting: Some((Deadline::FirstConnection, now)),
-            connected_once: false,
-        }
-    }
-
     /// Chegou um `Connected`. `true` se foi o primeiro.
     fn connected(&mut self) -> bool {
         self.waiting = None;
@@ -412,29 +395,18 @@ mod tests {
     }
 
     #[test]
-    fn no_connection_in_time_stops_the_broadcast() {
+    fn a_broadcast_that_has_not_connected_yet_has_no_deadline_here() {
         let t0 = Instant::now();
-        let link = Link::started(t0);
-        assert_eq!(link.check(ms(t0, 14_900)), LinkStep::Keep);
-        assert_eq!(
-            link.check(ms(t0, 15_000)),
-            LinkStep::Stop(Deadline::FirstConnection)
-        );
-    }
-
-    #[test]
-    fn a_connection_in_time_keeps_the_broadcast() {
-        let t0 = Instant::now();
-        let mut link = Link::started(t0);
-        assert_eq!(link.check(ms(t0, 2_000)), LinkStep::Keep);
-        assert!(link.connected(), "o primeiro `Connected` é o que põe no ar");
+        let mut link = Link::default();
         assert_eq!(link.check(ms(t0, 60_000)), LinkStep::Keep);
+        assert!(link.connected(), "o primeiro `Connected` é o que põe no ar");
+        assert_eq!(link.check(ms(t0, 120_000)), LinkStep::Keep);
     }
 
     #[test]
     fn a_disconnection_that_does_not_come_back_stops_the_broadcast() {
         let t0 = Instant::now();
-        let mut link = Link::started(t0);
+        let mut link = Link::default();
         link.connected();
         let t1 = ms(t0, 30_000);
         link.disconnected(t1);
@@ -448,7 +420,7 @@ mod tests {
     #[test]
     fn a_disconnection_that_comes_back_keeps_the_broadcast() {
         let t0 = Instant::now();
-        let mut link = Link::started(t0);
+        let mut link = Link::default();
         link.connected();
         let t1 = ms(t0, 30_000);
         link.disconnected(t1);
