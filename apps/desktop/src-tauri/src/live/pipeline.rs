@@ -6,6 +6,9 @@
 //! uma thread própria é dona do alimentador, do publicador e das portas locais de RTP: lê os
 //! eventos dos dois e os repassa como eventos da transmissão.
 //!
+//! Com a transmissão no ar, o publicador pode ser trocado por outro (outro servidor, outra
+//! credencial) sem reiniciar o FFmpeg nem trocar as portas: `Pipeline::swap_publisher`.
+//!
 //! A `Pipeline` tem os próprios prazos: a resolução do nome, o POST do WHIP e a primeira conexão
 //! acabam sozinhos, uma partida em andamento pode ser cancelada (`Cancel`) e o recurso do
 //! servidor é apagado em qualquer saída, inclusive quando a `Pipeline` é solta sem `stop`.
@@ -42,8 +45,9 @@ const OWNER_TICK: Duration = Duration::from_millis(50);
 /// leva o último número do alimentador; medido a cada segundo, esse número nunca está velho.
 const FEED_STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// Quanto a resolução do nome do servidor pode levar. O resolvedor do sistema não tem prazo
-/// próprio e roda numa tarefa bloqueante que não se interrompe; passado o prazo, a partida
-/// segue sem ele.
+/// próprio e roda numa tarefa bloqueante que não se interrompe; passado o prazo, a espera por
+/// ele é abandonada e a resolução falha com `NoAddress` (a chamada bloqueante segue até voltar
+/// sozinha).
 const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
 /// Quanto `swap_publisher` espera a thread da transmissão aceitar e concluir a troca. Ela só
 /// precisa de uma volta do relógio, de iniciar o publicador novo e de parar o antigo (que
@@ -137,7 +141,8 @@ pub enum PipelineEvent {
     Ended(PipelineEnd),
 }
 
-/// Falhas ao iniciar a transmissão. Nenhuma leva a URL, a credencial ou o SDP.
+/// Falhas ao iniciar a transmissão ou ao trocar o publicador (`swap_publisher`). Nenhuma leva a
+/// URL, a credencial ou o SDP.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)] // sem `Copy`: `PublishError` não é
 pub enum PipelineError {
     #[error("endereço do servidor de mídia inválido")]
@@ -157,10 +162,12 @@ pub enum PipelineError {
     Ended,
 }
 
-/// Alimentador + publicador + troca WHIP. Não conhece o Alvanista: recebe a URL e a credencial prontas.
+/// Alimentador + publicador + troca WHIP. Não conhece o Alvanista: recebe a URL e a credencial
+/// prontas.
 ///
-/// - Depois de um `Disconnected`. Um novo `Connected` pode vir; se não vier, quem chama para a
-///   transmissão, e uma nova tentativa é outra `Pipeline`.
+/// Uma espera é de quem chama: a que vem depois de um `Disconnected`. Um novo `Connected` pode
+/// vir; se não vier, quem chama para a transmissão, e uma nova tentativa é outra `Pipeline` ou
+/// uma troca de publicador (`swap_publisher`).
 ///
 /// Não deriva `Debug`: guarda o recurso WHIP e a credencial. Soltar sem `stop` encerra tudo do
 /// mesmo jeito, apaga o recurso numa tarefa do runtime e espera o publicador e o alimentador
@@ -196,6 +203,10 @@ impl Pipeline {
     /// largados na hora, e a subida do FFmpeg (que roda numa tarefa bloqueante e não se
     /// interrompe) deixa de ser esperada na hora e se desmonta sozinha quando acabar. Um
     /// cancelamento volta `Cancelled`.
+    ///
+    /// O futuro de `start` não deve ser largado: quem quer desistir cancela pelo `Cancel`.
+    /// Largado durante a subida, o par (entrada RTP, alimentador) é solto numa thread do
+    /// runtime, as portas antes do FFmpeg.
     pub async fn start(config: PipelineConfig, cancel: Cancel) -> Result<Pipeline, PipelineError> {
         let PipelineConfig {
             ffmpeg,
@@ -1446,9 +1457,9 @@ mod tests {
         );
     }
 
-    // depois de um Connected da geração 1 e de a troca para a geração 2 ser aceita: sem Connected da
-    // geração 2 até first_connection depois da troca -> Some(PipelineEnd::NeverConnected); com um
-    // Connected da geração 2 antes disso -> None para sempre
+    /// Com a primeira geração já conectada, uma troca aceita recomeça o prazo do primeiro
+    /// `Connected`: sem `Connected` da geração nova, ele vence `first_connection` depois da
+    /// troca; com um antes disso, nunca mais vence.
     #[test]
     fn a_swap_restarts_the_first_connection_deadline() {
         let t0 = Instant::now();

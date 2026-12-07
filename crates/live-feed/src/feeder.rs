@@ -144,6 +144,10 @@ pub struct Feeder {
 impl Feeder {
     /// Confere os codecs, sobe o FFmpeg e começa a alimentá-lo. Só retorna depois que o
     /// FFmpeg abriu as duas entradas.
+    ///
+    /// A primeira partida confere os codecs (prazo de 5 s, mais 1 s de folga) antes da subida
+    /// do codificador (prazo de 10 s): cerca de 16 s no pior caso. A conferência fica guardada
+    /// depois do primeiro sucesso.
     pub fn start(config: FeederConfig, tap: &FrameTap) -> Result<Feeder, FeedError> {
         // Um jogo de placa de vídeo não é transmitido: nem chega a subir um FFmpeg.
         if tap.gpu_session() {

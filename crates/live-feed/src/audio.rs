@@ -12,6 +12,16 @@
 //! 0,4% lenta repousa perto de 36 ms, onde um quadro atrasado já corta o som); a
 //! integral acumula o desvio e devolve o nível aos 60 ms com qualquer desvio dentro
 //! do limite de correção.
+//!
+//! Esse ajuste fino vai até 1%. Uma fonte que entrega uma taxa longe da declarada (um
+//! core que declara 50 quadros por segundo e roda a 60 entrega 20% a mais) é seguida
+//! pela taxa medida: o som conta o que o jogo entregou em janelas de 2 s (100 blocos), e
+//! depois de três janelas seguidas, do mesmo lado, a mais de 1,5% da taxa nominal, a
+//! nominal passa a ser a média delas. Uma média a mais de 25% da taxa declarada é avanço
+//! rápido ou câmera lenta: não é adotada e zera a sequência. Uma janela em que o jogo
+//! parou de entregar também não vale (ver `measure_rate`). A conversão e o nível do anel
+//! contam o som na taxa nominal, que começa na declarada e volta a ela quando a
+//! declarada muda.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -278,7 +288,9 @@ impl AudioPacer {
     /// com a nominal. Só uma fonte que foge da nominal por janelas seguidas, do mesmo lado,
     /// e dentro do limite da declarada move a nominal: um escritor que se atrasa e recupera
     /// faz uma janela ler a mais e a seguinte a menos, e isso não move nada. Sem relógio: a
-    /// janela são blocos pedidos, e o relógio de quem pede é a agenda.
+    /// janela são blocos pedidos, e o relógio de quem pede é a agenda. Uma janela em que a
+    /// contagem entregue ficou parada `RATE_STALL_CHUNKS` blocos seguidos (pausa, estado
+    /// carregado, escritor atrasado) não vale: não conta como medida e zera a sequência.
     fn measure_rate(&mut self) {
         let (rate, delivered) = {
             let ring = lock(&self.ring);

@@ -73,8 +73,8 @@ type Sink = Arc<Mutex<Option<SyncSender<Msg>>>>;
 /// Um remetente só por porta em cada sessão: a sessão trava cada trilha na origem (o SSRC) do
 /// primeiro pacote que envia, e descarta e conta em `dropped` os de outra origem. Um codificador
 /// novo exige um `RtpIntake` novo: a contagem do tempo de mídia e a origem do tempo de mídia são
-/// deste par de portas. Trocar de sessão com o mesmo codificador continua valendo. Pacotes de mais de
-/// 1500 bytes nunca são repassados: são descartados e contados.
+/// deste par de portas. Trocar de sessão com o mesmo codificador continua valendo. Pacotes de
+/// mais de 1500 bytes nunca são repassados: são descartados e contados.
 pub struct RtpIntake {
     video_port: u16,
     audio_port: u16,
