@@ -2,6 +2,7 @@
 //! quadros `netplay_*` do Alvanista e orquestra o emulador filho. Esqueleto;
 //! as próximas tarefas preenchem o estado e o tratamento dos quadros.
 
+pub mod alvanista;
 pub mod dto;
 pub mod flow;
 

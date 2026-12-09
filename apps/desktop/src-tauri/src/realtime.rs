@@ -779,6 +779,7 @@ pub(crate) fn map_non_success(status: u16, body: &serde_json::Value) -> String {
         (410, "expired") => "expired".into(),
         (503, "netplay_unavailable") => "netplay_unavailable".into(),
         (403, _) => "forbidden".into(),
+        (404, "netplay_not_found") => "netplay_not_found".into(),
         (404, _) => "not_found".into(),
         (429, _) => "rate_limited".into(),
         _ if !code.is_empty() => code.to_owned(),
