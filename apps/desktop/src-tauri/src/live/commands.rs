@@ -187,7 +187,11 @@ pub(crate) fn dto_from(view: &View) -> LiveStateDto {
         started_at: view.started_at.map(rfc3339),
         ends_at: view.ends_at.map(rfc3339),
         viewers: view.viewers,
-        can_open_page: view.watch_url.is_some(),
+        // O mesmo critério de `live_open_page`: o botão só aparece para o que ele abriria.
+        can_open_page: view
+            .watch_url
+            .as_deref()
+            .is_some_and(alvanista::is_site_url),
     }
 }
 
@@ -206,12 +210,9 @@ fn unavailable() -> LiveStateDto {
 }
 
 /// Esta fase segura o trabalho de fundo (o app não pode estacionar os laços de vídeo e rede)?
-/// São as quatro em que há uma transmissão aberta ou sendo retomada.
+/// São as fases no ar: há uma transmissão aberta ou sendo retomada.
 pub(crate) fn holds_background_workload(phase: &Phase) -> bool {
-    match phase {
-        Phase::Starting | Phase::AwaitingVideo | Phase::Live | Phase::Reconnecting => true,
-        Phase::Unavailable | Phase::Blocked(_) | Phase::Ready | Phase::Ended(_) => false,
-    }
+    phase.on_air()
 }
 
 enum Request {
@@ -500,6 +501,22 @@ mod tests {
             );
         }
         assert!(!dto_from(&view(Phase::Live)).can_open_page);
+    }
+
+    #[test]
+    fn the_page_is_offered_only_when_the_command_would_open_it() {
+        let offered = |url: Option<&str>| {
+            let mut on_air = view(Phase::Live);
+            on_air.watch_url = url.map(str::to_owned);
+            dto_from(&on_air).can_open_page
+        };
+        assert!(offered(Some(
+            "https://www.alvanista.com/live/22222222-2222-2222-2222-222222222222"
+        )));
+        assert!(!offered(Some(
+            "https://evil.example/live/22222222-2222-2222-2222-222222222222"
+        )));
+        assert!(!offered(None));
     }
 
     #[test]

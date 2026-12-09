@@ -626,6 +626,8 @@ impl Client {
         }
         let parsed = resp.json::<serde_json::Value>().await.ok();
         let code = parsed.as_ref().and_then(partner_error_code);
+        // A exceção que guarda o corpo é por código de erro, não por rota: um código destes
+        // que o servidor passe a dar noutra rota também guarda o corpo lá.
         if (status == StatusCode::SERVICE_UNAVAILABLE
             && matches!(
                 code,

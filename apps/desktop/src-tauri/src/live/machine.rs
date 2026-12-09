@@ -120,6 +120,17 @@ pub(crate) enum Phase {
     Ended(EndCause),
 }
 
+impl Phase {
+    /// Há uma tentativa de transmitir: uma transmissão aberta ou sendo aberta ou retomada. O
+    /// `match` não tem caso coringa, para que uma fase nova tenha de ser classificada aqui.
+    pub(crate) fn on_air(&self) -> bool {
+        match self {
+            Phase::Starting | Phase::AwaitingVideo | Phase::Live | Phase::Reconnecting => true,
+            Phase::Unavailable | Phase::Blocked(_) | Phase::Ready | Phase::Ended(_) => false,
+        }
+    }
+}
+
 /// O que o condutor sabe sem perguntar ao servidor de transmissão.
 #[derive(Debug, Clone)]
 pub(crate) struct Facts {
@@ -208,7 +219,9 @@ pub(crate) enum Effect {
     PollCurrent,
     /// Encerrar a transmissão no servidor (`live/end`).
     CallEnd,
-    /// O estado visível mudou: emitir o evento com `Machine::view`.
+    /// O estado visível mudou: emitir o evento com `Machine::view`. A resposta da partida em
+    /// `Starting` muda a vista (endereço da página, limites) sem `Changed`: a interface a recebe
+    /// no `Changed` seguinte.
     Changed,
 }
 

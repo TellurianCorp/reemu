@@ -63,8 +63,8 @@ use tokio::time::MissedTickBehavior;
 use super::api::{self, Ingest, Refusal};
 use super::dev::stats_line;
 use super::machine::{
-    Effect, Facts, Input, Machine, MediaProblem, Now, Phase, SessionProblem, View,
-    FIRST_CONNECTION, RENEW_BEFORE,
+    Effect, Facts, Input, Machine, MediaProblem, Now, SessionProblem, View, FIRST_CONNECTION,
+    RENEW_BEFORE,
 };
 use super::pipeline::{Cancel, Pipeline, PipelineConfig, PipelineError, PipelineEvent};
 use crate::alvanista::config::{SCOPE_GAMELOG, SCOPE_LIVE};
@@ -642,10 +642,10 @@ impl Conductor {
     /// Uma entrada na máquina e os efeitos dela, na ordem. `CallEnd` e `StopMedia`, que vêm por
     /// último, correm aqui mesmo, esperados (`finish`).
     async fn apply(&mut self, input: Input, end_budget: Duration) {
-        let was_on_air = on_air(self.machine.phase());
+        let was_on_air = self.machine.phase().on_air();
         let effects = self.machine.handle(self.shared.now(), input);
         *lock(&self.shared.view) = self.machine.view();
-        let is_on_air = on_air(self.machine.phase());
+        let is_on_air = self.machine.phase().on_air();
         if was_on_air && !is_on_air {
             self.end_attempt();
         }
@@ -942,14 +942,6 @@ fn note(input: &Input, now: DateTime<Utc>) {
     }
 }
 
-/// As fases em que há uma tentativa de transmitir.
-fn on_air(phase: &Phase) -> bool {
-    matches!(
-        phase,
-        Phase::Starting | Phase::AwaitingVideo | Phase::Live | Phase::Reconnecting
-    )
-}
-
 /// O que uma falha da `Pipeline` quer dizer para a sessão.
 pub(crate) fn media_problem_from(e: &PipelineError) -> MediaProblem {
     match e {
@@ -1172,7 +1164,9 @@ mod tests {
     use crate::alvanista::store::test_support::{tokens, MemSecrets};
     use crate::alvanista::store::Store;
     use crate::live::api::{EndReason, Secret};
-    use crate::live::machine::{Block, EndCause, CURRENT_EVERY, CURRENT_FIRST, START_DEADLINE};
+    use crate::live::machine::{
+        Block, EndCause, Phase, CURRENT_EVERY, CURRENT_FIRST, START_DEADLINE,
+    };
     use crate::live::pipeline::PipelineEnd;
     use crate::live::whip::WhipError;
     use chrono::DateTime;

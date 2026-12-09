@@ -69,9 +69,7 @@ struct CancelShared {
 }
 
 impl Cancel {
-    /// Pede o cancelamento. Vale para sempre e acorda quem espera em `cancelled`. Ainda sem
-    /// chamador fora dos testes: o gatilho de desenvolvimento não cancela partidas.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Pede o cancelamento. Vale para sempre e acorda quem espera em `cancelled`.
     pub fn cancel(&self) {
         self.shared.flag.store(true, Ordering::SeqCst);
         self.shared.wake.notify_waiters();

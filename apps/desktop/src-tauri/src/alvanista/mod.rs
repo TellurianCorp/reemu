@@ -2273,10 +2273,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/partner/v1/live/start"))
-            .respond_with(ResponseTemplate::new(503).set_body_raw(
-                r#"{"error":{"code":"session_unavailable"}}"#,
-                "application/json",
-            ))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .set_body_raw(r#"{"error":"temporarily_unavailable"}"#, "application/json"),
+            )
             .mount(&server)
             .await;
         let alva = alva_connected_to(&server).await;
