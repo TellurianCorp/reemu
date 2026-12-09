@@ -10,6 +10,7 @@ import type { InputFocus } from '../stores/useFocusStore'
 import type { CatalogCore } from './bindings/CatalogCore'
 import type { CatalogSearchGame } from './bindings/CatalogSearchGame'
 import type { CatalogStatus } from './bindings/CatalogStatus'
+import type { LiveState } from './bindings/LiveState'
 import type { AspectInfo } from './bindings/AspectInfo'
 import type { AspectSettings } from './bindings/AspectSettings'
 import type { AudioConfig } from './bindings/AudioConfig'
@@ -1902,6 +1903,27 @@ export async function onGamelogUpdated(
   if (!inTauri) return () => {}
   const { listen } = await import('@tauri-apps/api/event')
   return listen<{ gameId: string | null }>('gamelog-updated', (e) => cb(e.payload))
+}
+
+// --- Transmissao ao vivo pelo Alvanista (`live`) ---------------------------
+
+export type { LiveState }
+export type { LiveBlock } from './bindings/LiveBlock'
+export type { LiveEnd } from './bindings/LiveEnd'
+export type { LivePhase } from './bindings/LivePhase'
+
+/** O estado da transmissão. `refresh` manda o Rust reler os fatos no servidor. */
+export const liveState = (refresh?: boolean) =>
+  invoke<LiveState>('live_state', { refresh: refresh ?? null })
+export const liveStart = () => invoke<void>('live_start')
+export const liveEnd = () => invoke<void>('live_end')
+/** Abre a página pública da live no navegador; o endereço fica no Rust. */
+export const liveOpenPage = () => invoke<void>('live_open_page')
+
+export async function onLiveStateChanged(cb: (s: LiveState) => void): Promise<() => void> {
+  if (!inTauri) return () => {}
+  const { listen } = await import('@tauri-apps/api/event')
+  return listen<LiveState>('live-state-changed', (e) => cb(e.payload))
 }
 
 // --- Radar de Criadores & Podcast Player (Alvanista Partner `roster`) ----

@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   gamelogUploadLocalScreenshots: vi.fn(),
   listSystemHotkeys: vi.fn(),
   getRomMetadata: vi.fn(),
+  liveState: vi.fn(),
 }))
 
 vi.mock('../lib/tauri', async (importOriginal) => {
@@ -48,6 +49,8 @@ vi.mock('../lib/tauri', async (importOriginal) => {
     gamelogUploadLocalScreenshots: mocks.gamelogUploadLocalScreenshots,
     listSystemHotkeys: mocks.listSystemHotkeys,
     getRomMetadata: mocks.getRomMetadata,
+    liveState: mocks.liveState,
+    onLiveStateChanged: () => Promise.resolve(() => {}),
     onGamelogStateChanged: () => Promise.resolve(() => {}),
     onGamelogUpdated: () => Promise.resolve(() => {}),
   }
@@ -104,6 +107,19 @@ describe('GameLogPanel', () => {
         autoAttachCaptures: true,
         visibility: 'friends',
       },
+    })
+    mocks.liveState.mockResolvedValue({
+      phase: 'ready',
+      block: null,
+      end: null,
+      unlimited: true,
+      maxSeconds: null,
+      dailySecondsLeft: null,
+      resetsAt: null,
+      startedAt: null,
+      endsAt: null,
+      viewers: 0,
+      canOpenPage: false,
     })
     mocks.listSystemHotkeys.mockResolvedValue([
       { action: 'capture_screenshot', trigger: [{ Keyboard: { scancode: 0xd90c87bc } }] },
@@ -178,6 +194,26 @@ describe('GameLogPanel', () => {
 
     expect(mocks.gamelogCaptureScreenshot).toHaveBeenCalledTimes(1)
     await view.unmount()
+  })
+
+  it('mounts the live card only in game', async () => {
+    const inGame = await renderPanel({
+      romId: 'rom-1',
+      gameUuid: '11111111-2222-3333-4444-555555555555',
+      inGame: true,
+    })
+    expect(inGame.host.querySelector('[data-testid="live-broadcast-card"]')).toBeTruthy()
+    await inGame.unmount()
+
+    mocks.liveState.mockClear()
+    const outside = await renderPanel({
+      romId: 'rom-1',
+      gameUuid: '11111111-2222-3333-4444-555555555555',
+      inGame: false,
+    })
+    expect(outside.host.querySelector('[data-testid="live-broadcast-card"]')).toBeNull()
+    expect(mocks.liveState).not.toHaveBeenCalled()
+    await outside.unmount()
   })
 
   it('mostra o uso da cota do Meu Log sem contar itens que o servidor nao informa', async () => {
