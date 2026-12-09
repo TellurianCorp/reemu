@@ -11,8 +11,6 @@
 //! do filho, do servidor ou do timer. Quadros de outra sessão e eventos do
 //! filho fora de uma partida deste módulo (a do modo dev, por exemplo) não
 //! mudam nada.
-// Sem chamador até a tarefa 5, que liga o módulo ao app e remove este allow.
-#![allow(dead_code)]
 
 use emu_session::{NetplayEvent, PathKind, RelayCredentials};
 use netplay::{EndReason, Stats};

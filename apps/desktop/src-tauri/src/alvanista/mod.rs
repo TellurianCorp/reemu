@@ -158,6 +158,10 @@ impl Alvanista {
         self.client.store()
     }
 
+    pub(crate) fn client(&self) -> Client {
+        self.client.clone()
+    }
+
     pub(crate) fn repo(&self) -> db::AlvanistaRepo {
         db::AlvanistaRepo::new(self.store().db().clone())
     }

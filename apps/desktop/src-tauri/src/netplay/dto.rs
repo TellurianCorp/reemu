@@ -3,8 +3,6 @@
 //! recebido (`netplay-invite`), a ficha do core verificado e as configurações
 //! de jogo online. Só dados: quem monta o estado e o convite é `flow.rs`.
 //! Nenhum deles carrega a credencial do relay.
-// Sem chamador até a tarefa 5, que liga o módulo ao app e remove este allow.
-#![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
 

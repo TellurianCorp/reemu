@@ -7,8 +7,6 @@
 //! virar os mesmos códigos amigáveis que a interface já trata. Nenhum corpo de
 //! resposta vai para log, e [`RelayCredentials`] redige usuário e senha em
 //! `Debug`.
-// Sem chamador até a tarefa 5, que liga o módulo ao app e remove este allow.
-#![allow(dead_code)]
 
 use std::future::Future;
 use std::pin::Pin;

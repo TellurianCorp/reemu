@@ -433,6 +433,8 @@ pub struct RaState {
     active_console_id: Mutex<Option<u32>>,
     /// `true` enquanto o jogo aberto iniciou uma sessao de conquistas em modo Hardcore.
     hardcore_active: AtomicBool,
+    /// `true` durante um `rearm_achievements`, para `handle_game_loaded` nao duplicar GAS/Meu Log.
+    rearming: AtomicBool,
     /// Id do jogo RA aberto agora (0 = nenhum).
     active_game_id: AtomicU32,
     /// Ultima config passada a `init_achievements`, para re-armar o RA fora da partida.
@@ -458,6 +460,7 @@ impl Default for RaState {
             active_core_library_name: Mutex::new(None),
             active_console_id: Mutex::new(None),
             hardcore_active: AtomicBool::new(false),
+            rearming: AtomicBool::new(false),
             active_game_id: AtomicU32::new(0),
             session_config: Mutex::new(None),
             live: Mutex::new(None),
@@ -609,9 +612,15 @@ impl RaState {
         self.hardcore_active.store(active, Ordering::Release);
     }
 
+    pub fn set_rearming(&self, active: bool) {
+        self.rearming.store(active, Ordering::Release);
+    }
+
+    pub fn take_rearming(&self) -> bool {
+        self.rearming.swap(false, Ordering::AcqRel)
+    }
+
     /// Id do jogo RA aberto agora; `None` quando nao ha jogo com RA.
-    // Consumido pela orquestracao da partida online (tarefa 5); ate la, sem chamador.
-    #[allow(dead_code)]
     pub fn active_game_id(&self) -> Option<u32> {
         match self.active_game_id.load(Ordering::Acquire) {
             0 => None,
@@ -640,8 +649,6 @@ impl RaState {
     }
 
     /// Copia da ultima config guardada, com o flag `hardcore` trocado.
-    // Consumido pela orquestracao da partida online (tarefa 5); ate la, sem chamador.
-    #[allow(dead_code)]
     pub fn session_config_with_hardcore(&self, hardcore: bool) -> Option<RaSessionConfig> {
         self.session_config
             .lock()
@@ -1138,6 +1145,7 @@ impl LiveGameAchievements {
 
 fn handle_game_loaded(app: &AppHandle, snapshot: RaLoadedSnapshot) {
     let ra_state = app.state::<RaState>();
+    let rearming = ra_state.take_rearming();
     let rom_id = ra_state.active_rom();
     let rom_hash = ra_state.active_rom_hash();
     let badges_dir = app_badges_dir(app);
@@ -1146,8 +1154,10 @@ fn handle_game_loaded(app: &AppHandle, snapshot: RaLoadedSnapshot) {
     }
     if !snapshot.incompatible_version {
         ra_state.set_active_game_id(Some(snapshot.game_id).filter(|id| *id != 0));
-        crate::gas::on_ra_game_loaded(app, rom_id.clone(), snapshot.game_id, snapshot.hardcore);
-        crate::gamelog::on_ra_game_loaded(app, rom_id.clone(), &snapshot);
+        if !rearming {
+            crate::gas::on_ra_game_loaded(app, rom_id.clone(), snapshot.game_id, snapshot.hardcore);
+            crate::gamelog::on_ra_game_loaded(app, rom_id.clone(), &snapshot);
+        }
     }
     let live = LiveGameAchievements {
         rom_id: rom_id.clone(),
@@ -1839,8 +1849,6 @@ pub async fn on_game_launched(
 /// Re-arma o RA do jogo aberto com `hardcore`; devolve o valor anterior de
 /// `is_hardcore_active`. Sem config guardada (jogo sem RA) nao faz nada e
 /// devolve `false`.
-// Consumido pela orquestracao da partida online (tarefa 5); ate la, sem chamador.
-#[allow(dead_code)]
 pub(crate) fn rearm_achievements(app: &AppHandle, hardcore: bool) -> bool {
     let ra_state = app.state::<RaState>();
     let Some(cfg) = ra_state.session_config_with_hardcore(hardcore) else {
@@ -1848,12 +1856,14 @@ pub(crate) fn rearm_achievements(app: &AppHandle, hardcore: bool) -> bool {
     };
     let previous = ra_state.is_hardcore_active();
     ra_state.set_hardcore_active(hardcore);
+    ra_state.set_rearming(true);
     app.state::<AppState>().session.init_achievements(cfg);
     previous
 }
 
 pub fn on_game_unloaded(app: &AppHandle) {
     let ra_state = app.state::<RaState>();
+    ra_state.set_rearming(false);
     ra_state.set_hardcore_active(false);
     ra_state.set_active_game_id(None);
     ra_state.clear_session_config();
