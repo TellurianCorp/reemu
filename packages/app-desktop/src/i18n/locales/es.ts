@@ -2426,6 +2426,10 @@ const es: Messages = {
       startFailed: 'No se pudo empezar la transmisión',
       authEnded: 'Tu conexión con Alvanista terminó',
     },
+    notice: {
+      started: 'Estás en vivo',
+      endingSoon: 'Faltan 30 segundos de transmisión',
+    },
   },
 }
 

@@ -11,6 +11,7 @@ import { ToastLayer } from '../components/ToastLayer'
 import { useAlvanistaRealtimeEvents } from '../hooks/useAlvanistaRealtime'
 import { useFullscreenSync } from '../hooks/useFullscreen'
 import { useGamepadStatus } from '../hooks/useGamepadStatus'
+import { useLiveNotices } from '../hooks/useLiveNotices'
 import { useMenuNav } from '../hooks/useMenuNav'
 import { useRaEvents } from '../hooks/useRetroAchievements'
 import { useUiActivitySync } from '../hooks/useUiActivitySync'
@@ -34,6 +35,8 @@ export function RootLayout() {
   // Notificações e chat do Alvanista: aqui, e não no `AppShell`, porque
   // `/play/` fica fora da casca e "avisos durante o jogo" precisa do ouvinte.
   useAlvanistaRealtimeEvents()
+  // Som e aviso da transmissão ao vivo: também valem dentro do jogo.
+  useLiveNotices()
 
   const { pathname } = useLocation()
 

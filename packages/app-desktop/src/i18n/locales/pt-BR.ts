@@ -2427,6 +2427,10 @@ const ptBR = {
       startFailed: 'Não foi possível começar a transmissão',
       authEnded: 'Sua conexão com o Alvanista acabou',
     },
+    notice: {
+      started: 'Você está ao vivo',
+      endingSoon: 'Faltam 30 segundos de transmissão',
+    },
   },
 }
 

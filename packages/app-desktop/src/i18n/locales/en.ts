@@ -2424,6 +2424,10 @@ const en: Messages = {
       startFailed: 'Could not start the stream',
       authEnded: 'Your connection to Alvanista ended',
     },
+    notice: {
+      started: 'You are live',
+      endingSoon: '30 seconds left in the stream',
+    },
   },
 }
 
