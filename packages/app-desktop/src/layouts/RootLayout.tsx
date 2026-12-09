@@ -8,6 +8,7 @@ import { Splash, SPLASH_EXIT_MS } from '../components/Splash'
 import { FilePicker } from '../components/FilePicker'
 import { PodcastDockPlayer } from '../components/PodcastDockPlayer'
 import { ToastLayer } from '../components/ToastLayer'
+import { NetplayInviteDialog } from '../screens/netplay/NetplayInviteDialog'
 import { useAlvanistaRealtimeEvents } from '../hooks/useAlvanistaRealtime'
 import { useFullscreenSync } from '../hooks/useFullscreen'
 import { useGamepadStatus } from '../hooks/useGamepadStatus'
@@ -78,6 +79,7 @@ export function RootLayout() {
 
       <BindingCapture />
       <PodcastDockPlayer />
+      <NetplayInviteDialog />
       <ToastLayer />
       <OnScreenKeyboard />
       <FilePicker />

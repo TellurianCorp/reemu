@@ -22,6 +22,7 @@ import { useNetplayStore } from "../stores/useNetplayStore";
 import { useToastStore } from "../stores/useToastStore";
 import { NetplayLobby } from "./netplay/NetplayLobby";
 import { LaunchError, LaunchSplash, NoTarget } from "./play/LaunchScreens";
+import { NetplayHud } from "./play/NetplayHud";
 import { PauseMenu } from "./play/PauseMenu";
 import { usePlayStyles } from "./play/styles";
 import { useCanvasVideo } from "./play/useCanvasVideo";
@@ -214,13 +215,21 @@ export function PlayScreen() {
           {pauseBg.bg && <img className={styles.pauseBg} src={pauseBg.bg} alt="" />}
         </div>
       )}
+      {!menuOpen && <NetplayHud />}
       {rewinding && !menuOpen && (
         <div className={styles.rewindBadge} role="status" aria-live="polite">
           <RewindRegular />
           <span>{t("play.rewinding")}</span>
         </div>
       )}
-      <PauseMenu open={menuOpen} romId={romId} onResume={resume} onQuit={quit} />
+      <PauseMenu
+        open={menuOpen}
+        romId={romId}
+        coreId={launch?.coreId}
+        onInviteGamer={() => setLobbyOpen(true)}
+        onResume={resume}
+        onQuit={quit}
+      />
       {launch && (
         <NetplayLobby
           open={lobbyOpen}
