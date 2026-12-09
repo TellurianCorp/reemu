@@ -568,6 +568,190 @@ Infra:
 
 ## Notas de progresso
 
+- **2026-12-07 — Transmissão ao vivo pelo Alvanista: sessão e permissão
+  (PR 3)**. Quarto dos cinco PRs (1, 2, 2b, 3 e 4): a sessão com o Alvanista
+  em volta da mídia dos PRs anteriores. Nada disto é alcançável por um
+  usuário: não há cartão nem tela, e a interface é do PR 4.
+  - O que faz e o que não faz:
+    - A conexão com o Alvanista pede a permissão `live`, e o perfil traz
+      `entitlements.live`. As recusas das rotas de transmissão que têm código
+      próprio chegam a quem chama com o corpo, para o código dizer o motivo.
+    - O cliente das rotas de transmissão (`live/api.rs`): consulta o que o
+      plano permite, abre (o mesmo pedido serve à reconexão e à renovação da
+      credencial), consulta a transmissão em andamento e encerra. Cada recusa
+      do servidor vira um motivo com nome; um par de status e código fora da
+      tabela vira "indisponível".
+    - A máquina de estados (`live/machine.rs`) é pura: não chama rede, não lê
+      relógio e não registra nada; o tempo entra em cada chamada. Ela decide
+      as fases, os bloqueios locais (sem jogo carregado ou sem transmissão no
+      perfil, uma permissão que falta, check-in automático desligado, jogo
+      desenhado pela placa de vídeo, sem FFmpeg, jogo fora do catálogo), que
+      nunca consultam o servidor, os bloqueios que vêm do servidor e as causas
+      de fim. O que alguém mexendo ali precisa saber:
+      - A reconexão e a renovação trocam o publicador nas mesmas portas, com o
+        codificador rodando.
+      - Depois de uma desconexão a reconexão tem 30 s, com uma tentativa nova
+        a cada 3 s; vencida a janela, o `current` decide, e uma transmissão
+        ainda aberta no servidor é encerrada com `live/end`.
+      - Um fechamento do publicador até 10 s depois de uma troca que falhou é
+        consequência da troca e termina como conexão perdida; fora disso é a
+        sessão de mídia que fechou, e a transmissão termina só aqui.
+      - A resposta de abertura que chega depois de o usuário desistir é
+        descartada, sem `live/end`.
+      - A renovação da credencial, só no plano sem limite, sai 5 min antes do
+        fim da validade e nunca antes de 5 min depois de a credencial em uso
+        entrar em uso. Ela só troca por uma credencial que acabe depois da em
+        uso, comparando as duas horas como o servidor as mandou; uma que não
+        rende mais é uma renovação que falhou, e a seguinte sai 30 s depois.
+        Uma troca que dá certo apaga a falha da troca anterior.
+      - Um fim fica até alguém agir: uma releitura dos fatos só o troca por
+        uma parada local e não consulta o plano; só o "tentar de novo"
+        consulta. Uma resposta antiga da consulta ao plano é descartada quando
+        quem deixou a fase foi uma tentativa de transmitir, e só reabre o
+        portão quando ele foi consultado depois dela.
+      - Uma resposta de reconexão ou de renovação com outra transmissão (o
+        servidor já tinha encerrado a desta, e o pedido abriu uma nova) não
+        vira troca: o `live/end` fecha a nova e a transmissão termina, como
+        conexão perdida na reconexão e como fim do servidor na renovação. Uma
+        resposta do `current` com outra transmissão conta como nenhuma.
+    - O condutor (`live/session.rs`): uma tarefa só é dona da máquina, do
+      codificador e da tentativa em curso. Cada tentativa tem uma geração e um
+      cancelamento, e a resposta de uma tentativa antiga nunca chega à nova.
+      Uma chamada de mídia por vez, e o laço continua atendendo comandos
+      enquanto ela roda. Uma partida cancelada é esperada até voltar, nunca
+      largada (um aviso no log aos 3 s). Os fatos (jogo em curso, preferência
+      do check-in, placa de vídeo, FFmpeg) são lidos fora do laço e ordenados
+      por um contador, para que uma leitura antiga não reabra a transmissão
+      depois de o jogo fechar. Cada chamada ao servidor tem teto de 60 s.
+    - Encerrar: o botão chama `live/end` com orçamento de 2 s e para a mídia
+      sem esperar o servidor de mídia apagar a sessão. Descarregar o jogo e
+      instalar uma atualização encerram a transmissão antes da sessão de
+      jogo. A saída do aplicativo dá a `live/end` um orçamento de 1 s, espera
+      o DELETE e tem teto de 2 s para o conjunto.
+    - Os comandos (`live_state`, `live_start`, `live_end`, `live_open_page`),
+      o evento `live-state-changed` e os tipos gerados para a interface. O
+      estado só oferece a página (`can_open_page`) quando o endereço é do
+      site, o mesmo critério do comando que a abre. Sem banco local o serviço
+      não existe: o estado é "indisponível", começar e encerrar não fazem
+      nada e abrir a página falha.
+    - O trabalho de fundo fica seguro enquanto a transmissão está no ar,
+      pedido e solto por uma thread própria: pedir ou soltar redesenha a
+      bandeja na thread principal, que na saída está esperando o condutor.
+    - Conectar e desconectar a conta avisam a transmissão, que relê os fatos.
+    - Os resíduos do endurecimento fechados nesta parte: o DELETE quando um
+      201 vem com resposta recusada; a partida cancelada não espera mais o
+      DELETE; a proteção para recurso antigo e novo com a mesma URL; os
+      testes do protocolo de desistência da troca, da falha ao iniciar o
+      publicador novo e do cancelamento por fase; e a regra da janela de
+      medida do som (uma janela que não vale, sozinha entre janelas contadas,
+      é pulada e mantém a sequência; a segunda seguida zera).
+    - Não faz: cartão, textos, sons e avisos (PR 4); nada alcançável por um
+      usuário; os parâmetros recomendados pelo servidor não são lidos (o
+      codificador usa os do ReEmu).
+  - Como foi validado: testes com respostas simuladas em memória e portas
+    falsas; nada falou com um servidor do Alvanista, nem de teste nem de
+    produção. No aplicativo de verdade só o que o gatilho de desenvolvimento
+    alcança, contra o servidor de teste local, em build de depuração, numa
+    instância isolada sem conta. O instrumento de medida fica fora do
+    repositório.
+    - Jogo de NES, 60 s no ar, troca de publicador aos 25 s, máquina sem
+      outra carga: nas cinco linhas de estatística, quadros repetidos 0,
+      descartados 0, descartes de som 0, silêncio 2880 quadros (só o da
+      partida), pacotes locais descartados 0, faltando 0, envios recusados 0,
+      carimbados pela chegada 0. Os dois publicadores terminaram com 0
+      descartados, 0 faltando, 0 recusados e 0 carimbados pela chegada; o
+      mesmo processo do codificador antes e depois da troca. Descarregar o
+      jogo levou 0,3 s, sem codificador sobrando e com o caminho fora do
+      servidor de teste local um segundo depois; o aplicativo saiu em 0,4 s.
+    - A mesma sessão com outra compilação pesada rodando na máquina mostrou
+      quadros repetidos (até 28), descartados (até 47), descartes de som (3705
+      quadros) e silêncio (8161) nos primeiros 36 s, depois parados. O core
+      rodou a 60,1 quadros por segundo o tempo todo; o que engasgou foi o laço
+      de apresentação da janela (até 30 quadros perdidos num segundo, 170 ms
+      para obter a textura), já antes de a transmissão começar. Com os
+      binários da parte anterior, sob a mesma carga já mais leve, o começo
+      também engasgou (6 repetidos, 13 descartados). É carga da máquina sobre
+      a janela do jogo, não a transmissão (ver os limites).
+    - Jogo europeu de GameCube (o mesmo da entrada do endurecimento), 130 s:
+      os descartes de som chegam a 51 705 na primeira linha de 10 s e ficam
+      nesse valor nas nove seguintes (mais 105 uma vez, quando outra
+      compilação começou na máquina); silêncio parado em 2880; carimbados
+      pela chegada 0 nas treze linhas. Com a regra anterior o número era
+      52 048 e parado: a regra nova da janela não mudou o acerto.
+    - Fechar o aplicativo com a transmissão do gatilho no ar, depois de 30 s:
+      o processo saiu 1,0 s depois do pedido, nenhum codificador ficou, e o
+      caminho saiu do servidor de teste local em 1,2 s. Isto exercita a função
+      de saída e o seu teto com o serviço parado; a saída da sessão (com
+      `live/end` e o DELETE esperado) não rodou.
+    - Sair do aplicativo sem jogo, três vezes, intercalando com os binários da
+      parte anterior: de 0,21 a 0,35 s nas duas.
+    - Nos registros das sessões: nenhuma credencial ICE, fingerprint,
+      candidato, bearer, caminho WHIP, porta ou identificador de caminho.
+    - Testes automáticos: `cargo test -p reemu-desktop live` com 240
+      passando, 0 falhando e 10 ignorados no último commit de código desta
+      parte.
+  - Limites conhecidos:
+    - A transmissão leva o que a janela do jogo apresenta: carga na máquina
+      que engasga a janela aparece como quadros repetidos e descartados e
+      como descartes de som (as medidas acima).
+    - A validade da credencial é medida contra o relógio de parede local. Com
+      o relógio adiantado em quase a validade inteira, a transmissão sem
+      limite troca de publicador a cada 5 min (o piso), e cada troca congela
+      quem assiste; com o relógio atrasado em mais de 5 min, a renovação sai
+      depois do vencimento real. A correção de raiz (medir contra a data da
+      resposta, ou o servidor mandar a duração) não foi feita.
+    - Uma queda que dura mais que a espera do servidor pelo sinal encerra a
+      transmissão: quando o servidor já a encerrou, o pedido de reconexão
+      abriria outra, e o ReEmu fecha essa e termina. Recomeçar pede um toque.
+    - Uma nova tentativa menos de 60 s depois de uma partida abandonada pode
+      receber a mesma transmissão pendente, com o que sobrou da janela, e
+      terminar como nunca iniciada.
+    - Um `live/end` que o ReEmu parou de esperar pode chegar depois de uma
+      abertura mais nova da mesma conta e encerrá-la: a rota não nomeia a
+      transmissão.
+    - Depois de desconectar a conta, uma leitura do plano que estava em curso
+      pode voltar por até 5 min.
+    - A resposta da partida muda a vista (endereço da página, limites) sem
+      evento; a interface a recebe no evento seguinte.
+    - Dois pontos do laço do condutor não têm teto, por decisão: a volta de
+      uma partida cancelada (com aviso no log aos 3 s) e a parada local da
+      mídia.
+    - Um pânico dentro do laço do condutor encerra o serviço em silêncio.
+    - O evento de estado só não espera a thread principal enquanto a
+      característica `tracing` do Tauri estiver desligada; ligada, a saída
+      pela bandeja com a transmissão no ar volta a travar até o teto.
+    - Os parâmetros recomendados pelo servidor não são lidos.
+    - A proteção para recurso antigo e novo com a mesma URL tem um espelho
+      sem tratamento: quando a URL nova é igual à em uso, uma troca
+      abandonada, uma partida que falha e um 201 recusado durante a troca
+      apagam a URL compartilhada.
+    - O som não segue uma fonte fora da taxa cujas paradas deixam duas
+      janelas de medida seguidas sem valor (um engasgo com período menor que
+      duas janelas).
+  - Não verificado:
+    - As portas reais da sessão (o codificador de verdade atrás do condutor,
+      a sessão de jogo de verdade, o cliente do Alvanista pelo estado do
+      aplicativo), os comandos chamados pela interface, o evento, o dono do
+      trabalho de fundo dentro do aplicativo, o aviso da conta e o teto da
+      saída com uma transmissão da sessão no ar: só rodam na ponta a ponta
+      com um Alvanista de mentira, no PR 4.
+    - Qualquer coisa contra o Alvanista de produção: as rotas, o que o
+      servidor faz numa troca de publicador e quando a credencial vence, a
+      mesma conta em duas máquinas.
+    - Um `live/end` que o cliente parou de esperar chegando ao servidor
+      depois de uma abertura mais nova da mesma conta.
+    - Sair pela bandeja com a transmissão no ar.
+    - Os três comportamentos corrigidos no fim desta parte (o piso da
+      renovação, a releitura que mantém o fim, a resposta com outra
+      transmissão) só têm teste de máquina; nenhum rodou contra um servidor.
+    - Se o codificador filho sobrevive ao processo quando o teto da saída
+      vence antes da parada local.
+    - Se reiniciar depois de instalar uma atualização passa pelo caminho de
+      saída do aplicativo.
+    - Como o servidor de produção corta um publicador (fechando a sessão de
+      mídia ou em silêncio) e se o derruba quando a credencial vence; quanto
+      o ReEmu demora para perceber uma queda de rede de verdade.
+    - Linux e macOS fora do CI; a máquina de uma placa de vídeo só.
 - **2026-12-07 — Transmissão ao vivo pelo Alvanista: endurecimento antes da
   sessão (PR 2b)**. Entre o PR 2 e o PR 3: o que o PR 2 deixou para a camada
   de sessão e que não depende dela, e a troca do publicador sem reiniciar o
@@ -593,8 +777,10 @@ Infra:
       três janelas seguidas, do mesmo lado, a mais de 1,5% da taxa nominal, a
       nominal passa a ser a média delas. Uma janela em que a contagem entregue
       ficou parada três blocos seguidos (pausa, estado carregado, escritor
-      atrasado) não vale e zera a sequência; uma média a mais de 25% da taxa
-      declarada (avanço rápido, câmera lenta) é ignorada e zera a sequência. A
+      atrasado) não vale: sozinha entre janelas que valem, é pulada e mantém a
+      sequência; a segunda seguida zera a sequência (regra do PR 3; ver a
+      entrada da sessão). Uma média a mais de 25% da taxa declarada (avanço
+      rápido, câmera lenta) é ignorada e zera a sequência. A
       nominal começa na declarada e volta a ela quando a declarada muda. O
       ajuste fino pelo nível do anel, de até 1%, continua por cima.
     - A partida pode ser cancelada (`Cancel`) em qualquer passo e volta
@@ -787,7 +973,8 @@ Infra:
       taxa medida começa acima de 1,5%).
     - Uma janela de medida que não vale zera a sequência em vez de ser
       pulada: uma fonte fora da taxa com um engasgo de 60 a 80 ms a cada 6 s
-      ou menos não é seguida, e se comporta como antes desta parte.
+      ou menos não é seguida, e se comporta como antes desta parte. (fechado
+      em 2026-12-07 pelo PR 3; ver a entrada da sessão)
     - A taxa medida só é esquecida quando a taxa declarada muda: um core que
       muda o ritmo em tempo de execução sem mudar a taxa de amostragem fica
       pelo menos 6 s com descartes ou falta de som até três janelas medirem de
@@ -795,9 +982,11 @@ Infra:
     - Um cancelamento durante o POST não consegue remover um recurso que o
       servidor já criou.
     - Um 201 cuja resposta é recusada (corpo inválido) deixa o recurso no
-      servidor: nenhum DELETE sai.
+      servidor: nenhum DELETE sai. (fechado em 2026-12-07 pelo PR 3; ver a
+      entrada da sessão)
     - Uma partida cancelada depois do 201 espera o DELETE (até 10 s) antes de
-      devolver o cancelamento.
+      devolver o cancelamento. (fechado em 2026-12-07 pelo PR 3; ver a entrada
+      da sessão)
     - O prazo da resolução de nome abandona a espera, mas não a chamada
       bloqueante do resolvedor.
     - A primeira partida pode levar cerca de 16 s no pior caso (5 s da
@@ -811,6 +1000,7 @@ Infra:
     - Não há proteção para o caso de o recurso antigo e o novo terem a mesma
       URL: num servidor que desse uma URL por caminho, o DELETE da sessão
       antiga apagaria a nova. O servidor de teste local dá URLs distintas.
+      (fechado em 2026-12-07 pelo PR 3; ver a entrada da sessão)
     - Os pacotes locais descartados no início variam por execução.
     - No servidor de teste local, quem já assistia congela numa troca de
       publicador e precisa de sessão nova.
@@ -820,7 +1010,9 @@ Infra:
       ligada.
   - Não verificado:
     - Fechar o aplicativo com uma transmissão no ar (nas medidas o jogo foi
-      descarregado antes).
+      descarregado antes). Pelo gatilho de desenvolvimento, foi feito no PR 3
+      (ver a entrada da sessão); pela sessão, com `live/end` e o DELETE
+      esperado, não.
     - O que o servidor de produção faz numa troca de publicador: se fecha a
       sessão anterior quando chega a oferta nova, se mantém quem assiste, se
       dá URLs de recurso distintas por sessão.
