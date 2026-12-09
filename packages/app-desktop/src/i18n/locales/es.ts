@@ -74,6 +74,7 @@ const es: Messages = {
       hotkeys: 'Atajos',
       controllers: 'Controles',
       remotePlay: 'TV y transmisión',
+      netplay: 'Juego en línea',
       cores: 'Núcleos',
       bios: 'BIOS',
       system: 'Sistema',
@@ -90,6 +91,7 @@ const es: Messages = {
       hotkeys: 'Teclas de atajo durante el juego',
       controllers: 'Controles conectados y asignación',
       remotePlay: 'Chromecast, Google TV, LG webOS, Apple TV (Moonlight) y mando Wi-Fi',
+      netplay: 'Retraso de entrada, privacidad de IP (solo relay) y HUD de conexión',
       cores: 'Emuladores instalados y catálogo',
       bios: 'Archivos de BIOS de los sistemas',
       system: 'Idioma, interfaz y hardware',
@@ -249,6 +251,7 @@ const es: Messages = {
     importCheats: 'importar el archivo .cht',
     downloadCheats: 'buscar trucos en la base de libretro',
     saveRewindSettings: 'guardar las opciones de rebobinado',
+    netplay: 'iniciar la partida en línea',
   },
   errors: {
     cannot: 'No se pudo {{action}}',
@@ -349,6 +352,78 @@ const es: Messages = {
       emulatorAlreadyOpen: {
         title: 'Ya hay otro PPSSPP abierto en este equipo',
         hint: 'Cierra RetroArch, PPSSPP o cualquier otro programa que esté ejecutando un juego de PSP y vuelve a abrir este juego. Con dos abiertos, el juego vería tu save como dañado.',
+      },
+      netplayNoAccount: {
+        title: 'Conecta tu cuenta de Alvanista.',
+        hint: 'Inicia sesión en Configuración › Perfil para jugar en línea.',
+      },
+      netplayOffline: {
+        title: 'Sin conexión con Alvanista ahora.',
+        hint: 'Revisa tu conexión a internet e inténtalo de nuevo en un momento.',
+      },
+      netplayNeedsConsent: {
+        title: 'Autoriza "jugar en línea" en la conexión con Alvanista.',
+        hint: 'Vuelve a autorizar tu cuenta en Configuración › Perfil.',
+      },
+      netplayNotFriends: {
+        title: 'Deben ser Gamers conectados en Alvanista.',
+        hint: 'Conéctense como Gamers en Alvanista antes de enviar la invitación.',
+      },
+      netplayInviteeBusy: {
+        title: 'Ese Gamer ya está en una partida.',
+        hint: 'Espera a que termine su partida y vuelve a invitarlo.',
+      },
+      netplayAlreadyInvited: {
+        title: 'Invitación ya enviada.',
+        hint: 'Espera la respuesta o cancela antes de invitar a otra persona.',
+      },
+      netplayExpired: {
+        title: 'La invitación expiró.',
+        hint: 'Pide una nueva invitación o envía otra desde el lobby.',
+      },
+      netplayInvalidState: {
+        title: 'La partida cambió de estado. Intenta de nuevo.',
+        hint: 'Cierra el lobby e inténtalo nuevamente.',
+      },
+      netplayRateLimited: {
+        title: 'Demasiadas invitaciones. Espera un momento.',
+        hint: 'Espera unos segundos antes de volver a intentarlo.',
+      },
+      netplayNotFound: {
+        title: 'Esa partida ya no existe.',
+        hint: 'Puede que ya haya terminado o expirado.',
+      },
+      netplayUnavailable: {
+        title: 'Juego en línea no disponible por el momento.',
+        hint: 'Inténtalo de nuevo más tarde.',
+      },
+      netplayNoGame: {
+        title: 'Abre un juego antes de invitar.',
+        hint: 'Elige un juego compatible en tu biblioteca y pulsa Jugar en línea.',
+      },
+      netplayUnverifiedCore: {
+        title: 'Este núcleo no fue verificado para jugar en línea.',
+        hint: 'Elige un núcleo verificado para rollback netplay.',
+      },
+      netplayPrepareFailed: {
+        title: 'No se pudo preparar la partida. Intenta de nuevo.',
+        hint: 'Revisa tu conexión de red e inténtalo de nuevo.',
+      },
+      netplayRomMissing: {
+        title: 'No tienes este juego en la biblioteca.',
+        hint: 'Agrega la misma versión de la ROM a tu biblioteca para aceptar.',
+      },
+      netplayCoreMissing: {
+        title: 'Instala el núcleo de la invitación para aceptar.',
+        hint: 'Descarga el núcleo requerido en Configuración › Núcleos.',
+      },
+      netplayUnsupported: {
+        title: 'Todavía no se puede cambiar de lado en una partida.',
+        hint: 'Cambien quién hospeda si quieren invertir los controles 1 y 2.',
+      },
+      netplayFailed: {
+        title: 'Algo salió mal en la partida en línea.',
+        hint: 'Inténtalo de nuevo en un momento.',
       },
     },
   },

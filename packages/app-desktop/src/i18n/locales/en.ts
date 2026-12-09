@@ -74,6 +74,7 @@ const en: Messages = {
       hotkeys: 'Hotkeys',
       controllers: 'Controllers',
       remotePlay: 'TV & Streaming',
+      netplay: 'Online play',
       cores: 'Cores',
       bios: 'BIOS',
       system: 'System',
@@ -90,6 +91,7 @@ const en: Messages = {
       hotkeys: 'Shortcut keys while playing',
       controllers: 'Connected controllers and mapping',
       remotePlay: 'Chromecast, Google TV, LG webOS, Apple TV (Moonlight) and Wi-Fi gamepad',
+      netplay: 'Input delay, IP privacy (relay only) and connection HUD',
       cores: 'Installed emulators and catalog',
       bios: 'System BIOS files',
       system: 'Language, interface and hardware',
@@ -249,6 +251,7 @@ const en: Messages = {
     importCheats: 'import the .cht file',
     downloadCheats: 'search for cheats in the libretro database',
     saveRewindSettings: 'save the rewind settings',
+    netplay: 'start the online match',
   },
   errors: {
     cannot: 'Couldn\'t {{action}}',
@@ -349,6 +352,78 @@ const en: Messages = {
       emulatorAlreadyOpen: {
         title: 'Another PPSSPP is already open on this computer',
         hint: 'Close RetroArch, PPSSPP or any other program running a PSP game, then open this game again. With two open, the game would see your save as corrupted.',
+      },
+      netplayNoAccount: {
+        title: 'Connect your Alvanista account.',
+        hint: 'Sign in under Settings › Profile to play online.',
+      },
+      netplayOffline: {
+        title: 'Unable to reach Alvanista right now.',
+        hint: 'Check your internet connection and try again shortly.',
+      },
+      netplayNeedsConsent: {
+        title: 'Allow "play online" in your Alvanista connection.',
+        hint: 'Re-authorize your account under Settings › Profile.',
+      },
+      netplayNotFriends: {
+        title: 'You need to be connected Gamers on Alvanista.',
+        hint: 'Connect as Gamers on Alvanista before sending an invite.',
+      },
+      netplayInviteeBusy: {
+        title: 'That Gamer is already in a match.',
+        hint: 'Wait for their match to finish and invite again.',
+      },
+      netplayAlreadyInvited: {
+        title: 'Invite already sent.',
+        hint: 'Wait for a reply or cancel before inviting someone else.',
+      },
+      netplayExpired: {
+        title: 'The invite expired.',
+        hint: 'Ask for a new invite or send another one from the lobby.',
+      },
+      netplayInvalidState: {
+        title: 'The match changed state. Try again.',
+        hint: 'Close the lobby and try again.',
+      },
+      netplayRateLimited: {
+        title: 'Too many invites. Wait a moment.',
+        hint: 'Wait a few seconds before trying again.',
+      },
+      netplayNotFound: {
+        title: 'That match no longer exists.',
+        hint: 'It may have already ended or expired.',
+      },
+      netplayUnavailable: {
+        title: 'Online play is currently unavailable.',
+        hint: 'Please try again later.',
+      },
+      netplayNoGame: {
+        title: 'Open a game before inviting.',
+        hint: 'Pick a compatible game in your library and click Play online.',
+      },
+      netplayUnverifiedCore: {
+        title: 'This core has not been verified for online play.',
+        hint: 'Choose a core verified for rollback netplay.',
+      },
+      netplayPrepareFailed: {
+        title: 'Could not prepare the match. Try again.',
+        hint: 'Check your network connection and try again.',
+      },
+      netplayRomMissing: {
+        title: 'You do not have this game in your library.',
+        hint: 'Add the same ROM revision to your library to accept.',
+      },
+      netplayCoreMissing: {
+        title: 'Install the invited core to accept.',
+        hint: 'Download the required core in Settings › Cores.',
+      },
+      netplayUnsupported: {
+        title: 'Swapping sides during a match is not available yet.',
+        hint: 'Swap who hosts if you want to flip player 1 and player 2.',
+      },
+      netplayFailed: {
+        title: 'Something went wrong in the online match.',
+        hint: 'Please try again in a moment.',
       },
     },
   },

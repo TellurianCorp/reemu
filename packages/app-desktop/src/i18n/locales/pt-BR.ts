@@ -75,6 +75,7 @@ const ptBR = {
       hotkeys: 'Atalhos',
       controllers: 'Controles',
       remotePlay: 'TV e Transmissão',
+      netplay: 'Jogo online',
       cores: 'Cores',
       bios: 'BIOS',
       system: 'Sistema',
@@ -91,6 +92,7 @@ const ptBR = {
       hotkeys: 'Teclas de atalho durante o jogo',
       controllers: 'Controles conectados e mapeamento',
       remotePlay: 'Chromecast, Google TV, LG webOS, Apple TV (Moonlight) e controle Wi-Fi',
+      netplay: 'Atraso de input, privacidade de IP (só relay) e HUD de conexão',
       cores: 'Emuladores instalados e catálogo',
       bios: 'Arquivos de BIOS dos sistemas',
       system: 'Idioma, interface e hardware',
@@ -250,6 +252,7 @@ const ptBR = {
     importCheats: 'importar o arquivo .cht',
     downloadCheats: 'buscar cheats no banco libretro',
     saveRewindSettings: 'salvar as opções de rewind',
+    netplay: 'iniciar a partida online',
   },
   errors: {
     cannot: 'Não foi possível {{action}}',
@@ -350,6 +353,78 @@ const ptBR = {
       emulatorAlreadyOpen: {
         title: 'Outro PPSSPP já está aberto neste computador',
         hint: 'Feche o RetroArch, o PPSSPP ou outro programa que esteja rodando um jogo de PSP e abra este jogo de novo. Com dois abertos, o jogo veria o seu save como corrompido.',
+      },
+      netplayNoAccount: {
+        title: 'Conecte sua conta Alvanista.',
+        hint: 'Entre com sua conta em Configurações › Perfil para jogar online.',
+      },
+      netplayOffline: {
+        title: 'Sem conexão com o Alvanista agora.',
+        hint: 'Confira sua internet e tente de novo em instantes.',
+      },
+      netplayNeedsConsent: {
+        title: 'Autorize "jogar online" na conexão com o Alvanista.',
+        hint: 'Refaça a autorização da conta em Configurações › Perfil.',
+      },
+      netplayNotFriends: {
+        title: 'Vocês precisam ser Gamers conectados no Alvanista.',
+        hint: 'Conecte-se como Gamer no Alvanista antes de enviar o convite.',
+      },
+      netplayInviteeBusy: {
+        title: 'Esse Gamer já está numa partida.',
+        hint: 'Espere a partida terminar e convide de novo.',
+      },
+      netplayAlreadyInvited: {
+        title: 'Convite já enviado.',
+        hint: 'Aguarde a resposta ou cancele antes de convidar outra pessoa.',
+      },
+      netplayExpired: {
+        title: 'O convite expirou.',
+        hint: 'Peça um novo convite ou envie outro pelo lobby.',
+      },
+      netplayInvalidState: {
+        title: 'A partida mudou de estado. Tente de novo.',
+        hint: 'Feche o lobby e tente novamente.',
+      },
+      netplayRateLimited: {
+        title: 'Muitos convites. Espere um pouco.',
+        hint: 'Aguarde alguns segundos antes de tentar de novo.',
+      },
+      netplayNotFound: {
+        title: 'Essa partida não existe mais.',
+        hint: 'Ela já pode ter sido encerrada ou expirado.',
+      },
+      netplayUnavailable: {
+        title: 'Jogo online indisponível no momento.',
+        hint: 'Tente de novo mais tarde.',
+      },
+      netplayNoGame: {
+        title: 'Abra um jogo antes de convidar.',
+        hint: 'Escolha um jogo compatível na biblioteca e toque em Jogar online.',
+      },
+      netplayUnverifiedCore: {
+        title: 'Este core não foi verificado para jogar online.',
+        hint: 'Escolha um core verificado para rollback netplay.',
+      },
+      netplayPrepareFailed: {
+        title: 'Não deu para preparar a partida. Tente de novo.',
+        hint: 'Confira a conexão de rede e tente novamente.',
+      },
+      netplayRomMissing: {
+        title: 'Você não tem este jogo na biblioteca.',
+        hint: 'Adicione a mesma versão da ROM à sua biblioteca para aceitar.',
+      },
+      netplayCoreMissing: {
+        title: 'Instale o core do convite para aceitar.',
+        hint: 'Baixe o core indicado em Configurações › Cores.',
+      },
+      netplayUnsupported: {
+        title: 'Ainda não dá para trocar de lado numa partida.',
+        hint: 'Troque quem convida se quiser inverter os controles 1 e 2.',
+      },
+      netplayFailed: {
+        title: 'Algo deu errado na partida online.',
+        hint: 'Tente de novo em instantes.',
       },
     },
   },
