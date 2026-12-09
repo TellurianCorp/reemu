@@ -239,8 +239,10 @@ enum AllowanceCall {
     /// A caminho; a resposta vale.
     Pending,
     /// A caminho, mas pedida antes de o portão parar numa condição local, ou antes de uma
-    /// transmissão começar: a resposta é ignorada e, se o portão estiver aberto quando ela
-    /// chegar, sai uma consulta nova.
+    /// transmissão começar: a resposta é ignorada. Se quem assentou a fase depois do pedido foi
+    /// o portão, ele é consultado de novo e, aberto, pede outra; se foi uma tentativa de
+    /// transmitir (um fim, a recusa do `start`, a sessão sem cartão), a resposta só é
+    /// descartada e a fase fica.
     Stale,
 }
 
@@ -464,6 +466,9 @@ pub(crate) struct Machine {
     /// O último `Facts`: o "tentar de novo" passa pelo portão sem esperar outro.
     facts: Option<Facts>,
     allowance: AllowanceCall,
+    /// A fase fora do ar foi deixada por uma tentativa de transmitir (um fim, a recusa do
+    /// `start`, a sessão sem cartão), e o portão não foi consultado desde então.
+    settled_by_attempt: bool,
     plan: PlanView,
     shown: AirView,
     air: Air,
@@ -477,6 +482,7 @@ impl Default for Machine {
             phase: Phase::Unavailable,
             facts: None,
             allowance: AllowanceCall::Idle,
+            settled_by_attempt: false,
             plan: PlanView::default(),
             shown: AirView::default(),
             air: Air::default(),
@@ -555,6 +561,8 @@ impl Machine {
 
     /// `Unavailable`, `Blocked`, `Ready` e `Ended`. O portão decide a fase; `Changed` sai
     /// quando a fase ou os números da vista mudam. Nenhum resultado de chamada é esperado aqui.
+    /// Um fim fica até alguém agir: os fatos relidos só o trocam por uma parada local, e só o
+    /// "tentar de novo" consulta o plano.
     fn off_air(&mut self, now: Now, input: Input, out: &mut Out) {
         if matches!(input, Input::StartPressed) && self.phase == Phase::Ready {
             self.begin(now, out);
@@ -564,7 +572,11 @@ impl Machine {
         match input {
             Input::Facts(facts) => {
                 self.facts = Some(facts);
-                self.gate(out);
+                if matches!(self.phase, Phase::Ended(_)) {
+                    self.local_gate();
+                } else {
+                    self.gate(out);
+                }
             }
             Input::Allowance(answer) => self.allowance_answered(answer, out),
             Input::StartPressed => {
@@ -596,30 +608,38 @@ impl Machine {
     /// chamam o servidor; passando por todas, sai uma consulta ao `allowance` (uma por vez) e
     /// a fase fica até a resposta.
     fn gate(&mut self, out: &mut Out) {
-        match self
+        self.settled_by_attempt = false;
+        if self.local_gate() {
+            return;
+        }
+        if self.allowance == AllowanceCall::Idle {
+            self.allowance = AllowanceCall::Pending;
+            out.work.push(Effect::FetchAllowance);
+        }
+    }
+
+    /// A parte do portão que o ReEmu decide sozinho. Devolve se uma parada local decidiu a
+    /// fase.
+    fn local_gate(&mut self) -> bool {
+        let Some(phase) = self
             .facts
             .as_ref()
             .map_or(Some(Phase::Unavailable), local_stop)
-        {
-            Some(phase) => {
-                if self.allowance == AllowanceCall::Pending {
-                    self.allowance = AllowanceCall::Stale;
-                }
-                self.settle(phase);
-            }
-            None => {
-                if self.allowance == AllowanceCall::Idle {
-                    self.allowance = AllowanceCall::Pending;
-                    out.work.push(Effect::FetchAllowance);
-                }
-            }
+        else {
+            return false;
+        };
+        if self.allowance == AllowanceCall::Pending {
+            self.allowance = AllowanceCall::Stale;
         }
+        self.settle(phase);
+        true
     }
 
     /// O portão decidiu: os números da transmissão anterior e os do plano saem da vista, porque
     /// já não se sabe se valem. Uma resposta do `allowance` põe os do plano de volta.
     fn settle(&mut self, phase: Phase) {
         self.phase = phase;
+        self.settled_by_attempt = false;
         self.plan = PlanView::default();
         self.shown = AirView::default();
     }
@@ -627,6 +647,8 @@ impl Machine {
     fn allowance_answered(&mut self, answer: Result<Allowance, Refusal>, out: &mut Out) {
         match std::mem::take(&mut self.allowance) {
             AllowanceCall::Idle => {}
+            // A fase que uma tentativa deixou não se reabre sozinha.
+            AllowanceCall::Stale if self.settled_by_attempt => {}
             AllowanceCall::Stale => self.gate(out),
             AllowanceCall::Pending => match answer {
                 Err(refusal) => self.settle(Phase::Blocked(block_from(&refusal))),
@@ -815,6 +837,7 @@ impl Machine {
             out.stop_media = Some(how.wait_delete);
         }
         self.phase = phase;
+        self.settled_by_attempt = true;
         self.air = Air::default();
     }
 
@@ -2091,14 +2114,20 @@ mod tests {
     fn facts_off_air_go_through_the_gate() {
         for (label, mut rig) in off_air() {
             let before = rig.phase();
-            assert_eq!(
-                rig.send(Input::Facts(facts())),
-                ["FetchAllowance"],
-                "{label}"
-            );
-            assert_eq!(rig.phase(), before, "{label}: a fase espera a resposta");
-            rig.send(Input::Allowance(Ok(allowance_limited())));
-            assert_eq!(rig.phase(), Phase::Ready, "{label}");
+            if matches!(before, Phase::Ended(_)) {
+                // Um fim não consulta o plano numa releitura: só uma parada local o troca.
+                assert_eq!(rig.send(Input::Facts(facts())), NONE, "{label}");
+                assert_eq!(rig.phase(), before, "{label}");
+            } else {
+                assert_eq!(
+                    rig.send(Input::Facts(facts())),
+                    ["FetchAllowance"],
+                    "{label}"
+                );
+                assert_eq!(rig.phase(), before, "{label}: a fase espera a resposta");
+                rig.send(Input::Allowance(Ok(allowance_limited())));
+                assert_eq!(rig.phase(), Phase::Ready, "{label}");
+            }
             assert_eq!(
                 rig.send(Input::Facts(facts_with(|f| f.auto_checkin = false))),
                 ["Changed"],
@@ -2134,6 +2163,194 @@ mod tests {
         rig.at(s(30)).send(Input::EndPressed);
         assert_eq!(rig.send(Input::StartPressed), ["FetchAllowance"]);
         assert_eq!(rig.phase(), Phase::Ended(EndCause::Server(EndReason::Host)));
+    }
+
+    // ---- Um fim fica até alguém agir ----
+
+    /// Transmissões que acabaram, uma por causa: a conexão perdida, o fim do servidor, o
+    /// codificador parado, o botão e a partida que falhou.
+    fn ends() -> Vec<(&'static str, Rig)> {
+        let mut lost = reconnecting();
+        assert_eq!(lost.at(s(50)).tick(), ["PollCurrent"]);
+        lost.send(on_air_answer(current_live_limited()));
+        let mut server = polling(OnAir::Live);
+        server.send(on_air_answer(current_ended(EndReason::SignalLost)));
+        let mut encoder = live(Kind::Limited);
+        encoder
+            .at(s(10))
+            .send(media_end(PipelineEnd::Feed(FeedEnd::EncoderStalled)));
+        let mut host = live(Kind::Limited);
+        host.at(s(10)).send(Input::EndPressed);
+        let mut failed = media_requested(Kind::Limited);
+        failed
+            .at(s(3))
+            .send(Input::MediaStarted(Err(MediaProblem::Refused)));
+        let rigs = vec![
+            ("conexão perdida", lost),
+            ("fim do servidor", server),
+            ("codificador parado", encoder),
+            ("botão de encerrar", host),
+            ("partida que falhou", failed),
+        ];
+        let causes: Vec<Phase> = rigs.iter().map(|(_, rig)| rig.phase()).collect();
+        assert_eq!(
+            causes,
+            [
+                Phase::Ended(EndCause::ConnectionLost),
+                Phase::Ended(EndCause::Server(EndReason::SignalLost)),
+                Phase::Ended(EndCause::EncoderStopped),
+                Phase::Ended(EndCause::Server(EndReason::Host)),
+                Phase::Ended(EndCause::StartFailed),
+            ]
+        );
+        rigs
+    }
+
+    #[test]
+    fn rereading_the_facts_after_an_end_keeps_the_cause() {
+        for (label, mut rig) in ends() {
+            let before = rig.m.view();
+            for _ in 0..3 {
+                assert_eq!(rig.send(Input::Facts(facts())), NONE, "{label}");
+                assert_eq!(rig.m.view(), before, "{label}");
+            }
+            // O "tentar de novo" ainda consulta o plano.
+            assert_eq!(rig.send(Input::StartPressed), ["FetchAllowance"], "{label}");
+            assert_eq!(rig.m.view(), before, "{label}: a fase espera a resposta");
+        }
+    }
+
+    #[test]
+    fn facts_after_an_end_still_apply_the_local_stops() {
+        type Change = fn(&mut Facts);
+        let stops: [(&str, Change, Phase); 3] = [
+            (
+                "jogo descarregado",
+                |f| f.in_game = false,
+                Phase::Unavailable,
+            ),
+            (
+                "placa de vídeo",
+                |f| f.gpu_game = true,
+                Phase::Blocked(Block::GpuGame),
+            ),
+            (
+                "sem a permissão live",
+                |f| f.scope_live = false,
+                Phase::Blocked(Block::NeedsAuth),
+            ),
+        ];
+        for (stop, change, expected) in stops {
+            for (label, mut rig) in ends() {
+                assert_eq!(
+                    rig.send(Input::Facts(facts_with(change))),
+                    ["Changed"],
+                    "{label}: {stop}"
+                );
+                assert_eq!(rig.phase(), expected, "{label}: {stop}");
+            }
+        }
+    }
+
+    /// `Ready` com uma consulta ao `allowance` a caminho, pedida pela releitura do clique, e o
+    /// botão já apertado: a consulta fica velha.
+    fn pressed_with_an_allowance_out() -> Rig {
+        let mut rig = ready();
+        assert_eq!(rig.send(Input::Facts(facts())), ["FetchAllowance"]);
+        assert_eq!(rig.send(Input::StartPressed), ["Changed", "EnsureSession"]);
+        rig
+    }
+
+    /// Tentativas que acabam fora do ar com a consulta velha ainda a caminho: a recusa do
+    /// `start`, a sessão sem cartão e a partida que falhou.
+    fn attempts_ended_with_an_allowance_out() -> Vec<(&'static str, Rig)> {
+        let mut refused = pressed_with_an_allowance_out();
+        assert_eq!(
+            refused.at(s(1)).send(Input::SessionReady(Ok(ID))),
+            [CALL_START]
+        );
+        assert_eq!(
+            refused
+                .at(s(2))
+                .send(Input::StartAnswered(Err(Refusal::Capacity))),
+            ["Changed"]
+        );
+        let mut no_card = pressed_with_an_allowance_out();
+        assert_eq!(
+            no_card
+                .at(s(1))
+                .send(Input::SessionReady(Err(SessionProblem::NoCard))),
+            ["Changed"]
+        );
+        let mut failed = pressed_with_an_allowance_out();
+        assert_eq!(
+            failed.at(s(1)).send(Input::SessionReady(Ok(ID))),
+            [CALL_START]
+        );
+        assert_eq!(
+            failed
+                .at(s(2))
+                .send(Input::StartAnswered(Ok(start_limited()))),
+            ["StartMedia"]
+        );
+        assert_eq!(
+            failed
+                .at(s(3))
+                .send(Input::MediaStarted(Err(MediaProblem::Refused))),
+            ["Changed", "CallEnd", STOP]
+        );
+        vec![
+            ("recusa do start", refused),
+            ("sessão sem cartão", no_card),
+            ("partida que falhou", failed),
+        ]
+    }
+
+    #[test]
+    fn a_stale_allowance_after_an_attempt_settled_the_phase_is_dropped() {
+        for (label, mut rig) in attempts_ended_with_an_allowance_out() {
+            let before = rig.m.view();
+            assert!(
+                matches!(
+                    before.phase,
+                    Phase::Blocked(Block::Capacity)
+                        | Phase::Blocked(Block::NoSession)
+                        | Phase::Ended(EndCause::StartFailed)
+                ),
+                "{label}: {:?}",
+                before.phase
+            );
+            assert_eq!(
+                rig.send(Input::Allowance(Ok(allowance_limited()))),
+                NONE,
+                "{label}"
+            );
+            assert_eq!(rig.m.view(), before, "{label}");
+            // A consulta voltou a "nenhuma": o "tentar de novo" pede outra na hora.
+            assert_eq!(rig.send(Input::StartPressed), ["FetchAllowance"], "{label}");
+        }
+    }
+
+    #[test]
+    fn a_retry_with_the_stale_allowance_still_out_asks_again_when_it_returns() {
+        // O "tentar de novo" chega antes da resposta velha: a consulta nova espera ela voltar,
+        // e o portão, consultado depois da tentativa, é quem a recebe.
+        for (label, mut rig) in attempts_ended_with_an_allowance_out() {
+            let before = rig.phase();
+            assert_eq!(rig.send(Input::StartPressed), NONE, "{label}");
+            assert_eq!(
+                rig.send(Input::Allowance(Ok(allowance_limited()))),
+                ["FetchAllowance"],
+                "{label}"
+            );
+            assert_eq!(rig.phase(), before, "{label}");
+            assert_eq!(
+                rig.send(Input::Allowance(Ok(allowance_limited()))),
+                ["Changed"],
+                "{label}"
+            );
+            assert_eq!(rig.phase(), Phase::Ready, "{label}");
+        }
     }
 
     #[test]
