@@ -355,6 +355,9 @@ struct Air {
     /// Quando a credencial em uso entrou em uso (a resposta da partida, ou a volta de uma troca
     /// que deu certo): nenhuma renovação sai antes de `RENEW_FLOOR` depois disto.
     token_since: Option<Instant>,
+    /// A transmissão que a partida abriu. Uma resposta da reconexão, da renovação ou do
+    /// `current` com outra não é desta: o servidor já encerrou esta.
+    live_id: Option<String>,
     /// A próxima consulta ao `current`.
     poll_at: Option<Instant>,
     poll_call: Option<PollCall>,
@@ -392,6 +395,11 @@ impl Air {
     /// A credencial que acaba em `at` rende mais que a em uso?
     fn extends(&self, at: DateTime<Utc>) -> bool {
         self.token_expires_at.map_or(true, |in_use| at > in_use)
+    }
+
+    /// `live_id` é a transmissão que a partida abriu?
+    fn is_ours(&self, live_id: &str) -> bool {
+        self.live_id.as_deref().map_or(true, |ours| ours == live_id)
     }
 }
 
@@ -874,6 +882,7 @@ impl Machine {
         air.token_expires = Some(token_expires);
         air.token_expires_at = Some(answer.ingest.token_expires_at);
         air.token_since = Some(now.mono);
+        air.live_id = Some(answer.live_id);
         if answer.unlimited {
             air.arm_renewal(renew_instant(now, token_expires));
         }
@@ -939,6 +948,17 @@ impl Machine {
         }
         match (call, answer) {
             (StartCall::Begin | StartCall::Discard, _) => {}
+            // Outra transmissão: o servidor já tinha encerrado esta, e o pedido abriu uma nova.
+            // Nada é trocado; o `live/end` fecha a nova e a transmissão termina.
+            (StartCall::Reconnect | StartCall::Renew, Ok(answer))
+                if !self.air.is_ours(&answer.live_id) =>
+            {
+                let cause = match call {
+                    StartCall::Reconnect => EndCause::ConnectionLost,
+                    _ => EndCause::Server(EndReason::Other),
+                };
+                self.leave(Phase::Ended(cause), Leave::LOCAL, out)
+            }
             (StartCall::Reconnect, Ok(answer)) => self.swap(now, SwapFor::Reconnect, answer, out),
             // Uma credencial que não acaba depois da em uso (o servidor não estendeu): é uma
             // renovação que falhou, e trocar por ela só congelaria quem assiste.
@@ -1112,6 +1132,11 @@ impl Machine {
     ) {
         let Some(call) = self.air.poll_call.take() else {
             return;
+        };
+        // Outra transmissão no `current` quer dizer que esta já não existe.
+        let answer = match answer {
+            Ok(Some(live)) if !self.air.is_ours(&live.live_id) => Ok(None),
+            other => other,
         };
         // O que encerra em qualquer caso, sem `live/end`: o servidor já encerrou, ou a
         // autorização acabou e não há como chamá-lo.
@@ -2655,6 +2680,33 @@ mod tests {
     }
 
     #[test]
+    fn another_live_in_current_is_no_live() {
+        let other_live = CurrentLive {
+            live_id: OTHER_LIVE.into(),
+            ..current_live_limited()
+        };
+        let other_ended = CurrentLive {
+            live_id: OTHER_LIVE.into(),
+            ..current_ended(EndReason::Host)
+        };
+        for phase in POLLING {
+            for live in [other_live.clone(), other_ended.clone()] {
+                let mut rig = polling(phase);
+                assert_eq!(
+                    rig.send(on_air_answer(live)),
+                    ["Changed", STOP],
+                    "{phase:?}"
+                );
+                assert_eq!(
+                    rig.phase(),
+                    Phase::Ended(EndCause::Server(EndReason::Other)),
+                    "{phase:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn auth_ended_on_air_tears_down_and_asks_to_authorize() {
         for phase in POLLING {
             for refusal in [Refusal::AuthEnded, Refusal::MissingScope] {
@@ -3057,6 +3109,87 @@ mod tests {
         );
         assert_eq!(rig.at(s(22)).send(Input::MediaStarted(Ok(()))), NONE);
         assert_eq!(rig.at(s(23)).send(connected()), ["Changed"]);
+        assert_eq!(rig.phase(), Phase::Live);
+    }
+
+    // ---- Uma resposta com outra transmissão ----
+
+    /// Uma transmissão que não é a aberta pela partida.
+    const OTHER_LIVE: &str = "33333333-3333-3333-3333-333333333333";
+    /// Outro caminho de ingestão para a mesma transmissão.
+    const MOVED_WHIP_URL: &str = "https://outro-node.test/outro-caminho/whip";
+
+    /// A mesma resposta, com outra transmissão.
+    fn another_live(answer: StartAnswer) -> StartAnswer {
+        StartAnswer {
+            live_id: OTHER_LIVE.into(),
+            ..answer
+        }
+    }
+
+    /// A mesma resposta, com outro caminho de ingestão.
+    fn moved(mut answer: StartAnswer) -> StartAnswer {
+        answer.ingest.url = Secret::new(MOVED_WHIP_URL.into());
+        answer
+    }
+
+    #[test]
+    fn a_reconnect_answer_with_another_live_ends_both() {
+        // O servidor já tinha encerrado a transmissão: o pedido da reconexão abriu outra.
+        let mut rig = reconnecting();
+        let answer = another_live(StartAnswer {
+            ingest: ingest(NEW_TOKEN, utc("2026-12-06T17:04:21Z")),
+            ..start_limited()
+        });
+        assert_eq!(
+            rig.at(s(21)).send(Input::StartAnswered(Ok(answer))),
+            ["Changed", "CallEnd", STOP]
+        );
+        assert_eq!(rig.phase(), Phase::Ended(EndCause::ConnectionLost));
+        assert_eq!(rig.at(s(60)).tick(), NONE);
+    }
+
+    #[test]
+    fn a_renewal_answer_with_another_live_ends_both() {
+        // A validade nova rende mais que a em uso: é a outra transmissão que decide.
+        let mut rig = renewing();
+        rig.at(s(RENEW_AT + 1));
+        let answer = another_live(fresh_answer(&rig));
+        assert_eq!(
+            rig.send(Input::StartAnswered(Ok(answer))),
+            ["Changed", "CallEnd", STOP]
+        );
+        assert_eq!(
+            rig.phase(),
+            Phase::Ended(EndCause::Server(EndReason::Other))
+        );
+        assert_eq!(rig.at(s(RENEW_AT + 60)).tick(), NONE);
+    }
+
+    #[test]
+    fn the_same_live_on_another_ingest_still_swaps() {
+        // Reconexão: a troca leva o caminho novo.
+        let mut rig = reconnecting();
+        let answer = moved(StartAnswer {
+            ingest: ingest(NEW_TOKEN, utc("2026-12-06T17:04:00Z")),
+            ..start_limited()
+        });
+        let effects = rig.at(s(21)).send_raw(Input::StartAnswered(Ok(answer)));
+        assert_eq!(names(&effects), ["SwapMedia"]);
+        let Some(Effect::SwapMedia { ingest }) = effects.first() else {
+            panic!("esperava SwapMedia");
+        };
+        assert!(
+            ingest.url.expose() == MOVED_WHIP_URL,
+            "a troca não recebeu o caminho novo"
+        );
+        assert_eq!(rig.phase(), Phase::Reconnecting);
+
+        // Renovação.
+        let mut rig = renewing();
+        rig.at(s(RENEW_AT + 1));
+        let answer = moved(fresh_answer(&rig));
+        assert_eq!(rig.send(Input::StartAnswered(Ok(answer))), ["SwapMedia"]);
         assert_eq!(rig.phase(), Phase::Live);
     }
 
