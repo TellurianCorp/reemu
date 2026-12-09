@@ -161,6 +161,7 @@ pub fn run() {
             // "Entrar com Alvanista": um cliente e um armazenamento para todos os
             // comandos (sem SQLite não há onde guardar a sessão: ficam sem estado).
             if let Some(pool) = db.clone() {
+                credentials::log_keyring_service();
                 let keyring: alvanista::store::SharedSecrets =
                     std::sync::Arc::new(credentials::OsKeyring);
                 let store = alvanista::store::Store::new(pool.clone(), keyring.clone());
