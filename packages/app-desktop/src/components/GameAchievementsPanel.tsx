@@ -613,7 +613,7 @@ export function GameAchievementsPanel({
           action={
             onPickCatalogGame ? (
               <Button appearance="primary" onClick={onPickCatalogGame}>
-                {t('game.catalog.pickButton')}
+                {t('catalog.pick.button')}
               </Button>
             ) : undefined
           }
