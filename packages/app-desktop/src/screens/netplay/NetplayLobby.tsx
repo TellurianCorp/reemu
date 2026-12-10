@@ -7,14 +7,21 @@ import {
   Input,
   MessageBar,
   MessageBarBody,
+  Spinner,
   makeStyles,
   tokens,
 } from '@fluentui/react-components'
 import { useQuery } from '@tanstack/react-query'
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { AlvanistaButton } from '../../components/AlvanistaButton'
 import { FullscreenDialog } from '../../components/FullscreenDialog'
 import { SelectBlock, ToggleBlock } from '../../components/SettingBlock'
+import { useAlvanistaCachedStatus } from '../../hooks/useCreatorRadar'
+import {
+  isNetplayAuthorized,
+  useNetplayConsent,
+} from '../../hooks/useNetplayConsent'
 import { errorText } from '../../lib/errors'
 import {
   alvanistaFriends,
@@ -92,6 +99,21 @@ const useStyles = makeStyles({
   muted: {
     color: tokens.colorNeutralForeground3,
   },
+  consentBox: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    rowGap: tokens.spacingVerticalM,
+    padding: `${tokens.spacingVerticalM} ${tokens.spacingHorizontalL}`,
+    borderRadius: tokens.borderRadiusMedium,
+    backgroundColor: tokens.colorNeutralBackground2,
+  },
+  consentWaiting: {
+    display: 'flex',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: tokens.spacingHorizontalM,
+  },
 })
 
 function friendlyNetplayError(
@@ -105,6 +127,10 @@ function friendlyNetplayError(
   const localized = translate(key)
   if (localized && localized !== key) return localized
   return translate('netplay.errors.failed')
+}
+
+function friendsQueryErrorIsConsent(msg: string | null): boolean {
+  return Boolean(msg && msg.includes('jogar online'))
 }
 
 export function NetplayLobby({
@@ -131,10 +157,20 @@ export function NetplayLobby({
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
 
+  const alvaStatus = useAlvanistaCachedStatus()
+  const consent = useNetplayConsent()
+  const alvaLoaded = alvaStatus.isSuccess && alvaStatus.data !== undefined
+  const alvaConnected = Boolean(
+    alvaStatus.data?.connected && !alvaStatus.data?.ended,
+  )
+  const needsAuthInLobby =
+    (alvaLoaded && !isNetplayAuthorized(alvaStatus.data)) ||
+    (friendsQueryErrorIsConsent(errorMsg) && !isNetplayAuthorized(alvaStatus.data))
+
   const friendsQuery = useQuery({
     queryKey: ['alvanista-friends', 'netplay-lobby'],
     queryFn: alvanistaFriends,
-    enabled: open,
+    enabled: open && (!alvaLoaded || isNetplayAuthorized(alvaStatus.data)),
     retry: false,
   })
 
@@ -259,6 +295,38 @@ export function NetplayLobby({
             <Button appearance="secondary" onClick={handleCancel}>
               {t('netplay.lobby.cancel')}
             </Button>
+          </div>
+        ) : needsAuthInLobby ||
+          errorText(friendsQuery.error).includes('needs_consent') ||
+          errorText(friendsQuery.error).includes('no_account') ? (
+          <div className={s.consentBox}>
+            <Body1>
+              {alvaConnected
+                ? t('netplay.settings.needsScopeDesc')
+                : t('netplay.settings.needsAccountDesc')}
+            </Body1>
+            {consent.connecting ? (
+              <div className={s.consentWaiting}>
+                <Spinner size="tiny" />
+                <Body1>{t('alvanista.waiting')}</Body1>
+                <Button appearance="secondary" onClick={consent.cancel}>
+                  {t('alvanista.cancel')}
+                </Button>
+              </div>
+            ) : alvaConnected ? (
+              <Button appearance="primary" onClick={consent.connect}>
+                {t('netplay.authorizeAction')}
+              </Button>
+            ) : (
+              <AlvanistaButton onClick={consent.connect} />
+            )}
+            {consent.outcome && (
+              <MessageBar intent="warning">
+                <MessageBarBody>
+                  {t(`alvanista.${consent.outcome}`)}
+                </MessageBarBody>
+              </MessageBar>
+            )}
           </div>
         ) : (
           <>

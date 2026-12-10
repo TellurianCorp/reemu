@@ -2560,6 +2560,9 @@ const en: Messages = {
   },
   netplay: {
     playOnline: 'Play online',
+    authorizeAction: 'Allow online play',
+    connectAction: 'Sign in to play online',
+    authorizingCancel: 'Authorizing... (Cancel)',
     playOnlineHint: {
       needsAccount: 'Connect your Alvanista account to play online.',
       needsScope: 'Allow "play online" in your Alvanista connection.',
@@ -2636,6 +2639,11 @@ const en: Messages = {
     },
     settings: {
       title: 'Online play',
+      accountTitle: 'Alvanista permission',
+      authorizedBadge: 'Online play authorized on {{name}}',
+      authorizedAnonBadge: 'Online play authorized on Alvanista',
+      needsAccountDesc: 'Connect your Alvanista account to invite Gamers in your network and receive match invites.',
+      needsScopeDesc: 'Allow "play online" and reading your Gamers list in your Alvanista connection.',
       inputDelay: 'Default input delay',
       inputDelayDesc: 'Automatic chooses from ping. A fixed value trades responsiveness for predictability.',
       relayOnly: 'Never expose my IP (relay only)',

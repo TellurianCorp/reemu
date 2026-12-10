@@ -2561,6 +2561,9 @@ const ptBR = {
   },
   netplay: {
     playOnline: 'Jogar online',
+    authorizeAction: 'Autorizar jogar online',
+    connectAction: 'Entrar para jogar online',
+    authorizingCancel: 'Autorizando... (Cancelar)',
     playOnlineHint: {
       needsAccount: 'Conecte sua conta Alvanista para jogar online.',
       needsScope: 'Autorize "jogar online" na conexão com o Alvanista.',
@@ -2637,6 +2640,11 @@ const ptBR = {
     },
     settings: {
       title: 'Jogo online',
+      accountTitle: 'Permissão no Alvanista',
+      authorizedBadge: 'Jogo online autorizado na conta {{name}}',
+      authorizedAnonBadge: 'Jogo online autorizado no Alvanista',
+      needsAccountDesc: 'Conecte sua conta do Alvanista para convidar Gamers da sua rede e receber convites de partida.',
+      needsScopeDesc: 'Autorize "jogar online" e a leitura da sua lista de Gamers na conexão com o Alvanista.',
       inputDelay: 'Atraso de input padrão',
       inputDelayDesc: 'Automático escolhe pelo ping. Um valor fixo troca fluidez por previsibilidade.',
       relayOnly: 'Nunca expor meu IP (só relay)',

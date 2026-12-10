@@ -2560,6 +2560,9 @@ const es: Messages = {
   },
   netplay: {
     playOnline: 'Jugar en línea',
+    authorizeAction: 'Autorizar juego en línea',
+    connectAction: 'Entrar para jugar en línea',
+    authorizingCancel: 'Autorizando... (Cancelar)',
     playOnlineHint: {
       needsAccount: 'Conecta tu cuenta de Alvanista para jugar en línea.',
       needsScope: 'Autoriza "jugar en línea" en la conexión con Alvanista.',
@@ -2636,6 +2639,11 @@ const es: Messages = {
     },
     settings: {
       title: 'Juego en línea',
+      accountTitle: 'Permiso en Alvanista',
+      authorizedBadge: 'Juego en línea autorizado en la cuenta {{name}}',
+      authorizedAnonBadge: 'Juego en línea autorizado en Alvanista',
+      needsAccountDesc: 'Conecta tu cuenta de Alvanista para invitar Gamers de tu red y recibir invitaciones de partida.',
+      needsScopeDesc: 'Autoriza "jugar en línea" y la lectura de tu lista de Gamers en la conexión con Alvanista.',
       inputDelay: 'Retraso de entrada predeterminado',
       inputDelayDesc: 'Automático elige según el ping. Un valor fijo cambia fluidez por previsibilidad.',
       relayOnly: 'Nunca exponer mi IP (solo relay)',

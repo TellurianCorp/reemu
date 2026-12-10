@@ -14,6 +14,8 @@ import { NetplayLobby } from './NetplayLobby'
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 const mocks = vi.hoisted(() => ({
+  alvanistaCachedStatus: vi.fn(),
+  alvanistaConnect: vi.fn(),
   alvanistaFriends: vi.fn(),
   netplayInvite: vi.fn(),
   netplayCancel: vi.fn(),
@@ -26,6 +28,8 @@ vi.mock('../../lib/tauri', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/tauri')>()
   return {
     ...actual,
+    alvanistaCachedStatus: mocks.alvanistaCachedStatus,
+    alvanistaConnect: mocks.alvanistaConnect,
     alvanistaFriends: mocks.alvanistaFriends,
     netplayInvite: mocks.netplayInvite,
     netplayCancel: mocks.netplayCancel,
@@ -60,6 +64,22 @@ describe('NetplayLobby', () => {
     useNetplayStore.setState({
       status: INITIAL_NETPLAY_STATUS,
       invite: null,
+    })
+    mocks.alvanistaCachedStatus.mockResolvedValue({
+      connected: true,
+      ended: false,
+      offline: false,
+      username: 'toymak3r',
+      avatar_url: null,
+      hero_url: null,
+      bio: null,
+      profile_url: null,
+      card: null,
+      fetched_at: 1,
+      connected_at: 1,
+      device_label: 'ReEmu',
+      save_sync: true,
+      scopes: ['profile:read', 'netplay', 'friends:read'],
     })
     mocks.getNetplaySettings.mockResolvedValue({
       inputDelay: 0,
@@ -269,5 +289,58 @@ describe('NetplayLobby', () => {
     expect(document.body.textContent).toContain(
       'Esse Gamer já está numa partida.',
     )
+  })
+
+  it('offers a direct authorization button when netplay scope is missing', async () => {
+    mocks.alvanistaCachedStatus.mockResolvedValue({
+      connected: true,
+      ended: false,
+      offline: false,
+      username: 'toymak3r',
+      avatar_url: null,
+      hero_url: null,
+      bio: null,
+      profile_url: null,
+      card: null,
+      fetched_at: 1,
+      connected_at: 1,
+      device_label: 'ReEmu',
+      save_sync: true,
+      scopes: ['profile:read'],
+    })
+    mocks.alvanistaConnect.mockResolvedValue({
+      connected: true,
+      ended: false,
+      offline: false,
+      username: 'toymak3r',
+      avatar_url: null,
+      hero_url: null,
+      bio: null,
+      profile_url: null,
+      card: null,
+      fetched_at: 2,
+      connected_at: 1,
+      device_label: 'ReEmu',
+      save_sync: true,
+      scopes: ['profile:read', 'netplay', 'friends:read'],
+    })
+    mocks.alvanistaFriends.mockResolvedValue([])
+
+    await renderLobby()
+
+    const authBtn = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((b) => b.textContent?.trim() === 'Autorizar jogar online')
+    expect(authBtn).toBeTruthy()
+
+    await act(async () => {
+      authBtn!.click()
+      await new Promise((r) => setTimeout(r, 20))
+    })
+
+    expect(mocks.alvanistaConnect).toHaveBeenCalledWith('pt-BR', false, [
+      'netplay',
+      'friends:read',
+    ])
   })
 })
