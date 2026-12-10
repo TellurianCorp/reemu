@@ -321,6 +321,42 @@ pub(crate) fn active_session_id<R: Runtime>(app: &AppHandle<R>) -> Option<String
     .flatten()
 }
 
+/// Devolve o `game_id` canônico enviado pelo host quando o convidado está abrindo
+/// a ROM local para aceitar o convite (ou já conectado na partida), alinhando os
+/// check-ins dos dois jogadores à mesma ficha do catálogo.
+pub(crate) fn invited_guest_game_id<R: Runtime>(
+    app: &AppHandle<R>,
+    rom_id: Option<&str>,
+) -> Option<String> {
+    let np = app.try_state::<NetplayState>()?;
+    let host_gid = {
+        let m = np.lock_match();
+        if m.role != Some(Role::Guest)
+            || !matches!(
+                m.phase,
+                NetplayPhase::Invited
+                    | NetplayPhase::Accepting
+                    | NetplayPhase::Connecting
+                    | NetplayPhase::Running
+            )
+        {
+            return None;
+        }
+        let gid = m.invite_game.as_ref().and_then(|g| g.game_id.clone())?;
+        if m.phase != NetplayPhase::Invited {
+            return Some(gid);
+        }
+        gid
+    };
+    let rid = rom_id?;
+    let matches_invite = np
+        .lock_invite()
+        .as_ref()
+        .and_then(|i| i.rom_id.as_deref())
+        .is_some_and(|inv_rom| inv_rom == rid);
+    matches_invite.then_some(host_gid)
+}
+
 /// Remove imediatamente qualquer pasta temporária de ROM recebida no netplay.
 pub(crate) fn clear_ephemeral_rom(app: &AppHandle) {
     if let Some(np) = app.try_state::<NetplayState>() {
@@ -553,17 +589,24 @@ pub(crate) fn installed_core_version(app: &AppHandle, core_id: &str) -> Option<S
     emu_session::core_version(&app.state::<AppState>().cores_dir, core_id)
 }
 
-/// Monta o corpo de criação da sessão a partir da ROM carregada e do jogo RA ativo.
+/// Monta o corpo de criação da sessão a partir da ROM carregada, do `game_id`
+/// mapeado na biblioteca do host e do jogo RA ativo.
 pub(crate) fn create_body_for(
     core_id: &str,
     core_version: &str,
     rom: &Rom,
+    game_id: Option<String>,
+    resolved_title: Option<String>,
     ra_game_id: Option<u32>,
     rom_offer: bool,
 ) -> CreateBody {
+    let game_title = resolved_title
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| crate::commands::rom_title(rom));
     CreateBody {
+        game_id,
         ra_game_id: ra_game_id.unwrap_or(0),
-        game_title: crate::commands::rom_title(rom),
+        game_title,
         system: rom.system_id.clone(),
         core_id: core_id.to_owned(),
         core_version: core_version.to_owned(),
@@ -712,11 +755,13 @@ pub async fn netplay_invite(
         .db
         .clone()
         .ok_or_else(|| "rom_missing".to_owned())?;
-    let rom = db::RomsRepo::new(pool)
+    let rom = db::RomsRepo::new(pool.clone())
         .get(&rom_id)
         .await
         .map_err(|_| "failed".to_owned())?
         .ok_or_else(|| "rom_missing".to_owned())?;
+    let (mapped_game_id, mapped_title, _) =
+        crate::gamelog::resolve_rom_mapping(&pool, &rom_id).await;
 
     let core_version = installed_core_version(&app, core_id).unwrap_or_default();
     let ra_game_id = app.state::<crate::ra::RaState>().active_game_id();
@@ -738,7 +783,15 @@ pub async fn netplay_invite(
         }
     };
 
-    let body = create_body_for(core_id, &core_version, &rom, ra_game_id, offer);
+    let body = create_body_for(
+        core_id,
+        &core_version,
+        &rom,
+        mapped_game_id,
+        mapped_title,
+        ra_game_id,
+        offer,
+    );
     let created = np.signaling.create(&body).await?;
 
     let was_hardcore = crate::ra::rearm_achievements(&app, false);
@@ -1331,9 +1384,18 @@ mod tests {
     #[test]
     fn create_body_takes_md5_title_and_system_from_the_rom() {
         let rom = sample_rom();
-        let b = create_body_for("snes9x_libretro", "1.63", &rom, Some(228), true);
+        let b = create_body_for(
+            "snes9x_libretro",
+            "1.63",
+            &rom,
+            Some("020b5499-ccb5-48d6-b5c7-eb7fff60c502".into()),
+            Some("Super Mario Kart".into()),
+            Some(232),
+            true,
+        );
         assert_eq!(
             (
+                b.game_id.as_deref(),
                 b.ra_game_id,
                 b.system.as_str(),
                 b.content_md5.as_str(),
@@ -1342,15 +1404,25 @@ mod tests {
                 b.rom_offer,
             ),
             (
-                228,
+                Some("020b5499-ccb5-48d6-b5c7-eb7fff60c502"),
+                232,
                 "snes",
                 "0123456789abcdef0123456789abcdef",
                 "1.63",
-                "Super Metroid",
+                "Super Mario Kart",
                 true,
             )
         );
-        let b2 = create_body_for("snes9x_libretro", "1.63", &rom_without_md5(), None, false);
+        let b2 = create_body_for(
+            "snes9x_libretro",
+            "1.63",
+            &rom_without_md5(),
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(b2.game_id, None);
         assert_eq!(b2.content_md5, "");
         assert_eq!(b2.ra_game_id, 0);
         assert_eq!(b2.game_title, "super_metroid");

@@ -957,7 +957,7 @@ async fn has_gamelog_scope(alva: &Alvanista) -> bool {
     st.connected && !st.ended && st.scopes.iter().any(|s| s == "gamelog")
 }
 
-async fn resolve_rom_mapping(
+pub(crate) async fn resolve_rom_mapping(
     pool: &db::Db,
     rom_id: &str,
 ) -> (Option<String>, Option<String>, Option<String>) {
@@ -1232,10 +1232,13 @@ async fn attach_item_to_active_session<R: tauri::Runtime>(
 /// Chamado em `load_game` quando qualquer ROM abre.
 pub async fn on_game_launched(app: &AppHandle, rom_id: Option<&str>) {
     let state = app.state::<AppState>();
-    let (game_id, game_title, system_id) = match (state.db.as_ref(), rom_id) {
+    let (mut game_id, game_title, system_id) = match (state.db.as_ref(), rom_id) {
         (Some(pool), Some(rid)) => resolve_rom_mapping(pool, rid).await,
         _ => (None, None, None),
     };
+    if let Some(host_gid) = crate::netplay::invited_guest_game_id(app, rom_id) {
+        game_id = Some(host_gid);
+    }
     let ra_hardcore = app
         .try_state::<crate::ra::RaState>()
         .is_some_and(|r| r.is_hardcore_active());
