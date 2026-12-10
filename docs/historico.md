@@ -602,7 +602,9 @@ Infra:
         fim da validade e nunca antes de 5 min depois de a credencial em uso
         entrar em uso. Ela só troca por uma credencial que acabe depois da em
         uso, comparando as duas horas como o servidor as mandou; uma que não
-        rende mais é uma renovação que falhou, e a seguinte sai 30 s depois.
+        rende mais é uma renovação que falhou, e a seguinte sai 30 s depois,
+        só se a credencial em uso ainda valer nesse instante pelo relógio
+        local; vencida, não há nova tentativa.
         Uma troca que dá certo apaga a falha da troca anterior.
       - Um fim fica até alguém agir: uma releitura dos fatos só o troca por
         uma parada local e não consulta o plano; só o "tentar de novo"
@@ -702,7 +704,12 @@ Infra:
       resposta, ou o servidor mandar a duração) não foi feita.
     - Uma queda que dura mais que a espera do servidor pelo sinal encerra a
       transmissão: quando o servidor já a encerrou, o pedido de reconexão
-      abriria outra, e o ReEmu fecha essa e termina. Recomeçar pede um toque.
+      abre outra. Se a resposta chega dentro da janela de 30 s, o ReEmu fecha
+      essa e termina; se chega depois, o ReEmu já desistiu e a descarta sem
+      ler, a transmissão que o pedido abriu fica pendente no servidor, sem
+      vídeo, até ele cortá-la por nunca ter começado (até 60 s), e o cartão
+      mostra o fim pelo servidor (o genérico, quando o `current` já mostra a
+      nova) em vez de "conexão perdida". Recomeçar pede um toque.
     - Uma nova tentativa menos de 60 s depois de uma partida abandonada pode
       receber a mesma transmissão pendente, com o que sobrou da janela, e
       terminar como nunca iniciada.
@@ -792,10 +799,10 @@ Infra:
       `Disconnected` continua dele.
     - O recurso WHIP é apagado quando a sessão que o guarda é solta, em
       qualquer saída depois de o servidor dar o recurso, inclusive quando a
-      `Pipeline` é solta sem `stop` (os dois casos em que ele fica no servidor
-      estão nos limites abaixo). `stop_detached` faz a parada local sem
-      esperar o DELETE, que segue sozinho; o gatilho de desenvolvimento a usa
-      ao descarregar o jogo e ao sair do app.
+      `Pipeline` é solta sem `stop` (os casos em que ele fica no servidor estão
+      nos limites abaixo; um deles foi fechado depois). `stop_detached` faz a
+      parada local sem esperar o DELETE, que segue sozinho; o gatilho de
+      desenvolvimento a usa ao descarregar o jogo e ao sair do app.
     - O publicador pode ser trocado com o codificador rodando
       (`Pipeline::swap_publisher`): o FFmpeg, o alimentador e as portas locais
       ficam, a mídia passa para a sessão nova e o recurso antigo é apagado. A
