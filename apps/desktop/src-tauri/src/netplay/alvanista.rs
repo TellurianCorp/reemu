@@ -40,7 +40,7 @@ pub struct Accepted {
     pub host: NetplayPeerDto,
 }
 
-/// Corpo enviado pelo host na criação da sessão (`rom_offer` é sempre `false`).
+/// Corpo enviado pelo host na criação da sessão.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateBody {
     pub ra_game_id: u32,
@@ -49,6 +49,7 @@ pub struct CreateBody {
     pub core_id: String,
     pub core_version: String,
     pub content_md5: String,
+    pub rom_offer: bool,
 }
 
 /// Abstração da sinalização para o `NetplayState` e testes futuros.
@@ -121,7 +122,7 @@ impl Signaling for AlvanistaSignaling {
                 "core_id": body.core_id,
                 "core_version": body.core_version,
                 "content_md5": body.content_md5,
-                "rom_offer": false,
+                "rom_offer": body.rom_offer,
             });
             let val = self
                 .send(
@@ -337,6 +338,7 @@ mod tests {
             core_id: "snes9x".into(),
             core_version: "1.63".into(),
             content_md5: "0123456789abcdef0123456789abcdef".into(),
+            rom_offer: false,
         }
     }
 
@@ -384,6 +386,34 @@ mod tests {
         assert_eq!(c.session_id, "s1");
         assert!(!c.game_id_known);
         assert_eq!(c.relay.as_ref().unwrap().urls.len(), 2);
+        drop(srv);
+    }
+
+    #[tokio::test]
+    async fn create_forwards_rom_offer_when_enabled() {
+        let (srv, client) = fake_api(|req| match (req.method.as_str(), req.url.path()) {
+            ("POST", "/api/partner/v1/netplay/sessions") => {
+                let b: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(b["rom_offer"], true);
+                (
+                    201,
+                    json!({
+                        "session_id": "s2",
+                        "expires_at": "2026-12-07T12:10:00Z",
+                        "game_id": "11111111-1111-1111-1111-111111111111",
+                        "relay": null
+                    }),
+                )
+            }
+            _ => (404, json!({})),
+        })
+        .await;
+        let s = AlvanistaSignaling::new(client);
+        let mut body = sample_body();
+        body.rom_offer = true;
+        let c = s.create(&body).await.unwrap();
+        assert_eq!(c.session_id, "s2");
+        assert!(c.game_id_known);
         drop(srv);
     }
 
