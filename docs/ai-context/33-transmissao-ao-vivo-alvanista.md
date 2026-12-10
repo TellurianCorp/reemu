@@ -803,6 +803,11 @@ Cada item vale sozinho.
 - **A resposta do `start` muda a vista (endereço da página, limites) sem
   evento;** a interface a recebe no evento seguinte.
 - **"Tentar de novo" só volta a `Ready`.** Transmitir pede um segundo toque.
+- **Entrar no ar não é anunciado a leitores de tela.** A linha de fase fica
+  vazia no ar, e o "AO VIVO" está fora dela.
+- **Os 600 ms sem efeito contam do toque,** não do aparecimento do botão novo:
+  quando o comando demora quase isso, um segundo toque logo depois cai no
+  botão contrário.
 - **O som e o aviso de fim só saem quando a transmissão deixa `live` ou
   `reconnecting`.** Uma partida que falha em `starting` ou `awaitingVideo` não
   toca nada; o cartão mostra o motivo.
@@ -899,5 +904,6 @@ o mesmo arranjo:
   ponta a resposta veio no mesmo segundo.
 - **Duas das correções feitas depois da revisão** (o relógio com horas e o nome
   do serviço real em outra caixa) só têm testes automáticos; não rodaram no
-  app. A linha de fase não foi ouvida num leitor de tela.
+  app. A linha de fase não foi ouvida num leitor de tela, e o foco não foi
+  exercitado com um controle de verdade.
 - **Linux e macOS fora da CI,** e uma máquina com uma placa de vídeo só.

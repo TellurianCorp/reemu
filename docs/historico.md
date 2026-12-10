@@ -604,8 +604,7 @@ Infra:
         transmissão (`gamelog_set_prefs` chama
         `live::notify_gamelog_prefs_changed`), e o cartão sai do bloqueio ou
         volta a ele na hora;
-      - a cada troca de fase, o foco que estava no cartão fica nele (teclado e
-        controle);
+      - a cada troca de fase, o foco que estava no cartão fica nele;
       - a linha de fase é uma região `role="status"` só, sempre presente,
         para que a troca seja anunciada;
       - um botão do cartão fica sem efeito por 600 ms depois do toque, para
@@ -700,7 +699,7 @@ Infra:
       o DELETE do recurso saiu e foi respondido antes de o processo terminar,
       em 0,4 s; a resposta foi 404, que o cliente aceita, porque o Alvanista
       de teste local derruba o caminho ao receber o `live/end`. O log dessa
-      rodada também não tem nenhum dos segredos conferidos abaixo.
+      rodada também não tem nenhum dos segredos conferidos acima.
     - Testes automáticos, depois das correções: `cargo test -p reemu-desktop
       live::` com 219 passando, 0 falhando e 10 ignorados; os do chaveiro e os
       do Meu Log tocados pela correção passando; no Vitest, os 66 testes do
@@ -739,7 +738,8 @@ Infra:
       depuração.
     - Das correções feitas depois da revisão, o relógio com horas e o nome do
       serviço real do chaveiro em outra caixa só têm testes automáticos. A
-      linha de fase não foi ouvida num leitor de tela.
+      linha de fase não foi ouvida num leitor de tela, e o foco não foi
+      exercitado com um controle de verdade.
     - O fechamento do aplicativo com um DELETE que demora a responder.
     - Linux e macOS fora da CI; a máquina de uma placa de vídeo só, agora que o
       cartão mostra a marca de jogo desenhado pela placa como bloqueio.
