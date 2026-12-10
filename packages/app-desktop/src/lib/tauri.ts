@@ -2449,8 +2449,11 @@ export const netplaySetInputDelay = (frames: number) =>
   invoke<void>('netplay_set_input_delay', { frames })
 export const netplaySwapSides = () => invoke<void>('netplay_swap_sides')
 export const netplayState = () => invoke<NetplayStatusDto>('netplay_state')
-export const netplayCoreVerified = (coreId: string) =>
-  invoke<NetplayVerifiedDto | null>('netplay_core_verified', { coreId })
+export const netplayCoreVerified = (coreId: string, romId?: string | null) =>
+  invoke<NetplayVerifiedDto | null>('netplay_core_verified', {
+    coreId,
+    romId: romId ?? null,
+  })
 export const getNetplaySettings = () => invoke<NetplaySettings>('get_netplay_settings')
 export const setNetplaySettings = (settings: NetplaySettings) =>
   invoke<NetplaySettings>('set_netplay_settings', { settings })

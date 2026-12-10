@@ -71,6 +71,8 @@ describe('NetplayLobby', () => {
       libraryVersion: '1.63',
       testedOn: '2026-12-04',
       notes: '',
+      singlePort: false,
+      hasRtc: false,
     })
     mocks.netplayCancel.mockResolvedValue(undefined)
     mocks.netplaySetInputDelay.mockResolvedValue(undefined)

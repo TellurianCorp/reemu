@@ -40,12 +40,55 @@ describe('NetplayGameCard', () => {
           libraryVersion: '1.63',
           testedOn: '2026-12-01',
           notes: '',
+          singlePort: false,
+          hasRtc: false,
         }}
         gameIdKnown
       />,
     )
     expect(host.textContent).toContain('Verificado na 1.63')
     expect(host.textContent).toContain('diferente da verificada')
+    expect(host.textContent).not.toContain('revezamento')
+    expect(host.textContent).not.toContain('relógio')
+    await unmount()
+  })
+
+  it('shows single-port and cartridge-RTC notes only when flagged', async () => {
+    const { host, rerender, unmount } = await mount(
+      <NetplayGameCard
+        coreId="sameboy_libretro"
+        coreVersion="1.0.5"
+        verified={{
+          coreId: 'sameboy_libretro',
+          libraryVersion: '1.0.5',
+          testedOn: '2026-12-04',
+          notes: '',
+          singlePort: true,
+          hasRtc: false,
+        }}
+        gameIdKnown
+      />,
+    )
+    expect(host.textContent).toContain('revezamento')
+    expect(host.textContent).not.toContain('relógio')
+
+    await rerender(
+      <NetplayGameCard
+        coreId="sameboy_libretro"
+        coreVersion="1.0.5"
+        verified={{
+          coreId: 'sameboy_libretro',
+          libraryVersion: '1.0.5',
+          testedOn: '2026-12-04',
+          notes: '',
+          singlePort: true,
+          hasRtc: true,
+        }}
+        gameIdKnown
+      />,
+    )
+    expect(host.textContent).toContain('revezamento')
+    expect(host.textContent).toContain('relógio')
     await unmount()
   })
 
@@ -55,6 +98,8 @@ describe('NetplayGameCard', () => {
       libraryVersion: '1.63',
       testedOn: '2026-12-01',
       notes: '',
+      singlePort: false,
+      hasRtc: false,
     }
     const { host, rerender, unmount } = await mount(
       <NetplayGameCard

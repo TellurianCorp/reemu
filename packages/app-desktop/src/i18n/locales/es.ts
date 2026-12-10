@@ -2585,8 +2585,8 @@ const es: Messages = {
       verified: 'Verificado en {{version}} el {{date}}',
       versionMismatch: 'Tu versión del núcleo ({{have}}) es distinta de la verificada ({{want}}). La partida puede perder sincronía.',
       noGameId: 'Este juego no fue identificado en Alvanista: la partida ocurre, pero no genera tarjeta en el feed.',
-      singlePort: 'Solo el control 1 de cada lado juega en esta partida.',
-      rtcNote: 'Los juegos con reloj interno pueden divergir entre los dos equipos.',
+      singlePort: 'Partida por turnos: este sistema tiene un solo puerto (el invitado mira en el puerto 2).',
+      rtcNote: 'Este juego tiene reloj; la partida puede resincronizarse.',
     },
     invite: {
       title: 'Invitación para jugar en línea',

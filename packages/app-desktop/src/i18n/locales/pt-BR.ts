@@ -2586,8 +2586,8 @@ const ptBR = {
       verified: 'Verificado na {{version}} em {{date}}',
       versionMismatch: 'Sua versão do core ({{have}}) é diferente da verificada ({{want}}). A partida pode dessincronizar.',
       noGameId: 'Este jogo não foi identificado no Alvanista: a partida acontece, mas não vira cartão no feed.',
-      singlePort: 'Só o controle 1 de cada lado joga nesta partida.',
-      rtcNote: 'Jogos com relógio interno podem divergir entre as duas máquinas.',
+      singlePort: 'Partida em revezamento: este sistema tem uma porta só (o convidado assiste na porta 2).',
+      rtcNote: 'Este jogo tem relógio; a partida pode ressincronizar.',
     },
     invite: {
       title: 'Convite para jogar online',

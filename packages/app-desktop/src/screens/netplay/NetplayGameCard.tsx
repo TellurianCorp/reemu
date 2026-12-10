@@ -90,11 +90,13 @@ export function NetplayGameCard({
         </MessageBar>
       )}
 
-      <div className={s.notes}>
-        <Caption1>{t('netplay.card.singlePort')}</Caption1>
-        <Caption1>{t('netplay.card.rtcNote')}</Caption1>
-        {verified?.notes ? <Caption1>{verified.notes}</Caption1> : null}
-      </div>
+      {(verified?.singlePort || verified?.hasRtc || Boolean(verified?.notes)) && (
+        <div className={s.notes}>
+          {verified?.singlePort ? <Caption1>{t('netplay.card.singlePort')}</Caption1> : null}
+          {verified?.hasRtc ? <Caption1>{t('netplay.card.rtcNote')}</Caption1> : null}
+          {verified?.notes ? <Caption1>{verified.notes}</Caption1> : null}
+        </div>
+      )}
     </Card>
   )
 }

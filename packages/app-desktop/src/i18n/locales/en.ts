@@ -2585,8 +2585,8 @@ const en: Messages = {
       verified: 'Verified on {{version}} on {{date}}',
       versionMismatch: 'Your core version ({{have}}) differs from the verified one ({{want}}). The match may desync.',
       noGameId: 'This game was not identified on Alvanista: the match works, but no feed card will be created.',
-      singlePort: 'Only controller 1 on each side plays in this match.',
-      rtcNote: 'Games with an internal clock may diverge between the two machines.',
+      singlePort: 'Turn-taking match: this system has a single controller port (the guest watches on port 2).',
+      rtcNote: 'This game has an internal clock; the match may resync.',
     },
     invite: {
       title: 'Online play invite',

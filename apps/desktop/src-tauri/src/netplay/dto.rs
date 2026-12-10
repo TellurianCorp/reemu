@@ -109,6 +109,8 @@ pub struct NetplayVerifiedDto {
     pub library_version: String,
     pub tested_on: String,
     pub notes: String,
+    pub single_port: bool,
+    pub has_rtc: bool,
 }
 
 /// Configurações de jogo online guardadas em `app-settings.json`.

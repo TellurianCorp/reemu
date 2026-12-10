@@ -138,8 +138,8 @@ export function NetplayLobby({
   })
 
   const verifiedQuery = useQuery({
-    queryKey: ['netplay-core-verified', coreId],
-    queryFn: () => netplayCoreVerified(coreId),
+    queryKey: ['netplay-core-verified', coreId, romId],
+    queryFn: () => netplayCoreVerified(coreId, romId),
     enabled: open && Boolean(coreId),
     staleTime: Infinity,
     retry: false,

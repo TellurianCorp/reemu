@@ -3,4 +3,4 @@
 /**
  * Ficha de um core verificado para jogar online, como o lobby mostra.
  */
-export type NetplayVerifiedDto = { coreId: string, libraryVersion: string, testedOn: string, notes: string, };
+export type NetplayVerifiedDto = { coreId: string, libraryVersion: string, testedOn: string, notes: string, singlePort: boolean, hasRtc: boolean, };

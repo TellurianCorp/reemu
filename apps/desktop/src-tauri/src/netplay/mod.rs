@@ -9,7 +9,9 @@ pub mod flow;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use core_catalog::netplay::{netplay_verified, NetplayVerified};
+use core_catalog::netplay::{
+    core_is_single_port, is_single_port_system, netplay_verified, NetplayVerified,
+};
 use domain::library::{Rom, RomRepository as _};
 use emu_session::{NetplayEvent, NetplayPrepareArgs, NetplaySink};
 use serde_json::Value;
@@ -896,14 +898,39 @@ pub fn netplay_state(app: AppHandle) -> NetplayStatusDto {
     app.state::<NetplayState>().lock_match().status()
 }
 
-#[tauri::command]
-pub fn netplay_core_verified(core_id: String) -> Option<NetplayVerifiedDto> {
-    netplay_verified(&core_id).map(|v| NetplayVerifiedDto {
+fn verified_dto(v: &NetplayVerified, rom: Option<&Rom>) -> NetplayVerifiedDto {
+    let single_port =
+        core_is_single_port(v.core_id) || rom.is_some_and(|r| is_single_port_system(&r.system_id));
+    let has_rtc = rom.is_some_and(|r| {
+        library_scan::cartridge_has_rtc(std::path::Path::new(&r.file_path), &r.system_id)
+    });
+    NetplayVerifiedDto {
         core_id: v.core_id.to_owned(),
         library_version: v.library_version.to_owned(),
         tested_on: v.tested_on.to_owned(),
         notes: v.notes.to_owned(),
-    })
+        single_port,
+        has_rtc,
+    }
+}
+
+#[tauri::command]
+pub async fn netplay_core_verified(
+    app: AppHandle,
+    core_id: String,
+    rom_id: Option<String>,
+) -> Option<NetplayVerifiedDto> {
+    let v = netplay_verified(&core_id)?;
+    let rom = match (
+        rom_id.as_deref().filter(|s| !s.is_empty()),
+        app.state::<AppState>().db.clone(),
+    ) {
+        (Some(id), Some(pool)) => db::RomsRepo::new(pool).get(id).await.ok().flatten(),
+        _ => None,
+    };
+    tokio::task::spawn_blocking(move || verified_dto(v, rom.as_ref()))
+        .await
+        .ok()
 }
 
 #[cfg(test)]
@@ -988,5 +1015,33 @@ mod tests {
         assert_eq!(delay_until(None), HOST_INVITE_TTL);
         assert_eq!(delay_until(Some("invalido")), HOST_INVITE_TTL);
         assert_eq!(delay_until(Some("2020-01-01T00:00:00Z")), Duration::ZERO);
+    }
+
+    #[test]
+    fn verified_dto_marks_single_port_and_cartridge_rtc_only_when_applicable() {
+        let snes = netplay_verified("snes9x_libretro").expect("snes9x verificado");
+        let dto_snes = verified_dto(snes, Some(&sample_rom()));
+        assert!(!dto_snes.single_port);
+        assert!(!dto_snes.has_rtc);
+
+        let dir = tempfile::tempdir().unwrap();
+        let crystal_path = dir.path().join("crystal.gbc");
+        let mut gb_header = vec![0u8; 0x0150];
+        gb_header[0x0147] = 0x10;
+        std::fs::write(&crystal_path, gb_header).unwrap();
+        let crystal = Rom {
+            file_path: crystal_path.to_string_lossy().into_owned(),
+            system_id: "gbc".into(),
+            ..sample_rom()
+        };
+
+        let sameboy = netplay_verified("sameboy_libretro").expect("sameboy verificado");
+        let dto_crystal = verified_dto(sameboy, Some(&crystal));
+        assert!(dto_crystal.single_port);
+        assert!(dto_crystal.has_rtc);
+
+        let dto_no_rom = verified_dto(sameboy, None);
+        assert!(dto_no_rom.single_port);
+        assert!(!dto_no_rom.has_rtc);
     }
 }
