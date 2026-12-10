@@ -651,9 +651,11 @@ Infra:
       estado e sem pedido novo. Congelado por 28 s: "Reconectando" aos 24 s,
       um segundo pedido de abertura, a troca de publicador e de volta ao ar
       com o mesmo processo do codificador.
-    - A renovação da credencial no plano sem limite: o segundo pedido saiu
-      300 s depois do primeiro, a troca de publicador não tirou a transmissão
-      do ar, e o publicador antigo terminou com 0 pacotes descartados. Uma
+    - A renovação da credencial no plano sem limite, com uma credencial de
+      320 s: o segundo pedido saiu 300 s depois do primeiro (o piso de 5 min;
+      só pela antecedência ele sairia aos 20 s), a troca de publicador não
+      tirou a transmissão do ar, e o publicador antigo terminou com 0 pacotes
+      descartados. Uma
       renovação que o servidor não estende: um pedido só, um aviso no log,
       nenhuma troca, e a transmissão seguiu no ar.
     - O servidor encerra e o ReEmu fica sabendo pela consulta de estado: a
@@ -686,6 +688,19 @@ Infra:
       servidor de teste local; atrasa só a resposta de uma rota, processando o
       pedido na chegada, para reproduzir a reconexão que responde tarde; e
       conta os espectadores pelos leitores do servidor de teste local.
+    - Depois das correções da revisão, uma segunda rodada curta no aplicativo,
+      no commit delas e com o mesmo arranjo. Gravar a preferência de check-in
+      automático com o painel aberto levou o cartão ao bloqueio sem pedido ao
+      servidor, e de volta a "Transmitir" com uma consulta ao plano, sem
+      reabrir o painel. O foco passou do botão tocado para o que entra no
+      lugar dele nas três trocas, sem cair fora do cartão, e um segundo toque
+      200 ms depois do primeiro não fez nada. A linha de fase é uma região só,
+      vazia e sem altura no ar. Fechar e reabrir o painel depois de encerrar
+      manteve o motivo do fim. Ao sair do aplicativo com a transmissão no ar,
+      o DELETE do recurso saiu e foi respondido antes de o processo terminar,
+      em 0,4 s; a resposta foi 404, que o cliente aceita, porque o Alvanista
+      de teste local derruba o caminho ao receber o `live/end`. O log dessa
+      rodada também não tem nenhum dos segredos conferidos abaixo.
     - Testes automáticos, depois das correções: `cargo test -p reemu-desktop
       live::` com 219 passando, 0 falhando e 10 ignorados; os do chaveiro e os
       do Meu Log tocados pela correção passando; no Vitest, os 66 testes do
@@ -722,8 +737,10 @@ Infra:
     - A troca do serviço do chaveiro num build de lançamento: a leitura da
       variável está atrás de `debug_assertions`, e os testes rodam em
       depuração.
-    - As correções feitas depois da revisão só têm testes automáticos;
-      nenhuma rodou no aplicativo.
+    - Das correções feitas depois da revisão, o relógio com horas e o nome do
+      serviço real do chaveiro em outra caixa só têm testes automáticos. A
+      linha de fase não foi ouvida num leitor de tela.
+    - O fechamento do aplicativo com um DELETE que demora a responder.
     - Linux e macOS fora da CI; a máquina de uma placa de vídeo só, agora que o
       cartão mostra a marca de jogo desenhado pela placa como bloqueio.
 - **2026-12-07 — Transmissão ao vivo pelo Alvanista: sessão e permissão

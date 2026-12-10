@@ -850,6 +850,24 @@ transmissão no ar:
 - os logs de todas as sessões, sem credencial, endereço ou porta de publicação,
   detalhe de ICE ou de SDP.
 
+Uma segunda rodada, curta, no commit das correções feitas depois da revisão, com
+o mesmo arranjo:
+
+- gravar a preferência de check-in automático com o painel aberto: o cartão foi
+  ao bloqueio sem pedido ao servidor e voltou a "Transmitir" com uma consulta
+  ao plano, sem reabrir o painel;
+- o foco: do botão tocado para o que entra no lugar dele ("Transmitir" para
+  "Encerrar", "Encerrar" para "Tentar de novo", "Tentar de novo" para
+  "Transmitir"), sem cair fora do cartão, e um segundo toque 200 ms depois do
+  primeiro não fez nada;
+- a linha de fase: uma região só em todas as fases, vazia e sem altura no ar;
+- o fim que sobrevive à releitura dos fatos: fechar e reabrir o painel depois
+  de encerrar manteve o motivo, e o plano só foi consultado no toque;
+- o DELETE do recurso ao sair do app com a transmissão no ar: saiu e foi
+  respondido antes de o processo terminar, em 0,4 s. A resposta foi 404, que o
+  cliente aceita, porque o Alvanista de teste local derruba o caminho ao
+  receber o `live/end`.
+
 ### O que não foi verificado
 
 - **Nada foi exercitado contra o Alvanista de produção:** as rotas, os códigos de
@@ -877,9 +895,9 @@ transmissão no ar:
 - **O caminho de vídeo por canvas** na medida de custo no jogo.
 - **A troca do serviço do chaveiro num build de lançamento:** a leitura da
   variável está atrás de `debug_assertions`, e os testes rodam em depuração.
-- **As correções feitas depois da ponta a ponta** (o cartão que acompanha a
-  preferência de check-in automático, o foco que volta ao cartão, a linha de
-  fase anunciada, os botões sem efeito logo depois de um toque, o relógio com
-  horas, o nome do serviço real em outra caixa) só têm testes automáticos;
-  não rodaram no app.
+- **O fechamento do app com um DELETE que demora a responder:** na ponta a
+  ponta a resposta veio no mesmo segundo.
+- **Duas das correções feitas depois da revisão** (o relógio com horas e o nome
+  do serviço real em outra caixa) só têm testes automáticos; não rodaram no
+  app. A linha de fase não foi ouvida num leitor de tela.
 - **Linux e macOS fora da CI,** e uma máquina com uma placa de vídeo só.
