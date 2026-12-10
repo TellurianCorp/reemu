@@ -14,7 +14,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { FullscreenDialog } from '../../components/FullscreenDialog'
-import { SelectBlock } from '../../components/SettingBlock'
+import { SelectBlock, ToggleBlock } from '../../components/SettingBlock'
 import { errorText } from '../../lib/errors'
 import {
   alvanistaFriends,
@@ -126,6 +126,7 @@ export function NetplayLobby({
 
   const [search, setSearch] = useState('')
   const [delayOverride, setDelayOverride] = useState<number | null>(null)
+  const [romOfferOverride, setRomOfferOverride] = useState<boolean | null>(null)
   const [invitingId, setInvitingId] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -163,6 +164,8 @@ export function NetplayLobby({
   }, [open, isHosting])
 
   const selectedDelay = delayOverride ?? settingsQuery.data?.inputDelay ?? 0
+  const romOffer =
+    romOfferOverride ?? settingsQuery.data?.romOfferDefault ?? false
 
   const delayOptions = useMemo(
     () => [
@@ -197,7 +200,7 @@ export function NetplayLobby({
     setErrorMsg(null)
     setInvitingId(friend.id)
     setNowMs(Date.now())
-    void netplayInvite(friend.id, romId)
+    void netplayInvite(friend.id, romId, romOffer)
       .catch((err: unknown) => {
         const translate = t as unknown as (k: string) => string
         setErrorMsg(friendlyNetplayError(err, translate))
@@ -274,6 +277,21 @@ export function NetplayLobby({
                 onChange={handleDelayChange}
               />
             </div>
+
+            <ToggleBlock
+              label={t('netplay.lobby.romOfferLabel')}
+              checked={romOffer}
+              busy={invitingId !== null}
+              onChange={setRomOfferOverride}
+            />
+
+            {romOffer && (
+              <MessageBar intent="info">
+                <MessageBarBody>
+                  {t('netplay.lobby.romOfferNotice')}
+                </MessageBarBody>
+              </MessageBar>
+            )}
 
             {friendsQuery.isSuccess && (friendsQuery.data?.length ?? 0) === 0 ? (
               <Caption1 className={s.muted}>{t('netplay.lobby.noFriends')}</Caption1>

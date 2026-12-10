@@ -215,7 +215,7 @@ export function PauseMenu({
   const stateList = useQuery({
     queryKey: ["save-states", romId],
     queryFn: () => listSaveStates(romId),
-    enabled: open,
+    enabled: open && Boolean(romId),
     retry: false,
   });
   const loadAny = useMutation({
