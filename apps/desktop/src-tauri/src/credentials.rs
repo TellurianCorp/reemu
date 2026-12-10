@@ -25,10 +25,16 @@ const SERVICE: &str = "com.reemu.desktop";
 const SERVICE_VAR: &str = "REEMU_KEYRING_SERVICE";
 
 /// Decide o nome do serviço no chaveiro. Em release é sempre o padrão; em
-/// debug, um valor preenchido (sem os espaços das pontas) o substitui.
+/// debug, um valor preenchido (sem os espaços das pontas) o substitui. Um valor
+/// igual ao padrão sem diferenciar maiúsculas de minúsculas conta como não
+/// definido: o Gerenciador de Credenciais do Windows pode comparar os nomes sem
+/// diferenciar caixa, e esse valor tocaria a conta instalada sem a linha de
+/// aviso no log que diz o contrário.
 fn service_from(debug: bool, over: Option<&str>) -> String {
     match over.map(str::trim) {
-        Some(name) if debug && !name.is_empty() => name.to_owned(),
+        Some(name) if debug && !name.is_empty() && !name.eq_ignore_ascii_case(SERVICE) => {
+            name.to_owned()
+        }
         _ => SERVICE.to_owned(),
     }
 }
@@ -982,6 +988,24 @@ mod tests {
     fn a_blank_variable_is_ignored() {
         assert_eq!(service_from(true, Some("")), "com.reemu.desktop");
         assert_eq!(service_from(true, Some("   ")), "com.reemu.desktop");
+    }
+
+    /// O nome resolvido é exatamente o padrão, então a linha de aviso não sai: ninguém lê no log
+    /// que a instância está isolada quando ela pode estar tocando a conta instalada.
+    #[test]
+    fn the_real_name_in_other_case_counts_as_not_set() {
+        for name in [
+            "COM.REEMU.DESKTOP",
+            "Com.ReEmu.Desktop",
+            "  com.reemu.DESKTOP\t",
+            "com.reemu.desktop",
+        ] {
+            assert_eq!(service_from(true, Some(name)), SERVICE, "{name:?}");
+        }
+        assert_eq!(
+            service_from(true, Some("com.reemu.desktop-teste")),
+            "com.reemu.desktop-teste"
+        );
     }
 
     #[test]
