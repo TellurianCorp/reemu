@@ -433,7 +433,9 @@ pub(super) fn pump_ping_keepalive(link: &Link) -> bool {
     heard
 }
 
-/// Convidado sem a ROM local: recebe o `Hello` do host, envia `RequestRom`,
+/// Convidado sem a ROM local: envia `RequestRom` assim que o link abre (no QUIC
+/// o `accept_bi` do host só acorda quando o convidado escreve o primeiro quadro
+/// no stream bidirecional), recebe `Hello`, `Manifest`, `Options` e `Rom`,
 /// acompanha o progresso em `TransferProgress { what: Rom }`, responde a `Ping`
 /// com `Pong` e confere tamanho + hashes contra o `Manifest` antes de devolver
 /// os bytes ao pai via `NeedsLoad`.
@@ -444,6 +446,10 @@ fn fetch_offered_rom(
 ) -> Result<RomFetchOutcome, String> {
     const TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
     const SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
+
+    link.ctrl_tx
+        .send(encode_control(&Control::RequestRom))
+        .map_err(|_| "netplay: o link com o host caiu".to_string())?;
 
     let started = Instant::now();
     let mut last_heard = started;
@@ -498,9 +504,6 @@ fn fetch_offered_rom(
                             }
                             if host_hello.is_none() {
                                 host_hello = Some(remote);
-                                link.ctrl_tx
-                                    .send(encode_control(&Control::RequestRom))
-                                    .map_err(|_| "netplay: o link com o host caiu".to_string())?;
                             }
                         }
                         Control::Manifest(m) => {
