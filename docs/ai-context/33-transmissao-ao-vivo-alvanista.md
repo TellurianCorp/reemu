@@ -14,8 +14,9 @@ texto mais antigo discordar, vale o código.
 > sessão com o Alvanista (a máquina de estados e o condutor, em
 > `apps/desktop/src-tauri/src/live/`) e a interface (o cartão no painel do Meu
 > Log e os avisos). Os testes automáticos rodam na CI. A ponta a ponta local,
-> com um Alvanista de teste e o servidor de teste local, ainda não rodou, e a
-> função nunca foi exercitada contra o Alvanista de produção.
+> com um Alvanista de teste local e o servidor de teste local, rodou em
+> 2026-12-10 numa máquina Windows (o que ela mediu e o que ficou de fora estão
+> na seção 8). A função nunca foi exercitada contra o Alvanista de produção.
 >
 > **Escopo:** a função só lê o quadro de CPU que os dois pontos de captura já
 > recebem e as amostras do som do jogo (`audio-desktop::tap`). Não muda o
@@ -31,9 +32,10 @@ Com um jogo aberto, o painel do Meu Log mostra o cartão "Transmitir ao vivo"
 (`packages/app-desktop/src/components/LiveBroadcastCard.tsx`, montado em
 `GameLogPanel.tsx` só quando há jogo). Um toque em "Transmitir" abre a
 transmissão no Alvanista. No ar, o cartão mostra o relógio (o tempo que falta
-quando o servidor marca um fim, o tempo no ar quando não marca), quantas
-pessoas assistem, "Encerrar" e "Abrir a página da live", que abre no navegador a
-página que o Alvanista devolveu. O começo, o fim e os 30 s finais de uma
+quando o servidor marca um fim, o tempo no ar quando não marca; `mm:ss` abaixo
+de uma hora e `h:mm:ss` dela em diante), quantas pessoas assistem, "Encerrar" e
+"Abrir a página da live", que abre no navegador a página que o Alvanista
+devolveu. O começo, o fim e os 30 s finais de uma
 transmissão com fim marcado também tocam um som e mostram um aviso em qualquer
 tela do app, conforme as preferências de sons da interface e de avisos
 (`packages/app-desktop/src/hooks/useLiveNotices.ts`, montado em
@@ -170,6 +172,15 @@ tudo isso durante um jogo. Uma a uma:
   tarefa própria, a mídia uma chamada por vez numa fila, e o fim (`live/end` e a
   parada da mídia) esperado no próprio laço. Cada tentativa no ar é uma geração
   com o seu `Cancel`; o que chega de uma geração que já acabou é descartado.
+  Os fatos são relidos (`LiveService::refresh`) quando o cartão é montado no
+  painel (`live_state` com `refresh`), a cada toque em "Transmitir" ou "Tentar
+  de novo" (`live_start`), quando a conta conecta ou desconecta
+  (`live::notify_account_changed`), quando termina a renovação do perfil feita
+  ao abrir o app (o evento `alvanista-status`) e quando a preferência de
+  check-in automático do Meu Log é gravada (`gamelog_set_prefs` chama
+  `live::notify_gamelog_prefs_changed`). Assim, ligar a preferência (o botão do
+  bloqueio leva o foco até ela) faz o cartão consultar o plano, e desligá-la o
+  bloqueia na hora, sem o painel abrir de novo.
 - **Os comandos e o evento** (`apps/desktop/src-tauri/src/live/commands.rs`):
   `live_state`, `live_start`, `live_end` e `live_open_page`, e o evento
   `live-state-changed` com o `LiveStateDto` (fase, bloqueio, motivo do fim,
@@ -183,7 +194,15 @@ tudo isso durante um jogo. Uma a uma:
   rede.
 - **O cartão e os avisos** (`LiveBroadcastCard.tsx` e `useLiveNotices.ts`). O
   cartão se inscreve no evento antes de pedir o estado, roda um comando por vez
-  e conta o relógio a cada segundo enquanto está no ar.
+  e conta o relógio a cada segundo enquanto está no ar. Depois de um toque, os
+  botões ficam desabilitados, mas focáveis, até o comando voltar e por pelo
+  menos 600 ms (`SECOND_PRESS_GUARD_MS`): o botão que a troca de fase põe no
+  lugar do tocado costuma ser o contrário dele ("Transmitir" vira "Encerrar"),
+  e um segundo toque logo em seguida não faz nada. Se o foco estava no cartão e
+  a troca de fase tirou o botão focado da tela, o foco volta ao primeiro botão
+  do cartão; com o foco fora do cartão, nada muda. A linha de fase é uma região
+  `role="status"` que fica no cartão em todas as fases, e o leitor de tela a
+  anuncia a cada troca; o relógio e o número de espectadores ficam fora dela.
 
 ### Quem conversa com quem
 
@@ -308,9 +327,10 @@ A resposta do `allowance` (`phase_from_allowance`):
 
 Um fim fica na tela até alguém agir: em `Ended`, uma leitura de fatos só o troca
 por uma das paradas locais (de 1 a 6) e não consulta o plano. "Tentar de novo"
-chama `live_start`, que relê os fatos e aperta o botão; fora de `Ready`, o toque
-só passa pelo portão de novo. O cartão volta a `Ready` (ou a um bloqueio), e
-transmitir pede outro toque. Uma resposta do `allowance` que chega depois de uma
+chama `live_start`, que relê os fatos e aperta o botão; em `Ended` ou num
+bloqueio, o toque só passa pelo portão de novo (em `Unavailable`, não faz
+nada). O cartão volta a `Ready` (ou a um bloqueio), e transmitir pede outro
+toque. Uma resposta do `allowance` que chega depois de uma
 tentativa ter decidido a fase é descartada.
 
 ### No ar
@@ -559,6 +579,7 @@ sozinho são `encoderStopped`, `gpuGame`, `connectionLost`, `mediaClosed`,
 |---|---|---|
 | Antecedência do aviso de fim | 30 s | `WARN_MS` em `packages/app-desktop/src/hooks/useLiveNotices.ts` |
 | Relógio do cartão no ar | 1 s | Número no código, em `LiveBroadcastCard.tsx` |
+| Botões do cartão sem efeito depois de um toque, no mínimo | 600 ms | `SECOND_PRESS_GUARD_MS` em `LiveBroadcastCard.tsx` |
 
 ---
 
@@ -568,7 +589,7 @@ sozinho são `encoderStopped`, `gpuGame`, `connectionLost`, `mediaClosed`,
 |---|---|---|---|
 | O par de tokens da conta do Alvanista | O chaveiro do sistema, no serviço `com.reemu.desktop` (`SERVICE` em `apps/desktop/src-tauri/src/credentials.rs`) | O cliente das rotas de parceiro, no cabeçalho dos pedidos | A `Pipeline` e o servidor de mídia: a mídia só recebe a ingestão |
 | O endereço de ingestão e a credencial de publicação | Só na memória, da resposta do `start` até a `Pipeline` | O cliente WHIP: o endereço é o destino do POST; a credencial vai só no cabeçalho `Authorization` do POST e do DELETE, marcada como sensível | O log, as mensagens de erro, a interface, a linha de comando do FFmpeg, o disco e o banco |
-| O endereço do recurso WHIP (`Location`) | A `WhipSession`, na memória | O DELETE | Outro servidor: só é aceito na mesma origem do endereço de ingestão, sem usuário e senha |
+| O endereço do recurso WHIP (`Location`) | A `WhipSession`, na memória | O DELETE | Outro servidor: um `Location` de outra origem é descartado e nenhum DELETE sai; o de mesma origem é guardado sem usuário e senha |
 | As credenciais do ICE (WebRTC) | Dentro do publicador | O servidor de mídia | O log (abaixo) |
 
 Como o código garante isso:
@@ -602,19 +623,29 @@ Como o código garante isso:
 - **Rust, no Ubuntu:** `cargo fmt --all --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, `cargo test --workspace` e a conferência de que
   os tipos gerados em `packages/app-desktop/src/lib/bindings` estão no commit.
-- **Windows:** `cargo test --workspace`.
+- **`cargo audit`, no Ubuntu:** confere o `Cargo.lock` contra o banco de avisos
+  de segurança do RustSec, sem compilar o projeto; os avisos ignorados e o
+  motivo de cada um estão no próprio job.
+- **Windows, `cargo check` cruzado, no Ubuntu:** `scripts/check-windows.sh`
+  confere que o workspace inteiro compila para `x86_64-pc-windows-gnu`, sem
+  ligar nem gerar executável.
+- **Windows, testes, num Windows de verdade:** instala as dependências do
+  frontend e constrói a interface (`pnpm --filter app-desktop build`, porque o
+  app embute a interface ao compilar) antes de `cargo test --workspace`.
 - **Frontend:** `pnpm --filter app-desktop lint`, `test` (Vitest) e `build`.
 
 O que esses testes cobrem na função:
 
 - `machine.rs`: cada transição, com relógio de mentira, e as três regras.
 - `session.rs`: o condutor com mídia de mentira (`FakeMedia`), sessão de jogo de
-  mentira (`FakeSession`) e um Alvanista de mentira por HTTP (`wiremock`).
+  mentira (`FakeSession`) e as rotas do Alvanista simuladas por HTTP, no
+  próprio teste (`wiremock`).
 - `api.rs`: a leitura das respostas e a tabela de recusas.
 - `whip.rs` e `pipeline.rs`: o cliente WHIP e as partes da `Pipeline` que não
   precisam do FFmpeg, contra um servidor HTTP de mentira.
 - `commands.rs`: o DTO sem endereço nem segredo, a página oferecida só quando o
-  comando a abriria, e o trabalho de fundo.
+  comando a abriria (contra um site fixo, por `dto_from_against`), e o trabalho
+  de fundo.
 - `crates/live-feed`: a torneira, o ritmo, o encaixe da imagem e o alimentador
   com um codificador de mentira.
 - `crates/live-publish`: o publicador contra um receptor str0m no mesmo
@@ -622,9 +653,9 @@ O que esses testes cobrem na função:
 - `LiveBroadcastCard.test.tsx` e `useLiveNotices.test.ts`: o cartão e os
   avisos.
 
-Rode os testes sem `REEMU_ALVANISTA_BASE` no ambiente: os testes de página de
-`commands.rs` e os de `alvanista/mod.rs` leem o site por `base_urls()`, que num
-build de depuração obedece a essa variável.
+Rode os testes sem `REEMU_ALVANISTA_BASE` no ambiente: os de `alvanista/mod.rs`
+leem o site por `base_urls()`, que num build de depuração obedece a essa
+variável.
 
 ### Os testes que pedem um FFmpeg de verdade
 
@@ -674,20 +705,20 @@ imprime o endereço, o recurso nem os SDP.
 Exercita o caminho inteiro: o cartão, a máquina, o condutor, a sessão de jogo de
 verdade, a conta, a mídia e o encerramento. Usa duas coisas de fora do
 repositório: o **servidor de teste local**, um servidor de mídia que aceita WHIP
-por `http` e deixa assistir no navegador, e um servidor pequeno que faz o papel
-do Alvanista.
+por `http` e deixa assistir no navegador, e **um Alvanista de teste local**, que
+responde às rotas que a função usa. O que ela mediu está na seção 8.
 
 O app roda num **build de depuração**, o único que aceita as variáveis abaixo e
 a ingestão por `http` em `127.0.0.1` ou `localhost`:
 
 | Variável | Para quê |
 |---|---|
-| `REEMU_ALVANISTA_BASE` | Aponta o site e a API para o Alvanista de teste: `"<site>,<api>"`, ou um endereço só para os dois (`alvanista/config.rs`) |
-| `REEMU_KEYRING_SERVICE` | Dá à instância de teste um serviço próprio no chaveiro do sistema, para ela não escrever por cima da sessão da instalação de verdade (`credentials.rs`; o log avisa quando o nome foi trocado). `REEMU_DATA_DIR` sozinho não separa o chaveiro |
+| `REEMU_ALVANISTA_BASE` | Aponta o site e a API para o Alvanista de teste local: `"<site>,<api>"`, ou um endereço só para os dois (`alvanista/config.rs`) |
+| `REEMU_KEYRING_SERVICE` | Dá à instância de teste um serviço próprio no chaveiro do sistema, para ela não escrever por cima da sessão da instalação de verdade (`credentials.rs`; o log avisa quando o nome foi trocado). Um nome igual a `com.reemu.desktop` sem diferenciar maiúsculas de minúsculas conta como não definido: vale o serviço real, sem a linha no log, porque o Gerenciador de Credenciais do Windows pode comparar os nomes sem diferenciar caixa. `REEMU_DATA_DIR` sozinho não separa o chaveiro |
 | `REEMU_DATA_DIR` | Uma pasta de dados vazia: banco, preferências e o resto do app separados da instalação de verdade (vale em qualquer build) |
 | `FFMPEG_BIN` | Opcional: o FFmpeg a usar |
 
-O Alvanista de teste precisa responder:
+O Alvanista de teste local precisa responder:
 
 - a página de consentimento, `/conectar` no site, devolvendo o navegador ao
   retorno local do ReEmu (em `127.0.0.1`) com o código de autorização e o mesmo
@@ -729,12 +760,29 @@ Cada item vale sozinho.
   com menos de 5 min pelo relógio local.
 - **Uma renovação que falha com a credencial já vencida não tenta de novo.** A
   próxima credencial só vem de uma reconexão.
+- **Um corte de rede abaixo de cerca de 24 s não é percebido pelo ReEmu:** o
+  publicador o absorve, e nada muda na fase. Acima disso a fase vai a
+  `Reconnecting`, e a janela da reconexão é de 30 s. Na ponta a ponta local,
+  congelar o servidor de teste local por 14 s não mudou a fase nem fez pedido
+  novo; por 28 s, a fase passou a `Reconnecting` aos 24 s, e a reconexão pediu
+  outra abertura, trocou o publicador e voltou ao ar com o mesmo processo do
+  FFmpeg.
+- **Cada troca de publicador custa a quem assiste uma reconexão do leitor,** na
+  renovação da credencial e na reconexão. Na ponta a ponta local, um leitor que
+  não reconecta sozinho parou de receber na troca.
 - **Uma resposta de reconexão que chega depois da janela de 30 s é descartada
   sem ser lida.** Se o servidor já tinha encerrado a transmissão, esse pedido
-  abriu outra, que fica pendente no servidor, sem vídeo e sem `live/end` do
-  ReEmu, até o servidor cortá-la; e o cartão mostra o fim pelo servidor (o
-  genérico "A transmissão terminou", quando o `current` já mostra a nova) em vez
-  de "A conexão caiu e não voltou". Nenhum teste cobre essa ordem.
+  abriu outra: a transmissão termina com o motivo genérico ("A transmissão
+  terminou", quando o `current` já mostra a nova) em vez de "A conexão caiu e
+  não voltou", sem `live/end` (a rota não nomeia a transmissão), e a nova fica
+  pendente no servidor, sem vídeo, até o servidor cortá-la ou até o próximo
+  "Transmitir", que a assume. A ponta a ponta local reproduziu essa ordem, e o
+  "Transmitir" seguinte, dentro de um minuto, assumiu a pendente e a pôs no ar.
+  O cliente não tem regra própria para esse caso.
+- **Minimizar para a bandeja com a transmissão no ar pausa o jogo e mantém a
+  transmissão:** quem assiste vê o último quadro parado até a pessoa voltar ao
+  jogo ou encerrar. A bandeja mostra "Transmissão ao vivo", e sair por ela
+  encerra a transmissão com `live/end`.
 - **O fim `mediaClosed` não chama `live/end`.** A transmissão fica aberta no
   servidor até ele cortá-la.
 - **O `live/end` não nomeia a transmissão.** Ele encerra a transmissão em
@@ -765,35 +813,73 @@ Cada item vale sozinho.
 - **O prazo de 15 s da primeira conexão existe em dois lugares:** a constante
   `FIRST_CONNECTION` em `machine.rs` e um número solto em `dev.rs`. Os 10 s do
   cliente WHIP e os 2 s do fechamento do app também não têm constante.
-- **Os testes de página de `commands.rs` e os de `alvanista/mod.rs` leem
-  `REEMU_ALVANISTA_BASE`:** com a variável no ambiente, eles falham.
+- **Os testes de `alvanista/mod.rs` leem `REEMU_ALVANISTA_BASE`:** com a
+  variável no ambiente, eles falham.
 - **Instalar uma atualização** (`update_install` em `updates.rs`) encerra a
   transmissão pelo caminho do descarregamento do jogo, mas não chama
   `gamelog::on_game_unloaded`.
 
+### O que a ponta a ponta local verificou
+
+Rodou em 2026-12-10, no aplicativo de verdade: build de depuração com a
+interface embutida, uma instância de teste com pasta de dados e serviço de
+chaveiro próprios, máquina Windows, um jogo de NES (e um de PS1 na medida de
+custo), um Alvanista de teste local e o servidor de teste local. Com ela rodaram
+pela primeira vez as peças de verdade atrás do condutor (o FFmpeg, a sessão de
+jogo, o cliente do Alvanista pelo estado do app), os comandos chamados pela
+interface, o evento, o dono do trabalho de fundo e o fechamento com uma
+transmissão no ar:
+
+- começar, ficar no ar e encerrar pelo botão, com um leitor de navegador
+  recebendo 1280x720 a 30 quadros por segundo sem perder quadro e o cartão
+  contando o espectador;
+- o corte por tempo, com o tom de aviso 30 s antes do fim, o motivo no cartão e
+  nenhum `live/end` depois do corte;
+- sair do jogo, sair do app, fechar a janela (com e sem "manter em segundo
+  plano") e sair pela bandeja com a transmissão no ar: o `live/end` chega ao
+  servidor em todos, e ao sair do app nenhum FFmpeg sobra;
+- a renovação da credencial, a que o servidor não estende, o fim visto pela
+  consulta do `current`, e a reconexão depois de o servidor encerrar, com a
+  resposta dentro e depois da janela;
+- quatro recusas do servidor (cartão privado, limite do dia, servidor cheio,
+  transmissões pausadas), com o texto de cada uma e um pedido cada;
+- o check-in automático desligado, sem pedido ao servidor, e a conta conectada
+  com o painel aberto, que faz o cartão aparecer sozinho;
+- o custo no jogo, no ar e fora, com 0 quadros perdidos (os números estão em
+  `docs/historico.md`, na entrada de 2026-12-10);
+- os logs de todas as sessões, sem credencial, endereço ou porta de publicação,
+  detalhe de ICE ou de SDP.
+
 ### O que não foi verificado
 
-- **A ponta a ponta local** (cartão, Alvanista de teste, servidor de teste
-  local, navegador) ainda não rodou. Com ela rodam pela primeira vez as peças de
-  verdade atrás do condutor (o FFmpeg, a sessão de jogo, o cliente do Alvanista
-  pelo estado do app), os comandos chamados pela interface, o evento, o dono do
-  trabalho de fundo e o teto do fechamento com uma transmissão no ar.
 - **Nada foi exercitado contra o Alvanista de produção:** as rotas, os códigos de
   recusa e os motivos de fim estão aqui como o código os lê.
 - **O que o servidor de produção faz** numa troca de publicador, quando a
   credencial vence, e como ele corta um publicador (fechando a sessão de mídia
-  ou em silêncio).
-- **Os cortes do servidor:** quanto tempo ele espera por vídeo numa transmissão
-  pendente antes de cortá-la, e se uma nova tentativa logo depois de uma partida
-  abandonada recebe a mesma transmissão pendente, com o que sobrou do prazo.
-- **O que o `current` devolve** depois de uma reconexão que abriu outra
-  transmissão.
+  ou em silêncio); a página de assistir depois de uma troca.
+- **Os cortes do servidor de produção:** o servidor corta uma transmissão
+  pendente sem vídeo em cerca de 60 s (janela de 60 s, conferida a cada 5 s,
+  lida do código do servidor), o que não foi exercitado contra produção. Que o
+  próximo "Transmitir" assume a pendente foi visto só contra o Alvanista de
+  teste local, e não se viu o que acontece quando ele a assume com pouco dessa
+  janela sobrando.
+- **O que o `current` de produção devolve** depois de uma reconexão que abriu
+  outra transmissão.
 - **A mesma conta transmitindo de duas máquinas.**
-- **Quanto o ReEmu demora para perceber uma queda de rede de verdade:** o
+- **Uma queda de rede de verdade:** a ponta a ponta congelou o servidor de
+  teste local, e o Alvanista de teste local continuou respondendo. O
   `Disconnected` vem da biblioteca WebRTC.
-- **Sair pela bandeja com a transmissão no ar.**
+- **O relógio local adiantado.**
+- **Instalar uma atualização com a transmissão no ar,** e se o reinício depois
+  dela passa pelo caminho de saída do app.
 - **Se o FFmpeg filho sobrevive ao processo** quando o teto do fechamento vence
-  antes da parada local.
-- **Se o reinício depois de instalar uma atualização passa pelo caminho de
-  saída do app.**
+  antes da parada local: na ponta a ponta o app saiu em 0,5 s, longe do teto.
+- **O caminho de vídeo por canvas** na medida de custo no jogo.
+- **A troca do serviço do chaveiro num build de lançamento:** a leitura da
+  variável está atrás de `debug_assertions`, e os testes rodam em depuração.
+- **As correções feitas depois da ponta a ponta** (o cartão que acompanha a
+  preferência de check-in automático, o foco que volta ao cartão, a linha de
+  fase anunciada, os botões sem efeito logo depois de um toque, o relógio com
+  horas, o nome do serviço real em outra caixa) só têm testes automáticos;
+  não rodaram no app.
 - **Linux e macOS fora da CI,** e uma máquina com uma placa de vídeo só.

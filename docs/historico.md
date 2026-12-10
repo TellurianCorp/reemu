@@ -568,6 +568,164 @@ Infra:
 
 ## Notas de progresso
 
+- **2026-12-10 — Transmissão ao vivo pelo Alvanista: o cartão e a
+  documentação (PR 4)**. Último dos cinco PRs (1, 2, 2b, 3 e 4): o que a pessoa
+  vê e usa. A função continua fora do alcance de qualquer usuário enquanto o
+  Alvanista não ligar a transmissão: o cartão só aparece dentro de um jogo e
+  quando o perfil da conta diz que o plano inclui transmissão.
+  - O que faz e o que não faz:
+    - O cartão "Transmitir ao vivo" (`LiveBroadcastCard`), no painel do Meu
+      Log, montado só com jogo aberto. Antes de começar ele mostra o que o
+      plano permite (o tempo por transmissão, o que resta hoje ou "sem
+      limite"); depois, o estado enquanto começa, o relógio (o que falta quando
+      o servidor marca um fim, o tempo no ar quando não marca), quantas pessoas
+      assistem e o motivo de cada fim. Cada bloqueio tem o seu texto, e os que
+      têm saída têm botão: autorizar a conta de novo, ver os planos, tentar de
+      novo, ir até a preferência de check-in automático.
+    - A interface se inscreve no evento de estado antes de pedir o estado, e o
+      painel relê os fatos ao abrir.
+    - Sons e avisos (`useLiveNotices`, montado no layout raiz): um tom e um
+      aviso ao entrar no ar, 30 s antes do corte e ao terminar, conforme as
+      preferências de sons e de avisos. O aviso dos 30 s é marcado pela hora em
+      que o servidor corta (`ends_at`), não por um relógio local. Reconectar
+      não conta como começo nem como fim.
+    - Os textos em português, inglês e espanhol.
+    - `REEMU_KEYRING_SERVICE`, só em build de depuração, troca o nome do
+      serviço do chaveiro do sistema. A pasta de dados própria de uma instância
+      de teste não isola o chaveiro, e sem isto conectar uma conta de teste
+      sobrescreve a conta de quem desenvolve. Vazia, ou igual ao nome real em
+      qualquer caixa, a variável conta como não definida; um build de
+      lançamento não a lê.
+    - A documentação: `docs/ai-context/33-transmissao-ao-vivo-alvanista.md`,
+      a linha dele no índice, e as frases deste histórico que a revisão do PR
+      anterior apontou.
+    - Corrigido depois da revisão do PR inteiro, antes de integrar:
+      - gravar a preferência de check-in automático relê os fatos da
+        transmissão (`gamelog_set_prefs` chama
+        `live::notify_gamelog_prefs_changed`), e o cartão sai do bloqueio ou
+        volta a ele na hora;
+      - a cada troca de fase, o foco que estava no cartão fica nele (teclado e
+        controle);
+      - a linha de fase é uma região `role="status"` só, sempre presente,
+        para que a troca seja anunciada;
+      - um botão do cartão fica sem efeito por 600 ms depois do toque, para
+        que um segundo toque imediato não faça o contrário do primeiro;
+      - o relógio passa a `h:mm:ss` de uma hora em diante;
+      - o título do cartão em inglês virou "Live broadcast";
+      - o nome do serviço real do chaveiro em outra caixa conta como não
+        definido;
+      - os testes da oferta da página não dependem mais do ambiente (a vista é
+        conferida contra uma base fixa do site), e um teste cobre a data de
+        volta da cota do mês.
+    - Não faz: escolha de qualidade, microfone ou gravação; os parâmetros
+      recomendados pelo servidor não são lidos; jogos desenhados pela placa de
+      vídeo não transmitem, e o cartão diz isso.
+  - Como foi validado: a ponta a ponta local, no aplicativo de verdade, antes
+    das correções da revisão: build de depuração com a interface embutida,
+    instância de teste com pasta de dados e serviço de chaveiro próprios,
+    máquina Windows, um jogo de NES (e um de PS1 na medida de custo), um
+    Alvanista de teste local (que imita as rotas de parceiro, com as respostas
+    copiadas do contrato) e o servidor de teste local. A máquina estava em uso
+    por outros trabalhos durante as medidas. Com ela rodaram pela primeira vez
+    as portas reais da sessão, os comandos chamados pela interface, o evento, o
+    dono do trabalho de fundo, o aviso da conta e a saída com uma transmissão
+    da sessão no ar. Nada falou com o Alvanista de produção.
+    - Começar, ficar no ar e encerrar pelo botão: no ar 4 s depois do toque;
+      um leitor de navegador recebeu 1280x720 a 30 quadros por segundo, 0
+      perdidos; o cartão contou o espectador.
+    - Corte por tempo: o tom de aviso tocou 30 s antes do fim, ao segundo; o
+      cartão mostrou o motivo; nenhum `live/end` saiu depois do corte.
+    - Sair do jogo com a transmissão no ar: o `live/end` chegou ao servidor
+      antes do fim da sessão de jogo.
+    - Sair do aplicativo com a transmissão no ar: o processo saiu em 0,5 s,
+      com o `live/end` enviado e nenhum codificador sobrando.
+    - Fechar a janela com a transmissão no ar: sem "manter em segundo plano",
+      o aplicativo saiu e o `live/end` foi 33 ms depois do fechamento; com
+      ela, o jogo descarregou, o `live/end` foi em 23 ms e o aplicativo ficou
+      na bandeja.
+    - Minimizado na bandeja com a transmissão no ar: o jogo pausou, como já
+      pausava, e a transmissão seguiu no ar com o último quadro; a bandeja
+      mostrou "Transmissão ao vivo"; sair por ela encerrou com `live/end`, e o
+      processo saiu em 0,5 s.
+    - O servidor de teste local congelado por 14 s: absorvido, sem mudança de
+      estado e sem pedido novo. Congelado por 28 s: "Reconectando" aos 24 s,
+      um segundo pedido de abertura, a troca de publicador e de volta ao ar
+      com o mesmo processo do codificador.
+    - A renovação da credencial no plano sem limite: o segundo pedido saiu
+      300 s depois do primeiro, a troca de publicador não tirou a transmissão
+      do ar, e o publicador antigo terminou com 0 pacotes descartados. Uma
+      renovação que o servidor não estende: um pedido só, um aviso no log,
+      nenhuma troca, e a transmissão seguiu no ar.
+    - O servidor encerra e o ReEmu fica sabendo pela consulta de estado: a
+      transmissão terminou com o motivo do servidor, sem tentar reconectar e
+      sem `live/end`.
+    - A reconexão depois de o servidor encerrar: com a resposta dentro da
+      janela, ela trouxe outra transmissão, o `live/end` saiu 2 ms depois e a
+      fechou, e o fim foi conexão perdida; com a resposta depois da janela, a
+      transmissão terminou sem `live/end`, e a que ficou pendente no servidor
+      foi assumida e posta no ar pela tentativa seguinte, dentro de um minuto.
+    - Quatro recusas do servidor (cartão privado, limite do dia, servidor
+      cheio, transmissões pausadas): o texto certo de cada uma, um pedido
+      cada.
+    - O check-in automático desligado: o cartão explicou e levou o foco à
+      preferência, e nenhum pedido saiu para o servidor. Conectar a conta com
+      o painel aberto fez o cartão aparecer sozinho.
+    - O custo no jogo, com `REEMU_PERF=1` (uma linha por segundo, quatro
+      janelas de cerca de um minuto alternando no ar e fora), pela mediana da
+      média de render por segundo: no NES, a 60 quadros por segundo, 2,15 ms e
+      2,17 ms no ar contra 2,04 ms e 2,05 ms fora; no PS1, a 30 quadros por
+      segundo, 2,48 ms e 2,46 ms no ar contra 2,28 ms e 2,42 ms fora; 0
+      quadros perdidos nos dois.
+    - Nos 12 arquivos de log do aplicativo de todas as sessões da ponta a
+      ponta (2191 linhas): nenhuma credencial de publicação, token da conta,
+      `Bearer`, endereço ou porta de publicação, detalhe de ICE ou de SDP, nem
+      identificador de caminho. A única linha que fala de WHIP é o aviso de
+      que o recurso não foi apagado, sem endereço.
+    - O Alvanista de teste local faz três coisas que o servidor de verdade não
+      faz do mesmo jeito: derruba o publicador pela interface de controle do
+      servidor de teste local; atrasa só a resposta de uma rota, processando o
+      pedido na chegada, para reproduzir a reconexão que responde tarde; e
+      conta os espectadores pelos leitores do servidor de teste local.
+    - Testes automáticos, depois das correções: `cargo test -p reemu-desktop
+      live::` com 219 passando, 0 falhando e 10 ignorados; os do chaveiro e os
+      do Meu Log tocados pela correção passando; no Vitest, os 66 testes do
+      arquivo do cartão passando.
+  - Limites conhecidos:
+    - Um corte abaixo de cerca de 24 s não é percebido pelo ReEmu: o
+      publicador o absorve. Acima disso a reconexão começa, e a janela dela é
+      de 30 s.
+    - Cada troca de publicador, na renovação ou na reconexão, custa a quem
+      assiste uma reconexão do leitor. Na bancada, um leitor que não reconecta
+      sozinho parou de receber na troca.
+    - Quando a resposta de uma reconexão chega depois da janela de 30 s e o
+      servidor já tinha encerrado a transmissão, esse pedido abriu outra: o
+      ReEmu termina sem `live/end` (a rota não nomeia a transmissão), o cartão
+      diz só "A transmissão terminou", e a pendente fica no servidor até o
+      corte dele ou até o próximo "Transmitir", que a assume. Nenhuma regra
+      nova entrou no cliente para isso.
+    - Minimizar para a bandeja com a transmissão no ar pausa o jogo e mantém a
+      transmissão: quem assiste vê o último quadro parado até a pessoa voltar
+      ou encerrar.
+    - Os limites da sessão continuam os da entrada do PR 3; o documento 33
+      junta todos.
+  - Não verificado:
+    - Qualquer coisa contra o Alvanista de produção: as rotas, o que o
+      servidor de mídia de produção faz numa troca de publicador e com um
+      publicador cuja credencial venceu, como e quando ele corta uma
+      transmissão pendente, a mesma conta em duas máquinas, a página de
+      assistir depois de uma troca.
+    - Uma queda de rede de verdade: a bancada congelou o servidor de teste
+      local, e o Alvanista de teste local continuou respondendo.
+    - O relógio local adiantado, e instalar uma atualização com a transmissão
+      no ar.
+    - O caminho de vídeo por canvas na medida de custo.
+    - A troca do serviço do chaveiro num build de lançamento: a leitura da
+      variável está atrás de `debug_assertions`, e os testes rodam em
+      depuração.
+    - As correções feitas depois da revisão só têm testes automáticos;
+      nenhuma rodou no aplicativo.
+    - Linux e macOS fora da CI; a máquina de uma placa de vídeo só, agora que o
+      cartão mostra a marca de jogo desenhado pela placa como bloqueio.
 - **2026-12-07 — Transmissão ao vivo pelo Alvanista: sessão e permissão
   (PR 3)**. Quarto dos cinco PRs (1, 2, 2b, 3 e 4): a sessão com o Alvanista
   em volta da mídia dos PRs anteriores. Nada disto é alcançável por um
@@ -707,7 +865,9 @@ Infra:
       abre outra. Se a resposta chega dentro da janela de 30 s, o ReEmu fecha
       essa e termina; se chega depois, o ReEmu já desistiu e a descarta sem
       ler, a transmissão que o pedido abriu fica pendente no servidor, sem
-      vídeo, até ele cortá-la por nunca ter começado (até 60 s), e o cartão
+      vídeo, até ele cortá-la por nunca ter começado (cerca de 60 s: janela
+      de 60 s, conferida a cada 5 s, lida do código do servidor e não
+      exercitada contra produção), e o cartão
       mostra o fim pelo servidor (o genérico, quando o `current` já mostra a
       nova) em vez de "conexão perdida". Recomeçar pede um toque.
     - Uma nova tentativa menos de 60 s depois de uma partida abandonada pode
