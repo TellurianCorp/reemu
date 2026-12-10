@@ -1851,6 +1851,29 @@ mod tests {
         );
     }
 
+    /// A pessoa liga o check-in automático pelo conserto do cartão e depois desliga: cada
+    /// releitura dos fatos leva o cartão junto, sem o painel abrir de novo.
+    #[test]
+    fn turning_auto_checkin_on_reads_the_plan_and_turning_it_off_blocks_again() {
+        let off: fn(&mut Facts) = |f| f.auto_checkin = false;
+        let mut rig = ready();
+        assert_eq!(rig.send(Input::Facts(facts_with(off))), ["Changed"]);
+        assert_eq!(rig.phase(), Phase::Blocked(Block::AutoCheckinOff));
+
+        // Ligada: o portão abre e pergunta o plano; a fase espera a resposta.
+        assert_eq!(rig.send(Input::Facts(facts())), ["FetchAllowance"]);
+        assert_eq!(rig.phase(), Phase::Blocked(Block::AutoCheckinOff));
+        assert_eq!(
+            rig.send(Input::Allowance(Ok(allowance_limited()))),
+            ["Changed"]
+        );
+        assert_eq!(rig.phase(), Phase::Ready);
+
+        // Desligada de novo: bloqueia na hora, sem perguntar ao servidor.
+        assert_eq!(rig.send(Input::Facts(facts_with(off))), ["Changed"]);
+        assert_eq!(rig.phase(), Phase::Blocked(Block::AutoCheckinOff));
+    }
+
     #[test]
     fn the_gate_with_a_gpu_game_blocks() {
         assert_local_stop(

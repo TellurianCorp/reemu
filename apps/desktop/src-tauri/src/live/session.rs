@@ -1838,6 +1838,27 @@ mod tests {
         assert_eq!(rig.requests().await, vec![hit("GET", ME)]);
     }
 
+    /// A releitura que a gravação da preferência dispara (`notify_gamelog_prefs_changed`) leva o
+    /// cartão para os dois lados, sem o painel abrir de novo.
+    #[tokio::test]
+    async fn a_refresh_after_the_auto_checkin_preference_changes_moves_the_card() {
+        let rig = Rig::new().await;
+        rig.serve_happy_path().await;
+        lock(&rig.session.facts).auto_checkin = false;
+        rig.refresh().await;
+        assert_eq!(rig.phase(), Phase::Blocked(Block::AutoCheckinOff));
+
+        lock(&rig.session.facts).auto_checkin = true;
+        rig.ready().await;
+        assert_eq!(rig.hits("GET", ALLOWANCE).await, 1);
+
+        lock(&rig.session.facts).auto_checkin = false;
+        rig.refresh().await;
+        assert_eq!(rig.phase(), Phase::Blocked(Block::AutoCheckinOff));
+        rig.quiet().await;
+        assert_eq!(rig.hits("GET", ALLOWANCE).await, 1);
+    }
+
     #[tokio::test]
     async fn the_card_is_hidden_when_the_server_says_disabled() {
         let rig = Rig::new().await;

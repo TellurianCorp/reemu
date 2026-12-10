@@ -2386,6 +2386,11 @@ pub fn gamelog_set_prefs(
         GamelogPrefsDto::from(&*prefs)
     };
     emit_state(&app);
+    // O check-in automático é um dos fatos do portão da transmissão: o cartão acompanha a
+    // mudança sem esperar o painel abrir de novo.
+    if auto_session_checkin.is_some() {
+        crate::live::notify_gamelog_prefs_changed(&app);
+    }
     Ok(next)
 }
 

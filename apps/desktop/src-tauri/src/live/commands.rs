@@ -5,8 +5,9 @@
 //! o `Alvanista` está no estado do Tauri. Sem ele, os comandos respondem a vista de
 //! "indisponível" e não fazem nada. Autorizar a transmissão não tem comando próprio: a interface
 //! usa `alvanista_connect` com as permissões `live` e `gamelog`. Conexão e desconexão avisam o
-//! serviço direto (`notify_account_changed`), e a renovação do perfil feita quando o app abre
-//! chega pelo evento do Alvanista; nos dois casos o serviço refaz a leitura dos fatos.
+//! serviço direto (`notify_account_changed`), a gravação da preferência de check-in automático
+//! também (`notify_gamelog_prefs_changed`), e a renovação do perfil feita quando o app abre
+//! chega pelo evento do Alvanista; nos três casos o serviço refaz a leitura dos fatos.
 //!
 //! O DTO nunca leva endereço nenhum, nem o da página pública: a interface só sabe se pode abrir
 //! a página, e quem a abre é o Rust.
@@ -153,8 +154,14 @@ fn live_block(block: &Block) -> (LiveBlock, Option<DateTime<Utc>>) {
     }
 }
 
-/// A vista da máquina como o DTO da interface.
+/// A vista da máquina como o DTO da interface, contra o site do Alvanista de sempre.
 pub(crate) fn dto_from(view: &View) -> LiveStateDto {
+    dto_from_against(view, &alvanista::config::base_urls().0)
+}
+
+/// `dto_from` contra um site dado. Os testes usam esta, com um site fixo, para não depender de
+/// quem roda ter `REEMU_ALVANISTA_BASE` definido.
+fn dto_from_against(view: &View, site_base: &str) -> LiveStateDto {
     let mut block = None;
     let mut end = None;
     let mut resets_at = None;
@@ -191,7 +198,7 @@ pub(crate) fn dto_from(view: &View) -> LiveStateDto {
         can_open_page: view
             .watch_url
             .as_deref()
-            .is_some_and(alvanista::is_site_url),
+            .is_some_and(|url| alvanista::is_site_url_against(url, site_base)),
     }
 }
 
@@ -329,8 +336,9 @@ pub(crate) fn install(app: &AppHandle) {
     app.manage(service);
 
     // A renovação do perfil feita quando o app abre emite este evento: refaz a leitura dos fatos.
-    // Conexão e desconexão não o emitem; chegam por `notify_account_changed`. Reler os fatos não
-    // emite este evento, então não há laço.
+    // Conexão e desconexão não o emitem; chegam por `notify_account_changed`, e a preferência de
+    // check-in automático por `notify_gamelog_prefs_changed`. Reler os fatos não emite este
+    // evento, então não há laço.
     let for_account = app.clone();
     app.listen(alvanista::STATUS_EVENT, move |_| {
         let app = for_account.clone();
@@ -485,13 +493,16 @@ mod tests {
         }
     }
 
+    /// O site de produção, fixo: os testes do DTO não leem `REEMU_ALVANISTA_BASE`.
+    const SITE: &str = "https://www.alvanista.com";
+
     #[test]
     fn the_dto_has_no_url_and_no_secret() {
         let mut on_air = view(Phase::Live);
         on_air.watch_url = Some("https://www.alvanista.com/watch/abc?token=segredo".to_owned());
         on_air.started_at = Some(utc("2026-12-06T16:00:00Z"));
         on_air.viewers = 3;
-        let dto = dto_from(&on_air);
+        let dto = dto_from_against(&on_air, SITE);
         assert!(dto.can_open_page);
         let json = serde_json::to_string(&dto).expect("serializa");
         for forbidden in ["http", "watch", "token", "ingest"] {
@@ -500,23 +511,31 @@ mod tests {
                 "o DTO não pode conter {forbidden}"
             );
         }
-        assert!(!dto_from(&view(Phase::Live)).can_open_page);
+        assert!(!dto_from_against(&view(Phase::Live), SITE).can_open_page);
     }
 
     #[test]
     fn the_page_is_offered_only_when_the_command_would_open_it() {
-        let offered = |url: Option<&str>| {
+        let offered = |url: Option<&str>, site: &str| {
             let mut on_air = view(Phase::Live);
             on_air.watch_url = url.map(str::to_owned);
-            dto_from(&on_air).can_open_page
+            dto_from_against(&on_air, site).can_open_page
         };
-        assert!(offered(Some(
-            "https://www.alvanista.com/live/22222222-2222-2222-2222-222222222222"
-        )));
-        assert!(!offered(Some(
-            "https://evil.example/live/22222222-2222-2222-2222-222222222222"
-        )));
-        assert!(!offered(None));
+        let page = "https://www.alvanista.com/live/22222222-2222-2222-2222-222222222222";
+        assert!(offered(Some(page), SITE));
+        assert!(!offered(
+            Some("https://evil.example/live/22222222-2222-2222-2222-222222222222"),
+            SITE
+        ));
+        assert!(!offered(None, SITE));
+
+        // O critério segue o site dado, que é o mesmo que `live_open_page` confere.
+        let local = "http://127.0.0.1:3000";
+        assert!(offered(
+            Some("http://127.0.0.1:3000/live/22222222-2222-2222-2222-222222222222"),
+            local
+        ));
+        assert!(!offered(Some(page), local));
     }
 
     #[test]

@@ -55,6 +55,19 @@ pub async fn on_game_unloaded(app: &tauri::AppHandle) {
 /// A conta mudou (conexão ou desconexão): relê os fatos da transmissão em segundo plano. Não
 /// espera, e não faz nada sem o serviço.
 pub fn notify_account_changed(app: &tauri::AppHandle) {
+    refresh_in_background(app);
+}
+
+/// As preferências do Meu Log mudaram e uma delas, o check-in automático, entra no portão da
+/// transmissão: relê os fatos em segundo plano, como `notify_account_changed`. Sem isto, o
+/// cartão continuaria mostrando o bloqueio (ou o botão) de antes da mudança até o painel abrir
+/// de novo.
+pub fn notify_gamelog_prefs_changed(app: &tauri::AppHandle) {
+    refresh_in_background(app);
+}
+
+/// Relê os fatos do serviço numa tarefa própria. Não espera, e não faz nada sem o serviço.
+fn refresh_in_background(app: &tauri::AppHandle) {
     if let Some(service) = commands::service_of(app) {
         tauri::async_runtime::spawn(async move {
             service.refresh().await;
