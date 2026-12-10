@@ -1,5 +1,13 @@
 import { Body1, Button, Caption1, makeStyles, Subtitle2, tokens } from '@fluentui/react-components'
-import { useCallback, useEffect, useRef, useState, type JSX, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type JSX,
+  type ReactNode,
+} from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAlvanistaConnect } from '../hooks/useAlvanistaConnect'
 import {
@@ -34,14 +42,28 @@ const useStyles = makeStyles({
   },
   muted: { color: tokens.colorNeutralForeground3 },
   dot: { color: tokens.colorPaletteRedForeground1 },
+  // A linha de fase fica no DOM mesmo vazia (no ar ela não tem texto), para o leitor de tela
+  // ouvir cada troca na mesma região. Vazia, desconta o espaçamento do cartão: nada muda na tela.
+  status: {
+    ':empty': { marginTop: `calc(-1 * ${tokens.spacingVerticalS})` },
+  },
 })
 
-/** Relógio "mm:ss" de uma contagem em segundos, nunca negativo. */
+/**
+ * Depois de um toque, os botões do cartão ficam sem efeito por pelo menos este tempo. A troca
+ * de fase põe no lugar do botão tocado o contrário dele ("Transmitir" vira "Encerrar") e o foco
+ * vai para ele: um segundo toque logo em seguida não pode desfazer o primeiro.
+ */
+const SECOND_PRESS_GUARD_MS = 600
+
+/** Relógio de uma contagem em segundos, nunca negativo: "mm:ss" abaixo de uma hora, "h:mm:ss" dela em diante. */
 export function formatClock(totalSeconds: number): string {
   const total = Math.max(0, Math.floor(Number.isFinite(totalSeconds) ? totalSeconds : 0))
-  const mm = Math.floor(total / 60)
+  const two = (n: number) => String(n).padStart(2, '0')
+  const h = Math.floor(total / 3600)
+  const mm = Math.floor((total % 3600) / 60)
   const ss = total % 60
-  return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`
+  return h > 0 ? `${h}:${two(mm)}:${two(ss)}` : `${two(mm)}:${two(ss)}`
 }
 
 function parseTime(value: string | null): number | null {
@@ -68,6 +90,19 @@ export function LiveBroadcastCard({
   const [now, setNow] = useState(() => Date.now())
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
+  const busyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const cardRef = useRef<HTMLDivElement | null>(null)
+  // O foco estava no cartão quando chegou um estado novo.
+  const focusWasInCard = useRef(false)
+
+  // Antes de trocar o estado, anota se o foco está no cartão: a troca pode tirar do DOM o botão
+  // focado, e aí o foco cai no `body`.
+  const accept = useCallback((next: LiveState) => {
+    const card = cardRef.current
+    if (card && card.contains(document.activeElement)) focusWasInCard.current = true
+    setNow(Date.now())
+    setState(next)
+  }, [])
 
   useEffect(() => {
     let alive = true
@@ -79,8 +114,7 @@ export function LiveBroadcastCard({
         const un = await onLiveStateChanged((next) => {
           if (!alive) return
           gotEvent = true
-          setNow(Date.now())
-          setState(next)
+          accept(next)
         })
         if (alive) unlisten = un
         else un()
@@ -90,10 +124,7 @@ export function LiveBroadcastCard({
       if (!alive) return
       try {
         const first = await liveState(true)
-        if (alive && !gotEvent) {
-          setNow(Date.now())
-          setState(first)
-        }
+        if (alive && !gotEvent) accept(first)
       } catch {
         // Sem o serviço (por exemplo, sem banco local) o cartão não aparece.
       }
@@ -102,7 +133,24 @@ export function LiveBroadcastCard({
       alive = false
       unlisten?.()
     }
-  }, [])
+  }, [accept])
+
+  // Se o foco estava no cartão e caiu no `body` com a troca, volta ao primeiro botão do cartão.
+  // Com o foco em outro lugar (ou em lugar nenhum antes da troca), o cartão não mexe nele.
+  useLayoutEffect(() => {
+    if (!focusWasInCard.current) return
+    focusWasInCard.current = false
+    const active = document.activeElement
+    if (active && active !== document.body) return
+    cardRef.current?.querySelector<HTMLButtonElement>('button:not([disabled])')?.focus()
+  }, [state])
+
+  useEffect(
+    () => () => {
+      if (busyTimer.current) clearTimeout(busyTimer.current)
+    },
+    [],
+  )
 
   const phase = state?.phase
   useEffect(() => {
@@ -111,11 +159,14 @@ export function LiveBroadcastCard({
     return () => clearInterval(id)
   }, [phase])
 
-  // Um comando por vez: o segundo toque antes de o primeiro voltar não faz nada.
+  // Um comando por vez: o segundo toque antes de o primeiro voltar, ou antes de
+  // `SECOND_PRESS_GUARD_MS`, não faz nada. Os botões ficam desabilitados mas focáveis, para o
+  // foco não sair deles enquanto isso.
   const run = useCallback((fn: () => Promise<unknown>) => {
     if (busyRef.current) return
     busyRef.current = true
     setBusy(true)
+    const pressedAt = Date.now()
     let pending: Promise<unknown>
     try {
       pending = fn()
@@ -127,8 +178,14 @@ export function LiveBroadcastCard({
         // Continua mostrando o estado que tem; o evento traz o seguinte.
       })
       .finally(() => {
-        busyRef.current = false
-        setBusy(false)
+        const release = () => {
+          busyTimer.current = null
+          busyRef.current = false
+          setBusy(false)
+        }
+        const rest = SECOND_PRESS_GUARD_MS - (Date.now() - pressedAt)
+        if (rest > 0) busyTimer.current = setTimeout(release, rest)
+        else release()
       })
   }, [])
 
@@ -142,12 +199,24 @@ export function LiveBroadcastCard({
   let hint: string | null = null
 
   const startButton = (key: string, label: string) => (
-    <Button key={key} appearance="primary" size="small" disabled={busy} onClick={() => run(liveStart)}>
+    <Button
+      key={key}
+      appearance="primary"
+      size="small"
+      disabledFocusable={busy}
+      onClick={() => run(liveStart)}
+    >
       {label}
     </Button>
   )
   const stopButton = (
-    <Button key="stop" appearance="secondary" size="small" disabled={busy} onClick={() => run(liveEnd)}>
+    <Button
+      key="stop"
+      appearance="secondary"
+      size="small"
+      disabledFocusable={busy}
+      onClick={() => run(liveEnd)}
+    >
       {t('live.stop')}
     </Button>
   )
@@ -186,7 +255,7 @@ export function LiveBroadcastCard({
             key="authorize"
             appearance="primary"
             size="small"
-            disabled={connecting}
+            disabledFocusable={connecting}
             onClick={connect}
           >
             {t('live.authorize')}
@@ -248,7 +317,7 @@ export function LiveBroadcastCard({
             key="page"
             appearance="subtle"
             size="small"
-            disabled={busy}
+            disabledFocusable={busy}
             onClick={() => run(liveOpenPage)}
           >
             {t('live.openPage')}
@@ -288,12 +357,16 @@ export function LiveBroadcastCard({
 
   return (
     <div
+      ref={cardRef}
       className={state.phase === 'live' ? `${s.card} ${s.cardLive}` : s.card}
       data-testid="live-broadcast-card"
     >
       <Subtitle2>{t('live.title')}</Subtitle2>
       {onAir}
-      {line && <Body1>{line}</Body1>}
+      {/* Só a linha de fase é anunciada: o relógio e os espectadores mudam a cada segundo. */}
+      <Body1 role="status" className={s.status}>
+        {line}
+      </Body1>
       {hint && <Caption1 className={s.muted}>{hint}</Caption1>}
       {buttons.length > 0 && <div className={s.row}>{buttons}</div>}
     </div>

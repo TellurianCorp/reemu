@@ -176,6 +176,12 @@ describe('formatClock', () => {
     expect(formatClock(0)).toBe('00:00')
     expect(formatClock(-5)).toBe('00:00')
   })
+
+  it('adds the hours from one hour on', () => {
+    expect(formatClock(3599)).toBe('59:59')
+    expect(formatClock(3600)).toBe('1:00:00')
+    expect(formatClock(8225)).toBe('2:17:05')
+  })
 })
 
 describe('LiveBroadcastCard', () => {
@@ -351,6 +357,23 @@ describe('LiveBroadcastCard', () => {
     await bare.unmount()
   })
 
+  it('shows the return date for budget and falls back without it', async () => {
+    const resetsAt = '2027-01-01T03:00:00Z'
+    mocks.liveState.mockResolvedValue(make({ phase: 'blocked', block: 'budget', resetsAt }))
+    const view = await mount()
+    const date = new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: '2-digit' }).format(
+      new Date(resetsAt),
+    )
+    expect(text(view.host)).toContain(`A cota de transmissão do mês acabou. Volta em ${date}`)
+    await view.unmount()
+
+    mocks.liveState.mockResolvedValue(make({ phase: 'blocked', block: 'budget' }))
+    const bare = await mount()
+    expect(text(bare.host)).toContain('A cota de transmissão do mês acabou')
+    expect(text(bare.host)).not.toContain('Volta')
+    await bare.unmount()
+  })
+
   it('counts down from endsAt', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-07T12:00:00Z'))
@@ -389,6 +412,17 @@ describe('LiveBroadcastCard', () => {
     )
     const view = await mount()
     expect(text(view.host)).toContain('01:15 no ar')
+    await view.unmount()
+  })
+
+  it('shows the hours of a broadcast past one hour', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-07T12:00:00Z'))
+    mocks.liveState.mockResolvedValue(
+      make({ phase: 'live', startedAt: '2026-12-07T09:42:55Z', endsAt: null }),
+    )
+    const view = await mount()
+    expect(text(view.host)).toContain('2:17:05 no ar')
     await view.unmount()
   })
 
@@ -438,6 +472,113 @@ describe('LiveBroadcastCard', () => {
     await emit(make({ phase: 'awaitingVideo' }))
     expect(text(view.host)).toContain('Conectado. Esperando o vídeo chegar...')
     expect(button(view.host, 'Transmitir')).toBeUndefined()
+    await view.unmount()
+  })
+})
+
+describe('LiveBroadcastCard with the keyboard or the controller', () => {
+  const card = (host: HTMLElement) =>
+    host.querySelector<HTMLElement>('[data-testid="live-broadcast-card"]')!
+
+  /** O A do controle e o Enter: um clique no que tem o foco. */
+  async function confirm() {
+    await act(async () => {
+      ;(document.activeElement as HTMLElement | null)?.click()
+    })
+  }
+
+  it('keeps the focus in the card when Transmitir gives way to Encerrar, and a second press does nothing', async () => {
+    vi.useFakeTimers()
+    const view = await mount()
+    button(view.host, 'Transmitir')!.focus()
+    await confirm()
+    expect(mocks.liveStart).toHaveBeenCalledTimes(1)
+
+    await emit(make({ phase: 'starting' }))
+    expect(button(view.host, 'Transmitir')).toBeUndefined()
+    expect(card(view.host).contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).toBe(button(view.host, 'Encerrar'))
+
+    // O segundo toque logo depois do primeiro não encerra o que acabou de começar.
+    await confirm()
+    expect(mocks.liveEnd).not.toHaveBeenCalled()
+
+    await act(async () => {
+      vi.advanceTimersByTime(1000)
+    })
+    expect(document.activeElement).toBe(button(view.host, 'Encerrar'))
+    await confirm()
+    expect(mocks.liveEnd).toHaveBeenCalledTimes(1)
+    await view.unmount()
+  })
+
+  it('keeps the focus in the card when Encerrar gives way to Tentar de novo', async () => {
+    mocks.liveState.mockResolvedValue(make({ phase: 'live', startedAt: new Date().toISOString() }))
+    const view = await mount()
+    button(view.host, 'Encerrar')!.focus()
+    await confirm()
+    expect(mocks.liveEnd).toHaveBeenCalledTimes(1)
+
+    await emit(make({ phase: 'ended', end: 'host' }))
+    expect(card(view.host).contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).toBe(button(view.host, 'Tentar de novo'))
+    await view.unmount()
+  })
+
+  it('keeps the focus in the card when Tentar de novo gives way to Transmitir', async () => {
+    mocks.liveState.mockResolvedValue(make({ phase: 'ended', end: 'host' }))
+    const view = await mount()
+    button(view.host, 'Tentar de novo')!.focus()
+    await confirm()
+    expect(mocks.liveStart).toHaveBeenCalledTimes(1)
+
+    await emit(make({ phase: 'ready' }))
+    expect(card(view.host).contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).toBe(button(view.host, 'Transmitir'))
+    await view.unmount()
+  })
+
+  it('never pulls the focus from outside the card', async () => {
+    const outside = document.createElement('button')
+    outside.textContent = 'fora'
+    document.body.appendChild(outside)
+    const view = await mount()
+    outside.focus()
+    await emit(make({ phase: 'starting' }))
+    expect(document.activeElement).toBe(outside)
+    await emit(make({ phase: 'ended', end: 'host' }))
+    expect(document.activeElement).toBe(outside)
+
+    // Sem foco nenhum antes da troca, o cartão também não o toma.
+    outside.blur()
+    await emit(make({ phase: 'ready' }))
+    expect(card(view.host).contains(document.activeElement)).toBe(false)
+    await view.unmount()
+  })
+
+  it('announces the phase line, always in the same region, and not the clock or the viewers', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-07T12:00:00Z'))
+    const view = await mount()
+    const announced = () => card(view.host).querySelectorAll('[role="status"], [aria-live]')
+    const status = card(view.host).querySelector('[role="status"]')
+    expect(announced()).toHaveLength(1)
+    expect(status?.textContent).toContain('Até 3 min por live')
+
+    await emit(make({ phase: 'starting' }))
+    expect(card(view.host).querySelector('[role="status"]')).toBe(status)
+    expect(status?.textContent).toBe(i18n.t('live.starting'))
+
+    await emit(make({ phase: 'live', startedAt: '2026-12-07T11:58:45Z', viewers: 3 }))
+    expect(announced()).toHaveLength(1)
+    expect(card(view.host).querySelector('[role="status"]')).toBe(status)
+    expect(text(view.host)).toContain('01:15 no ar')
+    expect(text(view.host)).toContain('3 assistindo')
+    expect(status?.textContent).toBe('')
+
+    await emit(make({ phase: 'ended', end: 'host' }))
+    expect(card(view.host).querySelector('[role="status"]')).toBe(status)
+    expect(status?.textContent).toBe(i18n.t('live.end.host'))
     await view.unmount()
   })
 })

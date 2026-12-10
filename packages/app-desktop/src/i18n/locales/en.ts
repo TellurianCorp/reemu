@@ -2369,7 +2369,7 @@ const en: Messages = {
     close: 'Close',
   },
   live: {
-    title: 'Go live',
+    title: 'Live broadcast',
     start: 'Go live',
     stop: 'End',
     openPage: 'Open the live page',
