@@ -300,12 +300,13 @@ pub(super) fn netplay_connect(
             match connect_link(channel, link, ask.role, &ask.session_id, fingerprint, &peer) {
                 Ok((mut raw_link, transfers, cut)) => {
                     match fetch_offered_rom(channel, &mut raw_link, transfers.as_ref()) {
-                        Ok(RomFetchOutcome::Received {
-                            host_hello,
-                            manifest,
-                            options,
-                            rom_bytes,
-                        }) => {
+                        Ok(RomFetchOutcome::Received(fetched)) => {
+                            let FetchedRom {
+                                host_hello,
+                                manifest,
+                                options,
+                                rom_bytes,
+                            } = *fetched;
                             *parked_guest = Some(ParkedGuest {
                                 link: raw_link,
                                 transfers,
@@ -347,6 +348,8 @@ pub(super) fn netplay_connect(
     }
 }
 
+type ConnectedLink = (Link, Option<Receiver<(u64, u64)>>, Option<LinkCut>);
+
 fn connect_link(
     channel: &Channel,
     link: PreparedLink,
@@ -354,7 +357,7 @@ fn connect_link(
     session_id: &str,
     fingerprint: &str,
     peer: &[Candidate],
-) -> Result<(Link, Option<Receiver<(u64, u64)>>, Option<LinkCut>), String> {
+) -> Result<ConnectedLink, String> {
     match link {
         PreparedLink::Loopback(socket) => {
             let cut = LinkCut::from_env().unwrap_or_else(|why| {
@@ -391,13 +394,15 @@ fn connect_link(
     }
 }
 
+struct FetchedRom {
+    host_hello: ::netplay::handshake::Hello,
+    manifest: ::netplay::handshake::Manifest,
+    options: Vec<(String, String)>,
+    rom_bytes: Vec<u8>,
+}
+
 enum RomFetchOutcome {
-    Received {
-        host_hello: ::netplay::handshake::Hello,
-        manifest: ::netplay::handshake::Manifest,
-        options: Vec<(String, String)>,
-        rom_bytes: Vec<u8>,
-    },
+    Received(Box<FetchedRom>),
     PeerBye(EndReason),
 }
 
@@ -536,12 +541,12 @@ fn fetch_offered_rom(
                     total,
                 },
             );
-            return Ok(RomFetchOutcome::Received {
+            return Ok(RomFetchOutcome::Received(Box::new(FetchedRom {
                 host_hello: hello.clone(),
                 manifest: m.clone(),
                 options,
                 rom_bytes: rom_bytes.unwrap_or_default(),
-            });
+            })));
         }
 
         if last_heard.elapsed() >= SILENCE_TIMEOUT {
