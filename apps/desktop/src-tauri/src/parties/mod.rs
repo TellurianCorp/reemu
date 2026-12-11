@@ -45,13 +45,13 @@ pub struct ArmedParty {
 pub(crate) struct ArmedSlot(Mutex<Option<ArmedParty>>);
 
 impl ArmedSlot {
-    fn arm(&self, party: ArmedParty) {
+    pub(crate) fn arm(&self, party: ArmedParty) {
         *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(party);
     }
 
     /// Devolve e limpa o arme só se for da mesma ROM; com outra ROM (ou
     /// nenhuma) limpa e devolve `None`.
-    fn take_for(&self, rom_id: Option<&str>) -> Option<ArmedParty> {
+    pub(crate) fn take_for(&self, rom_id: Option<&str>) -> Option<ArmedParty> {
         let taken = self.0.lock().unwrap_or_else(|p| p.into_inner()).take()?;
         (Some(taken.rom_id.as_str()) == rom_id).then_some(taken)
     }
