@@ -42,7 +42,7 @@ O `party_id` viaja em três lugares:
 - **Convite** (`netplay/dto.rs`): a linha "partida marcada com @host" e, para `invited`, a terceira ação "Recusar a partida" (`party_decline_invite`). Aceitar o convite de netplay confirma o membro na party no servidor.
 - **Sessão de jogo do host** (`gamelog.rs`): o `sync` e o `end` de `/play-sessions` levam `party_id` desde o carregamento da ROM, antes de existir sessão de netplay (D341). Se o servidor responde `409 party_mismatch`, o app limpa o `party_id` da sessão e reenvia uma vez como `sync` comum, para o check-in não se perder (um teste cobre o caso).
 
-O fim: só o host encerra a party, pelo "Encerrar partida" do menu de pausa, que termina o netplay com `host_left`; o servidor fecha a party. Cair a conexão, desync ou o convidado sair não fecham: a party segue ao vivo e o host chama de novo (D329).
+O fim, na prática: o servidor fecha a party quando uma sessão conectada termina com `host_left`, e não confere quem mandou o motivo. O `end_reason_wire` (`netplay/flow.rs`) manda `host_left` quando o host sai (`LocalLeft`) e também quando o convidado vê o host sair (`PeerLeft` no papel de convidado). Logo, o botão "Encerrar partida" do host fecha a party, e o ReEmu do convidado também pode fechá-la quando o host vai embora; uma party que chegou a conectar fecha de qualquer um dos lados. `guest_left`, `disconnected`, `desync` e `error` não fecham: a party segue ao vivo e o host chama de novo (D329). É o comportamento conhecido da v1 (R18 do contrato). Um `sync` com o `party_id` de uma party já fechada ou cancelada é aceito como `sync` comum, sem `409` (R12 do contrato): não é caminho de erro, o host segue jogando e o tempo e as conquistas não se perdem.
 
 ## 5. Interface (`packages/app-desktop/src/screens/parties/`, `hooks/`, `stores/`)
 
@@ -51,7 +51,7 @@ O fim: só o host encerra a party, pelo "Encerrar partida" do menu de pausa, que
 - **Lembretes** (`hooks/usePartyReminders.ts`): toasts 10 min antes e na hora, a partir da lista que o ReEmu já tem; só agenda `setTimeout` para o que começa nas próximas 24 h e reavalia a janela a cada 15 min. Não passam pelo modo discreto (são compromissos da pessoa); os toasts dos eventos `party-*` passam (`realtimeToastsAllowed`).
 - **"Marcar partida"** (`MarkPartyDialog.tsx`, na página da ROM ao lado de "Jogar online"): fica desabilitado sem `gameUuid` e a explicação aponta para "Escolher no catálogo" (D335).
 - **"Jogar com @fulano"** (`usePartyPlay.ts`, hook compartilhado pela aba e pela Home): acha a ROM por `rom_for`, abre "Qual ROM?" se preciso e lança `/play/:romId` com a intenção de host. O lobby já endereçado cria a sessão com `party_id`, envia o convite sozinho (uma vez por `partyId`, trava no `usePartiesStore`) e mostra "aguardando @fulano aceitar" com "Chamar de novo".
-- **Pausa:** "Encerrar partida" (`parties.endParty`) no menu de pausa, só para o host de uma party.
+- **Pausa:** "Encerrar partida" (`netplay.pause.endParty`, com a confirmação `netplay.pause.endPartyConfirm`) no menu de pausa, só para o host de uma party.
 - **Início** (`Home.tsx`): o carrossel ganha o slide "Próxima partida" (a mais próxima aberta com `startsAt` até 30 min atrás, ou ao vivo), com "Jogar com @fulano" como ação irmã, fora do botão do slide. Sem "Qual ROM?" resolvido, a Home leva a `/rede?aba=partidas`.
 
 ### Estado e eventos no frontend
@@ -150,6 +150,7 @@ Desvios deste plano em relação ao desenho, os que mudam comportamento ou contr
 - Três ou mais jogadores (o netplay v1 é 1x1).
 - Party de console marcada pelo ReEmu (hoje só o lugar `reemu`; o ReEmu não marca party de plataforma).
 - Atalho `(Y)` no controle para "Marcar partida".
+- Quem pode mandar `host_left` (R18 em `features/specs/launcher/reemu-scheduled-parties.md`, no Drive do Alvanista): o servidor poderia aceitá-lo só do host, ou o ReEmu deixar de mapear `PeerLeft` do convidado para `host_left`. Decisão do Edward, em aberto.
 - Busca no catálogo dentro do diálogo, para identificar o jogo antes de a flag da Biblioteca ligar (D335).
 
 Limites conhecidos:
