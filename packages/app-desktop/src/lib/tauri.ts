@@ -2533,11 +2533,13 @@ export const netplayInvite = (
   alvaId: string,
   romId: string,
   romOffer?: boolean,
+  partyId?: string | null,
 ) =>
   invoke<NetplayStatusDto>('netplay_invite', {
     alvaId,
     romId,
     romOffer: romOffer ?? null,
+    partyId: partyId ?? null,
   })
 export const netplayCancel = () => invoke<void>('netplay_cancel')
 export const netplayAccept = (sessionId: string) =>

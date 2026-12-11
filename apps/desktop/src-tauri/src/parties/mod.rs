@@ -51,13 +51,6 @@ impl ArmedSlot {
 
     /// Devolve e limpa o arme só se for da mesma ROM; com outra ROM (ou
     /// nenhuma) limpa e devolve `None`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "o lançamento da ROM consome o arme na task do frontend"
-        )
-    )]
     fn take_for(&self, rom_id: Option<&str>) -> Option<ArmedParty> {
         let taken = self.0.lock().unwrap_or_else(|p| p.into_inner()).take()?;
         (Some(taken.rom_id.as_str()) == rom_id).then_some(taken)
@@ -124,10 +117,6 @@ pub fn init(app: &AppHandle) {
 }
 
 /// Devolve e limpa a partida armada, só se for para esta ROM.
-#[expect(
-    dead_code,
-    reason = "o lançamento da ROM consome o arme na task do frontend"
-)]
 pub(crate) fn take_armed_for<R: Runtime>(
     app: &AppHandle<R>,
     rom_id: Option<&str>,

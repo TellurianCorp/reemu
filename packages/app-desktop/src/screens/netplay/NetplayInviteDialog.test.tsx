@@ -43,6 +43,8 @@ function sampleInvite(patch: Partial<NetplayInviteDto> = {}): NetplayInviteDto {
     romId: 'rom-1',
     romOffer: false,
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    partyId: null,
+    partyMemberStatus: null,
     ...patch,
   }
 }
