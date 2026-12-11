@@ -22,8 +22,6 @@ vi.mock('../lib/tauri', async (orig) => ({ ...(await orig<typeof import('../lib/
 vi.mock('../components/HomeHighlights', () => ({ HomeHighlights: () => null }))
 
 import i18n from '../i18n'
-import { ALVANISTA_CACHED_KEY } from '../hooks/useEffectiveProfile'
-import { PARTIES_QUERY_KEY } from '../hooks/useParties'
 import { useRealtimeStore } from '../stores/useRealtimeStore'
 import { Home } from './Home'
 import { emptyList, member, party, romEntry } from './parties/partyFixtures'
@@ -81,15 +79,12 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-/** Tudo já no cache: o carrossel nasce com o slide da partida. Crescer de 1
- *  para 2 slides depois de montado liga o autoplay do Embla antes do reInit,
- *  o que o happy-dom sob `act` não aguenta. */
+/** Nada no cache: a biblioteca de um jogo carrega primeiro e a partida chega
+ *  depois, então o carrossel passa de 1 para 2 slides já montado (o caminho
+ *  que derrubava a Início antes da `key` do `HeroCarousel`). */
 async function mount(list: PartyListDto) {
   api.partyList.mockResolvedValue(list)
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  qc.setQueryData(['roms'], ROMS)
-  qc.setQueryData(ALVANISTA_CACHED_KEY, STATUS)
-  qc.setQueryData(PARTIES_QUERY_KEY, list)
   const root = createRoot(host)
   await act(async () =>
     root.render(

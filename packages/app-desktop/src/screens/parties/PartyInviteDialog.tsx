@@ -35,7 +35,13 @@ import { partyStartsLabel } from './partyTime'
 import { useNow } from './useNow'
 
 const useStyles = makeStyles({
-  surface: { maxWidth: '480px', width: 'calc(100vw - 32px)' },
+  // Três botões de 160 px (o mínimo dos botões de diálogo, index.css) mais os
+  // espaços pedem 496 px de conteúdo: 560 de superfície (24 de padding de
+  // cada lado) cabe numa linha.
+  surface: { maxWidth: '560px', width: 'calc(100vw - 32px)' },
+  // `fluid` dá às ações a largura toda do corpo (sem ele, só a metade da
+  // direita, e "Depois" vazava pela esquerda); em janela estreita quebram linha.
+  actions: { flexWrap: 'wrap', justifyContent: 'flex-end' },
   content: { display: 'flex', flexDirection: 'column', rowGap: tokens.spacingVerticalM },
   hostRow: { display: 'flex', alignItems: 'center', gap: tokens.spacingHorizontalM },
   gameRow: { display: 'flex', flexDirection: 'column', rowGap: '2px' },
@@ -156,7 +162,7 @@ function InviteDialog({ invite, party }: { invite: PartyInviteEventDto; party: P
               </MessageBar>
             )}
           </DialogContent>
-          <DialogActions>
+          <DialogActions fluid className={s.actions}>
             <Button className={btn.secondary} disabled={busy} onClick={close}>
               {t('parties.inviteDialog.later')}
             </Button>
