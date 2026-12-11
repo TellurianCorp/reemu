@@ -33,14 +33,15 @@ export function partyStartsLabel(p: PartyDto, nowMs: number, t: Translate): stri
 
 /**
  * O outro participante da partida. Sem `myAlvaId`, vale o papel do
- * espectador: o host vê o convidado, os demais veem o host.
+ * espectador: o host vê quem tem a vaga (convidado ou confirmado, nunca
+ * quem só pediu para entrar), os demais veem o host.
  */
 export function otherMember(p: PartyDto, myAlvaId: string | null): PartyMemberDto | null {
   const me = myAlvaId ?? (p.viewerRole === 'host' ? p.hostAlvaId : null)
   if (me === null || me !== p.hostAlvaId) {
     return p.members.find((m) => m.alvaId === p.hostAlvaId && m.alvaId !== me) ?? null
   }
-  return p.members.find((m) => m.alvaId !== me) ?? null
+  return p.members.find((m) => m.alvaId !== me && m.status !== 'requested') ?? null
 }
 
 /**

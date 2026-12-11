@@ -1,4 +1,4 @@
-import type { PartyDto, PartyMemberDto } from '../../lib/tauri'
+import type { PartyDto, PartyMemberDto, RomEntry } from '../../lib/tauri'
 
 export function member(alvaId: string, role = 'guest', status = 'confirmed'): PartyMemberDto {
   return { alvaId, username: alvaId, avatarUrl: null, role, status, presentAt: null }
@@ -39,4 +39,19 @@ export function party(over: Partial<PartyDto> = {}): PartyDto {
 
 export function emptyList(over: Partial<import('../../lib/tauri').PartyListDto> = {}) {
   return { hosting: [], member: [], invites: [], requests: [], closed: [], ...over }
+}
+
+export function romEntry(id: string, over: Partial<RomEntry> = {}): RomEntry {
+  return {
+    id,
+    title: `Jogo ${id}`,
+    systemId: 'snes',
+    filePath: `C:/jogos/${id}.sfc`,
+    boxart: null,
+    lastPlayedAt: null,
+    addedAt: 1_700_000_000,
+    isFavorite: false,
+    playTimeSecs: 0,
+    ...over,
+  }
 }

@@ -120,7 +120,7 @@ import { useModalButtonStyles } from "../styles/buttons";
 import { useDetailStyles, useTabStyles } from "../styles/xbox";
 import { useToastStore } from "../stores/useToastStore";
 import { useTranslation } from "react-i18next";
-import { rankCores, requiresCompatibleCore } from "../lib/coreChoice";
+import { chooseCore, rankCores, romExtension } from "../lib/coreChoice";
 import { TOOLTIP_POSITION } from "../lib/tooltip";
 import { CloseButton } from "../components/CloseButton";
 
@@ -247,16 +247,10 @@ export function RomDetail() {
   useEffect(() => {
     if (hasRom) playRef.current?.focus({ preventScroll: true });
   }, [romId, hasRom]);
-  const ext = rom?.contentExtension ?? rom?.filePath.split(".").pop()?.toLowerCase() ?? "";
+  const ext = romExtension(rom);
   const coreList = rankCores(cores.data ?? [], rom?.systemId, ext, rom?.arcadeBoard);
   const [coreId, setCoreId] = useState("");
-  const systemDefaultCore = rom ? (sysCores.data?.[rom.systemId] ?? "") : "";
-  const chosenCore =
-    requiresCompatibleCore(rom?.systemId, ext, rom?.arcadeBoard)
-      ? [coreId, systemDefaultCore, coreList[0]?.coreId].find((id) =>
-          coreList.some((core) => core.coreId === id),
-        ) ?? ""
-      : coreId || systemDefaultCore || coreList[0]?.coreId || "";
+  const chosenCore = chooseCore(rom, cores.data ?? [], sysCores.data ?? {}, coreId);
   const biosStatus = useQuery({
     queryKey: ["bios-status", chosenCore],
     queryFn: () => listBiosStatus(chosenCore),

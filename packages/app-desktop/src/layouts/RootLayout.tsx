@@ -9,6 +9,7 @@ import { FilePicker } from '../components/FilePicker'
 import { PodcastDockPlayer } from '../components/PodcastDockPlayer'
 import { ToastLayer } from '../components/ToastLayer'
 import { NetplayInviteDialog } from '../screens/netplay/NetplayInviteDialog'
+import { PartyInviteDialog } from '../screens/parties/PartyInviteDialog'
 import { useAlvanistaRealtimeEvents } from '../hooks/useAlvanistaRealtime'
 import { useFullscreenSync } from '../hooks/useFullscreen'
 import { useGamepadStatus } from '../hooks/useGamepadStatus'
@@ -87,6 +88,7 @@ export function RootLayout() {
       <BindingCapture />
       <PodcastDockPlayer />
       <NetplayInviteDialog />
+      <PartyInviteDialog />
       <ToastLayer />
       <OnScreenKeyboard />
       <FilePicker />

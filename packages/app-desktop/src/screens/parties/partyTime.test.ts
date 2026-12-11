@@ -67,6 +67,14 @@ describe('otherMember', () => {
     expect(otherMember(p, 'alva_you')?.alvaId).toBe('alva_me')
     expect(otherMember(party({ members: [member('alva_me', 'host')] }), 'alva_me')).toBeNull()
   })
+  it('host_sees_the_seat_holder_not_a_requester', () => {
+    const p = party({
+      members: [member('alva_me', 'host'), member('alva_req', 'guest', 'requested'), member('alva_you', 'guest', 'invited')],
+    })
+    expect(otherMember(p, 'alva_me')?.alvaId).toBe('alva_you')
+    const onlyRequests = party({ members: [member('alva_me', 'host'), member('alva_req', 'guest', 'requested')] })
+    expect(otherMember(onlyRequests, 'alva_me')).toBeNull()
+  })
   it('falls_back_to_the_viewer_role_without_an_id', () => {
     const p = party({ members: [member('alva_me', 'host'), member('alva_you')] })
     expect(otherMember(p, null)?.alvaId).toBe('alva_you')
