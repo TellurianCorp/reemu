@@ -92,6 +92,8 @@ const RULES: Rule[] = [
   { test: /^member_not_found$/, id: 'partyMemberNotFound' },
   { test: /^game_not_found$/, id: 'partyGameNotFound' },
   { test: /^member_limit$/, id: 'partyMemberLimit' },
+  { test: /^bad_state$/, id: 'partyBadState' },
+  { test: /^already_member$/, id: 'partyAlreadyMember' },
   {
     // código `emulatorAlreadyOpen`; o texto cobre um backend sem o código
     test: /outro PPSSPP já está aberto/i,

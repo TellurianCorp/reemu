@@ -444,7 +444,7 @@ const es: Messages = {
         hint: 'Elige el juego en el catálogo e inténtalo de nuevo.',
       },
       partyMismatch: {
-        title: 'Esta partida ya no es la misma party.',
+        title: 'La partida programada cambió o ya terminó.',
         hint: 'Actualiza la lista de partidas e inténtalo de nuevo.',
       },
       partyHostLimit: {
@@ -500,8 +500,16 @@ const es: Messages = {
         hint: 'Elige el juego en el catálogo e inténtalo de nuevo.',
       },
       partyMemberLimit: {
-        title: 'La partida ya tiene demasiados participantes.',
-        hint: 'Cancela una solicitud o invitación antes de continuar.',
+        title: 'Ya participas en demasiadas partidas.',
+        hint: 'Sal de una partida o espera a que termine una antes de entrar en otra.',
+      },
+      partyBadState: {
+        title: 'Esta partida ya cambió.',
+        hint: 'Puede que ya se haya respondido o terminado. Actualiza la lista de partidas.',
+      },
+      partyAlreadyMember: {
+        title: 'Ya estás en esta partida.',
+        hint: 'Búscala en la pestaña Partidas.',
       },
     },
   },
@@ -2883,7 +2891,7 @@ const es: Messages = {
       pathRelay: 'relay',
       swapSides: 'Cambiar mando (tú: P{{port}})',
       endParty: 'Terminar partida',
-      endPartyConfirm: '¿Terminar la partida para los dos? Se contará y se cerrará en Alvanista.',
+      endPartyConfirm: '¿Terminar la partida para los dos? Si jugaron juntos, se cuenta y se cierra en Alvanista.',
     },
     hud: {
       rtt: '{{ms}} ms',

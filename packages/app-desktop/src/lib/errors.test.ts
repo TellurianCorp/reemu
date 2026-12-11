@@ -103,7 +103,10 @@ describe('describeError, partidas marcadas', () => {
   it.each([
     ['game_unresolved', /ainda não identificou este jogo/],
     ['not_friend', /Gamers conectados/],
-    ['party_mismatch', /não é mais esta/],
+    ['party_mismatch', /mudou ou já terminou/],
+    ['member_limit', /participa de partidas demais/],
+    ['bad_state', /já mudou/],
+    ['already_member', /já está nessa partida/],
     ['account_muted', /silenciada/],
     ['party_not_found', /não encontrada/],
     ['venue_locked', /dois jogadores/],

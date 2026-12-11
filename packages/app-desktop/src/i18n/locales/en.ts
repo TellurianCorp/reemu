@@ -444,7 +444,7 @@ const en: Messages = {
         hint: 'Pick the game from the catalogue and try again.',
       },
       partyMismatch: {
-        title: 'This party is no longer the same party.',
+        title: 'The scheduled party changed or has already ended.',
         hint: 'Refresh the party list and try again.',
       },
       partyHostLimit: {
@@ -500,8 +500,16 @@ const en: Messages = {
         hint: 'Pick the game from the catalogue and try again.',
       },
       partyMemberLimit: {
-        title: 'The party already has too many participants.',
-        hint: 'Cancel a request or invite before continuing.',
+        title: 'You are already in too many parties.',
+        hint: 'Leave a party or wait for one to end before joining another.',
+      },
+      partyBadState: {
+        title: 'This party has already changed.',
+        hint: 'It may have been answered or ended already. Refresh the party list.',
+      },
+      partyAlreadyMember: {
+        title: 'You are already in this party.',
+        hint: 'Find it in the Parties tab.',
       },
     },
   },
@@ -2883,7 +2891,7 @@ const en: Messages = {
       pathRelay: 'relay',
       swapSides: 'Swap controller (you: P{{port}})',
       endParty: 'End party',
-      endPartyConfirm: 'End the party for both of you? It will be counted and closed on Alvanista.',
+      endPartyConfirm: 'End the party for both of you? If you played together, it is counted and closed on Alvanista.',
     },
     hud: {
       rtt: '{{ms}} ms',

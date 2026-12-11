@@ -445,7 +445,7 @@ const ptBR = {
         hint: 'Escolha o jogo no catálogo e tente de novo.',
       },
       partyMismatch: {
-        title: 'Essa partida não é mais esta party.',
+        title: 'A partida marcada mudou ou já terminou.',
         hint: 'Atualize a lista de partidas e tente de novo.',
       },
       partyHostLimit: {
@@ -501,8 +501,16 @@ const ptBR = {
         hint: 'Escolha o jogo no catálogo e tente de novo.',
       },
       partyMemberLimit: {
-        title: 'A partida já tem participantes demais.',
-        hint: 'Cancele um pedido ou convite antes de continuar.',
+        title: 'Você já participa de partidas demais.',
+        hint: 'Saia de uma partida ou espere uma terminar antes de entrar em outra.',
+      },
+      partyBadState: {
+        title: 'Essa partida já mudou.',
+        hint: 'Ela pode já ter sido respondida ou encerrada. Atualize a lista de partidas.',
+      },
+      partyAlreadyMember: {
+        title: 'Você já está nessa partida.',
+        hint: 'Veja a partida na aba Partidas.',
       },
     },
   },
@@ -2884,7 +2892,7 @@ const ptBR = {
       pathRelay: 'relay',
       swapSides: 'Trocar controle (você: P{{port}})',
       endParty: 'Encerrar partida',
-      endPartyConfirm: 'Encerrar a partida para os dois? Ela vai ser contada e fechada no Alvanista.',
+      endPartyConfirm: 'Encerrar a partida para os dois? Se vocês jogaram juntos, ela é contada e fechada no Alvanista.',
     },
     hud: {
       rtt: '{{ms}} ms',
