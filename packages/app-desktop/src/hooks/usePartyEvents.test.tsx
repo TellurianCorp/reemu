@@ -20,7 +20,7 @@ const api = vi.hoisted(() => ({
 vi.mock('../lib/tauri', async (orig) => ({ ...(await orig<typeof import('../lib/tauri')>()), ...api }))
 
 import '../i18n'
-import { party, member } from '../screens/parties/partyFixtures'
+import { emptyList, party, member } from '../screens/parties/partyFixtures'
 import { usePartiesStore } from '../stores/usePartiesStore'
 import { useRealtimeStore } from '../stores/useRealtimeStore'
 import { useToastStore } from '../stores/useToastStore'
@@ -43,7 +43,11 @@ beforeEach(async () => {
   useToastStore.setState({ queue: [] })
   usePartiesStore.setState({ pendingInvite: null, statusById: {} })
   const prefs = useRealtimeStore.getState().prefs
-  useRealtimeStore.setState({ streamConnected: false, prefs: { ...prefs, toastsEnabled: true } })
+  useRealtimeStore.setState({
+    streamConnected: false,
+    selfId: 'alva_me',
+    prefs: { ...prefs, toastsEnabled: true },
+  })
   api.onPartyInvite.mockReset().mockImplementation((cb) => {
     onInvite = cb
     return () => {}
@@ -151,6 +155,72 @@ describe('usePartyEvents', () => {
     )
     expect(useToastStore.getState().queue).toHaveLength(0)
     expect(invalidatedParties()).toBe(true)
+  })
+
+  describe('names in party-updated, with production-shaped frames', () => {
+    // O quadro de cada membro traz só `requested`, `invited` e `confirmed`, e
+    // também chega a quem agiu. Quem recusou some do quadro.
+    const bruno = { ...member('alva_bruno', 'member', 'invited'), username: 'bruno' }
+    const rui = { ...member('alva_rui', 'member', 'requested'), username: 'rui' }
+    const me = member('alva_me', 'host')
+    const ana = { ...member('alva_ana', 'host'), username: 'ana' }
+    const hosted = (members = [me, bruno]) => party({ id: 'p1', hostAlvaId: 'alva_me', viewerRole: 'host', members })
+    const invited = party({
+      id: 'p2',
+      hostAlvaId: 'alva_ana',
+      viewerRole: 'member',
+      viewerStatus: 'invited',
+      members: [ana, member('alva_me', 'member', 'invited')],
+    })
+    const frame = (partyId: string, reason: string, members: PartyUpdatedEventDto['members']) =>
+      onUpdated({ partyId, status: 'open', startsAt: new Date().toISOString(), members, reason })
+    const messages = () => useToastStore.getState().queue.map((q) => q.message)
+
+    it('the host hears who declined: the invitee gone from the frame, from the cached list', async () => {
+      qc.setQueryData(['parties'], emptyList({ hosting: [hosted()] }))
+      await act(async () => frame('p1', 'declined', [me]))
+      expect(messages()).toEqual(['bruno recusou a partida'])
+    })
+
+    it('the invitee who declined gets the frame too and no toast', async () => {
+      qc.setQueryData(['parties'], emptyList({ invites: [invited] }))
+      await act(async () => frame('p2', 'declined', [ana]))
+      expect(messages()).toEqual([])
+    })
+
+    it('a request the host turned down is the host own act: no toast', async () => {
+      qc.setQueryData(['parties'], emptyList({ hosting: [hosted([me, rui])] }))
+      await act(async () => frame('p1', 'declined', [me]))
+      expect(messages()).toEqual([])
+    })
+
+    it('a decline with nobody to name uses the nameless text with the game', async () => {
+      qc.setQueryData(['parties'], emptyList({ hosting: [hosted([me])] }))
+      await act(async () => frame('p1', 'declined', [me]))
+      expect(messages()).toEqual(['Um convidado recusou a partida de Super Game'])
+    })
+
+    it('a decline for a party missing from the list has no toast and never names the wrong person', async () => {
+      await act(async () => frame('p1', 'declined', [me, { ...member('alva_x', 'member', 'confirmed'), username: 'x' }]))
+      expect(messages()).toEqual([])
+    })
+
+    it('the host hears who accepted', async () => {
+      qc.setQueryData(['parties'], emptyList({ hosting: [hosted()] }))
+      await act(async () => frame('p1', 'confirmed', [me, { ...bruno, status: 'confirmed' }]))
+      expect(messages()).toEqual(['bruno vai jogar'])
+    })
+
+    it('the guest who accepted gets the frame too and no toast about themself', async () => {
+      qc.setQueryData(['parties'], emptyList({ invites: [invited] }))
+      await act(async () => frame('p2', 'confirmed', [ana, member('alva_me', 'member', 'confirmed')]))
+      expect(messages()).toEqual([])
+    })
+
+    it('a confirmed frame with no confirmed guest names nobody', async () => {
+      await act(async () => frame('p1', 'confirmed', [ana, rui]))
+      expect(messages()).toEqual([])
+    })
   })
 
   it('streamConnected false to true invalidates the parties', async () => {

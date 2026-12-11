@@ -2712,6 +2712,9 @@ const es: Messages = {
       reminderNow: '{{game}} con {{user}} empieza ahora',
       openAction: 'Abrir',
       accepted: 'Partida aceptada',
+      declinedUnnamed: 'Un invitado rechazó la partida de {{game}}',
+      reminder10Unnamed: 'Tu partida de {{game}} empieza en 10 min',
+      reminderNowUnnamed: 'Tu partida de {{game}} empieza ahora',
     },
     sub: {
       upcoming: 'Próximas',

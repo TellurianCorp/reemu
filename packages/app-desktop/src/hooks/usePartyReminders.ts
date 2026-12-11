@@ -44,10 +44,16 @@ export function usePartyReminders() {
       const startsMs = Date.parse(p.startsAt)
       const other = otherMember(p, selfId)
       const params = { game: p.game.title, user: other?.username ?? other?.alvaId ?? '' }
-      const plan: [number, string][] = [
-        [startsMs - REMINDER_LEAD_MS, 'parties.toast.reminder10'],
-        [startsMs, 'parties.toast.reminderNow'],
-      ]
+      // Ninguém tem a vaga (aberta, ou só pedidos sem resposta): sem nome.
+      const plan: [number, string][] = other
+        ? [
+            [startsMs - REMINDER_LEAD_MS, 'parties.toast.reminder10'],
+            [startsMs, 'parties.toast.reminderNow'],
+          ]
+        : [
+            [startsMs - REMINDER_LEAD_MS, 'parties.toast.reminder10Unnamed'],
+            [startsMs, 'parties.toast.reminderNowUnnamed'],
+          ]
       for (const [fireAt, key] of plan) {
         const delay = fireAt - now
         const mark = `${p.id}|${p.startsAt}|${key}`

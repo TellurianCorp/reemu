@@ -12,7 +12,8 @@ const api = vi.hoisted(() => ({ partyList: vi.fn(), alvanistaCachedStatus: vi.fn
 vi.mock('../lib/tauri', async (orig) => ({ ...(await orig<typeof import('../lib/tauri')>()), ...api }))
 
 import '../i18n'
-import { emptyList, party } from '../screens/parties/partyFixtures'
+import { emptyList, member, party } from '../screens/parties/partyFixtures'
+import { useRealtimeStore } from '../stores/useRealtimeStore'
 import { useToastStore } from '../stores/useToastStore'
 import { usePartyReminders } from './usePartyReminders'
 
@@ -50,6 +51,7 @@ async function mount(list: PartyListDto) {
 beforeEach(() => {
   vi.useFakeTimers()
   useToastStore.setState({ queue: [] })
+  useRealtimeStore.setState({ selfId: 'alva_me' })
   api.alvanistaCachedStatus.mockResolvedValue({
     connected: true,
     ended: false,
@@ -89,6 +91,28 @@ describe('usePartyReminders', () => {
     })
     expect(messages()).toHaveLength(1)
     expect(messages()[0]).toContain('agora')
+  })
+
+  it('names the other member', async () => {
+    const bruno = { ...member('alva_bruno'), username: 'bruno' }
+    await mount(emptyList({ hosting: [party({ startsAt: at(5 * MIN), members: [member('alva_me', 'host'), bruno] })] }))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6 * MIN)
+    })
+    expect(messages()).toEqual(['Super Game com bruno começa agora'])
+  })
+
+  it('a party nobody joined uses the nameless text', async () => {
+    // Só o host e um pedido sem resposta: ninguém tem a vaga.
+    const members = [member('alva_me', 'host'), member('alva_rui', 'member', 'requested')]
+    await mount(emptyList({ hosting: [party({ startsAt: at(30 * MIN), members })] }))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(31 * MIN)
+    })
+    expect(messages()).toEqual([
+      'Sua partida de Super Game começa em 10 min',
+      'Sua partida de Super Game começa agora',
+    ])
   })
 
   it('a party 28 days out schedules nothing', async () => {

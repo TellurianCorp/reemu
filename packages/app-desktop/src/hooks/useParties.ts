@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { partyList } from '../lib/tauri'
+import { partyList, type PartyDto, type PartyListDto } from '../lib/tauri'
 import { useAlvanistaCachedStatus } from './useCreatorRadar'
 import { isNetplayAuthorized } from './useNetplayConsent'
 
@@ -19,6 +19,16 @@ export function useParties(enabled: boolean) {
     enabled,
     refetchInterval: REFRESH_MS,
   })
+}
+
+/** A partida `id` em qualquer um dos cinco grupos da lista. */
+export function findParty(list: PartyListDto | undefined, id: string): PartyDto | undefined {
+  if (!list) return undefined
+  for (const group of [list.hosting, list.member, list.invites, list.requests, list.closed]) {
+    const found = group.find((p) => p.id === id)
+    if (found) return found
+  }
+  return undefined
 }
 
 /** Conta conectada com os escopos de partida online. */

@@ -2713,6 +2713,9 @@ const ptBR = {
       reminderNow: '{{game}} com {{user}} começa agora',
       openAction: 'Abrir',
       accepted: 'Partida aceita',
+      declinedUnnamed: 'Um convidado recusou a partida de {{game}}',
+      reminder10Unnamed: 'Sua partida de {{game}} começa em 10 min',
+      reminderNowUnnamed: 'Sua partida de {{game}} começa agora',
     },
     sub: {
       upcoming: 'Próximas',
