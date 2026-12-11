@@ -21,6 +21,8 @@ import { INITIAL_NETPLAY_STATUS, useNetplayStore } from '../../stores/useNetplay
 import { usePartiesStore } from '../../stores/usePartiesStore'
 import { useToastStore } from '../../stores/useToastStore'
 import { PartyInviteDialog } from './PartyInviteDialog'
+import { emptyList, member, party } from './partyFixtures'
+import { partyStartsLabel } from './partyTime'
 
 function invite(over: Partial<PartyInviteEventDto> = {}): PartyInviteEventDto {
   return {
@@ -77,8 +79,9 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-async function mount() {
+async function mount(seed?: (client: QueryClient) => void) {
   qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  seed?.(qc)
   const root = createRoot(host)
   await act(async () =>
     root.render(
@@ -159,6 +162,62 @@ describe('PartyInviteDialog', () => {
     expect(usePartiesStore.getState().pendingInvite).toBeNull()
     expect(api.partyAcceptInvite).not.toHaveBeenCalled()
     expect(api.partyDeclineInvite).not.toHaveBeenCalled()
+  })
+
+  describe('the cached parties list', () => {
+    const asInvite = (over: Parameters<typeof party>[0] = {}) =>
+      party({
+        id: 'p9',
+        hostAlvaId: 'alva_ana',
+        viewerRole: 'member',
+        viewerStatus: 'invited',
+        members: [{ ...member('alva_ana', 'host'), username: 'ana' }, member('alva_me', 'member', 'invited')],
+        ...over,
+      })
+
+    it('closes when a list fetched after the invite no longer shows it as an invite (answered elsewhere)', async () => {
+      usePartiesStore.setState({ pendingInvite: invite() })
+      await mount()
+      await vi.waitFor(() => expect(button(i18n.t('parties.inviteDialog.accept'))).toBeTruthy())
+      // Aceito no site: a partida passa para `member`.
+      await act(async () => {
+        qc.setQueryData(['parties'], emptyList({ member: [asInvite({ viewerStatus: 'confirmed' })] }), {
+          updatedAt: Date.now() + 1_000,
+        })
+      })
+      await vi.waitFor(() => expect(usePartiesStore.getState().pendingInvite).toBeNull())
+      expect(api.partyAcceptInvite).not.toHaveBeenCalled()
+    })
+
+    it('a list older than the invite does not close it', async () => {
+      usePartiesStore.setState({ pendingInvite: invite() })
+      await mount((client) =>
+        client.setQueryData(['parties'], emptyList(), { updatedAt: Date.now() - 60_000 }),
+      )
+      await vi.waitFor(() => expect(button(i18n.t('parties.inviteDialog.accept'))).toBeTruthy())
+      expect(usePartiesStore.getState().pendingInvite).not.toBeNull()
+    })
+
+    it('a list that still shows the invite keeps it open', async () => {
+      usePartiesStore.setState({ pendingInvite: invite() })
+      await mount()
+      await act(async () => {
+        qc.setQueryData(['parties'], emptyList({ invites: [asInvite()] }), { updatedAt: Date.now() + 1_000 })
+      })
+      await vi.waitFor(() => expect(button(i18n.t('parties.inviteDialog.accept'))).toBeTruthy())
+      expect(usePartiesStore.getState().pendingInvite).not.toBeNull()
+    })
+
+    it('shows the cached startsAt over the event one (rescheduled)', async () => {
+      const moved = new Date(Date.now() + 3 * 24 * 3_600_000).toISOString()
+      usePartiesStore.setState({ pendingInvite: invite() })
+      await mount((client) => client.setQueryData(['parties'], emptyList({ invites: [asInvite({ startsAt: moved })] })))
+      const translate = i18n.t as unknown as (k: string, o?: Record<string, unknown>) => string
+      const label = partyStartsLabel(asInvite({ startsAt: moved }), Date.now(), translate)
+      await vi.waitFor(() => expect(text()).toContain(label))
+      const original = partyStartsLabel(asInvite({ startsAt: invite().startsAt }), Date.now(), translate)
+      expect(text()).not.toContain(original)
+    })
   })
 
   it('an accept error keeps the invite and shows the error', async () => {

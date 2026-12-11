@@ -18,7 +18,7 @@ import {
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { PARTIES_QUERY_KEY } from '../../hooks/useParties'
+import { findParty, PARTIES_QUERY_KEY, useParties } from '../../hooks/useParties'
 import { DIALOG_FADE_ONLY } from '../../lib/motion'
 import { platformLabel } from '../../lib/platform'
 import {
@@ -76,7 +76,8 @@ function partyFromInvite(i: PartyInviteEventDto): PartyDto {
 /**
  * Convite de partida marcada que acabou de chegar (`party-invite`). Não modal
  * e independente do netplay: aparece também com um jogo aberto, online ou
- * não. "Depois" só fecha; o convite continua na aba Partidas.
+ * não. "Depois" só fecha; o convite continua na aba Partidas. Respondido em
+ * outro lugar (aba Partidas, site), fecha sozinho quando a lista mostra.
  */
 export function PartyInviteDialog() {
   const invite = usePartiesStore((st) => st.pendingInvite)
@@ -105,11 +106,30 @@ function InviteDialog({ invite, party }: { invite: PartyInviteEventDto; party: P
   const push = useToastStore((st) => st.push)
   const [busy, setBusy] = useState(false)
   const nowMs = useNow()
+  // Só lê a lista guardada; quem busca é o `useParties` do RootLayout, que o
+  // próprio `party-invite` invalidou.
+  const parties = useParties(false)
+  const [openedAt] = useState(() => Date.now())
 
+  // Uma lista buscada depois do convite que não o mostra mais como convite:
+  // foi respondido na aba Partidas ou no site. Lista mais velha não conta.
+  const answeredElsewhere =
+    parties.data !== undefined &&
+    parties.dataUpdatedAt > openedAt &&
+    !parties.data.invites.some((p) => p.id === invite.partyId)
+  useEffect(() => {
+    if (answeredElsewhere && usePartiesStore.getState().pendingInvite?.partyId === invite.partyId) {
+      setPendingInvite(null)
+    }
+  }, [answeredElsewhere, invite.partyId, setPendingInvite])
+
+  // Remarcada depois do convite: vale o horário da lista.
+  const cached = findParty(parties.data, invite.partyId)
+  const shown = cached ? { ...party, startsAt: cached.startsAt } : party
   const translate = t as unknown as (k: string, o?: Record<string, unknown>) => string
-  const when = Number.isNaN(Date.parse(invite.startsAt))
+  const when = Number.isNaN(Date.parse(shown.startsAt))
     ? null
-    : partyStartsLabel(party, nowMs, translate)
+    : partyStartsLabel(shown, nowMs, translate)
   const system = platformLabel(invite.game.system)
   const haveRom = invite.hasContent && invite.romId !== null
 
