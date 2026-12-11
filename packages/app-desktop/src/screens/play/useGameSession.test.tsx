@@ -16,7 +16,8 @@ const api = vi.hoisted(() => ({
 }))
 vi.mock('../../lib/tauri', async (orig) => ({ ...(await orig<typeof import('../../lib/tauri')>()), ...api }))
 
-import '../../i18n'
+import i18n from '../../i18n'
+import { useToastStore } from '../../stores/useToastStore'
 import { useGameSession } from './useGameSession'
 
 const LOADED = { aspectRatio: 4 / 3, baseWidth: 256, baseHeight: 224 }
@@ -31,6 +32,7 @@ beforeEach(() => {
   api.currentFocus.mockResolvedValue('GameFocused')
   api.toggleFocus.mockResolvedValue(undefined)
   api.partyArmLaunch.mockResolvedValue(undefined)
+  useToastStore.setState({ queue: [] })
 })
 afterEach(async () => {
   await unmount?.()
@@ -81,9 +83,18 @@ describe('useGameSession and a scheduled party', () => {
     expect(api.partyArmLaunch).not.toHaveBeenCalled()
   })
 
-  it('still loads the game when arming fails', async () => {
+  it('still loads the game when arming fails, and says the party was not armed', async () => {
     api.partyArmLaunch.mockRejectedValue('no_account')
     await run({ ...BASE, netplay: { kind: 'host', partyId: 'p1' } })
     expect(api.loadGame).toHaveBeenCalledTimes(1)
+    const errors = useToastStore.getState().queue.filter((q) => q.variant === 'Error')
+    expect(errors).toHaveLength(1)
+    expect(errors[0].title).toBe(i18n.t('errors.rules.netplayNoAccount.title'))
+    expect(errors[0].detail).toContain('no_account')
+  })
+
+  it('does not toast when arming works', async () => {
+    await run({ ...BASE, netplay: { kind: 'host', partyId: 'p1' } })
+    expect(useToastStore.getState().queue.filter((q) => q.variant === 'Error')).toHaveLength(0)
   })
 })
