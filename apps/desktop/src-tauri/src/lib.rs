@@ -28,6 +28,7 @@ const SHOW_AFTER_PRESENTS: u32 = if cfg!(target_os = "windows") { 2 } else { 1 }
 mod live;
 mod netplay;
 mod netplay_dev;
+mod parties;
 mod perf;
 mod play_clock;
 pub mod presence;
