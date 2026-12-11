@@ -16,6 +16,7 @@ const api = vi.hoisted(() => ({
   listRoms: vi.fn(),
   listInstalledCores: vi.fn(),
   listSystemCores: vi.fn(),
+  netplayCoreVerified: vi.fn(),
   partyArmLaunch: vi.fn(),
   partySetRom: vi.fn(),
   partyCancel: vi.fn(),
@@ -103,6 +104,15 @@ beforeEach(() => {
   ])
   api.listInstalledCores.mockResolvedValue([SNES_CORE])
   api.listSystemCores.mockResolvedValue({})
+  // "Jogar com" só abre com um core verificado para netplay.
+  api.netplayCoreVerified.mockImplementation(async (coreId: string) => ({
+    coreId,
+    libraryVersion: '1',
+    testedOn: '2026-12-04',
+    notes: '',
+    singlePort: false,
+    hasRtc: false,
+  }))
   api.partyArmLaunch.mockResolvedValue(undefined)
   api.partySetRom.mockResolvedValue(undefined)
   api.partyCancel.mockResolvedValue(undefined)

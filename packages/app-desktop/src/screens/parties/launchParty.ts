@@ -8,8 +8,9 @@ export interface LaunchPartyDeps {
   navigate: (to: string, options?: NavigateOptions) => void
   /** A biblioteca: a ROM guardada da partida só vale se ainda estiver aqui. */
   roms: readonly RomEntry[]
-  /** O core que abre a ROM (`chooseCore`), ou nada quando nenhum serve. */
-  chosenCoreFor: (rom: RomEntry) => string | null
+  /** O core verificado para jogar online que abre a ROM (`usePartyPlay`), ou
+   *  nada quando nenhum instalado serve. */
+  chosenCoreFor: (rom: RomEntry) => Promise<string | null>
   /** Abre "Qual ROM?" para a partida. */
   openWhichRom: (p: PartyDto) => void
 }
@@ -29,9 +30,11 @@ export async function launchPartyAsHost(
     deps.openWhichRom(p)
     return
   }
-  const core = deps.chosenCoreFor(rom)
+  const core = await deps.chosenCoreFor(rom)
   if (!core) {
-    // Sem core instalado que abra a ROM: a página do jogo explica e leva aos cores.
+    // Sem core verificado para netplay que abra a ROM: a página do jogo diz
+    // que o core não foi verificado e leva aos cores. Abrir com outro faria o
+    // lobby falhar (`unverified_core`) depois de o jogo já ter carregado.
     deps.navigate(`/rom/${rom.id}`)
     return
   }

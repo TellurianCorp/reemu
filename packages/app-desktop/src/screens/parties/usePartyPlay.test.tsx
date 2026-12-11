@@ -12,6 +12,7 @@ const api = vi.hoisted(() => ({
   listRoms: vi.fn(),
   listInstalledCores: vi.fn(),
   listSystemCores: vi.fn(),
+  netplayCoreVerified: vi.fn(),
 }))
 vi.mock('../../lib/tauri', async (orig) => ({ ...(await orig<typeof import('../../lib/tauri')>()), ...api }))
 
@@ -29,11 +30,21 @@ const SNES_CORE = {
   renderBackend: null,
   systems: ['snes'],
 }
+const BSNES_CORE = { ...SNES_CORE, coreId: 'bsnes_libretro', name: 'bsnes' }
+const verified = (coreId: string) => ({
+  coreId,
+  libraryVersion: '1',
+  testedOn: '2026-12-04',
+  notes: '',
+  singlePort: false,
+  hasRtc: false,
+})
 
 let host: HTMLDivElement
 let unmount: (() => Promise<void>) | null = null
 let play: ((p: PartyDto) => void) | null = null
 let lastPath = ''
+let lastSearch = ''
 
 function Harness({ openWhichRom }: { openWhichRom: (p: PartyDto) => void }) {
   const run = usePartyPlay(openWhichRom)
@@ -43,6 +54,7 @@ function Harness({ openWhichRom }: { openWhichRom: (p: PartyDto) => void }) {
   }, [run])
   useEffect(() => {
     lastPath = loc.pathname
+    lastSearch = loc.search
   }, [loc])
   return null
 }
@@ -68,6 +80,10 @@ beforeEach(() => {
   vi.clearAllMocks()
   play = null
   lastPath = ''
+  lastSearch = ''
+  api.netplayCoreVerified.mockImplementation(async (id: string) =>
+    id === 'snes9x_libretro' ? verified(id) : null,
+  )
   api.listRoms.mockResolvedValue([romEntry('r1')])
   api.listInstalledCores.mockResolvedValue([SNES_CORE])
   api.listSystemCores.mockResolvedValue({})
@@ -99,6 +115,31 @@ describe('usePartyPlay', () => {
     await vi.waitFor(() => expect(lastPath).toBe('/play/r1'))
     expect(api.listRoms).toHaveBeenCalled()
     expect(openWhichRom).not.toHaveBeenCalled()
+  })
+
+  it('a_system_default_not_verified_for_netplay_yields_to_a_verified_ranked_core', async () => {
+    // bsnes é o padrão do sistema e vem antes no ranking por nome, mas não
+    // é verificado para netplay: o lobby falharia com unverified_core.
+    api.listInstalledCores.mockResolvedValue([BSNES_CORE, SNES_CORE])
+    api.listSystemCores.mockResolvedValue({ snes: 'bsnes_libretro' })
+    const openWhichRom = vi.fn()
+    await mount(openWhichRom)
+    await act(async () => play!(party({ romId: 'r1' })))
+    await vi.waitFor(() => expect(lastPath).toBe('/play/r1'))
+    expect(lastSearch).toBe('?core=snes9x_libretro')
+    expect(api.netplayCoreVerified).toHaveBeenCalledWith('bsnes_libretro', 'r1')
+    expect(api.netplayCoreVerified).toHaveBeenCalledWith('snes9x_libretro', 'r1')
+  })
+
+  it('no_core_verified_for_netplay_opens_the_rom_page_and_does_not_launch', async () => {
+    api.listInstalledCores.mockResolvedValue([BSNES_CORE])
+    api.listSystemCores.mockResolvedValue({ snes: 'bsnes_libretro' })
+    const openWhichRom = vi.fn()
+    await mount(openWhichRom)
+    await act(async () => play!(party({ romId: 'r1' })))
+    await vi.waitFor(() => expect(lastPath).toBe('/rom/r1'))
+    expect(openWhichRom).not.toHaveBeenCalled()
+    expect(useToastStore.getState().queue).toHaveLength(0)
   })
 
   it('a_failure_becomes_a_party_error_toast', async () => {

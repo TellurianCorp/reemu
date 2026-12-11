@@ -14,7 +14,7 @@ function deps() {
   return {
     navigate: vi.fn(),
     roms: ROMS,
-    chosenCoreFor: vi.fn(() => 'snes9x_libretro' as string | null),
+    chosenCoreFor: vi.fn(async () => 'snes9x_libretro' as string | null),
     openWhichRom: vi.fn(),
   }
 }
@@ -64,7 +64,7 @@ describe('launchPartyAsHost', () => {
 
   it('without_a_core_opens_the_rom_page_instead_of_playing', async () => {
     const d = deps()
-    d.chosenCoreFor.mockReturnValue(null)
+    d.chosenCoreFor.mockResolvedValue(null)
     await launchPartyAsHost(party({ romId: 'r1' }), 'alva_me', d)
     expect(d.navigate).toHaveBeenCalledWith('/rom/r1')
   })
