@@ -101,7 +101,7 @@ describe('describeError em outro idioma', () => {
 
 describe('describeError, partidas marcadas', () => {
   it.each([
-    ['game_unresolved', /Abra o jogo/],
+    ['game_unresolved', /ainda não identificou este jogo/],
     ['not_friend', /Gamers conectados/],
     ['party_mismatch', /não é mais esta/],
     ['account_muted', /silenciada/],
@@ -111,5 +111,12 @@ describe('describeError, partidas marcadas', () => {
     const d = describeError(new Error(code), 'openGame')
     expect(d.title).toMatch(title)
     expect(d.technical).toBe(code)
+  })
+
+  it('game_unresolved leva a escolher o jogo no catálogo, não a abrir o jogo', () => {
+    // Abrir o jogo não preenche o gameUuid; escolher no catálogo, sim.
+    const d = describeError('game_unresolved', 'party')
+    expect(d.hint).toContain(`${i18n.t('game.info')} › ${i18n.t('catalog.pick.button')}`)
+    expect(`${d.title} ${d.hint}`).not.toMatch(/abr(a|ir) o jogo/i)
   })
 })

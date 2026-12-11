@@ -433,8 +433,8 @@ const ptBR = {
         hint: 'Tente de novo em instantes.',
       },
       partyGameUnresolved: {
-        title: 'Abra o jogo uma vez para o ReEmu identificá-lo no Alvanista.',
-        hint: 'Depois de abrir o jogo, marque a partida de novo.',
+        title: 'O Alvanista ainda não identificou este jogo.',
+        hint: 'Na página do jogo, escolha-o no catálogo em Informações completas › Escolher o jogo e marque a partida de novo.',
       },
       partySystemNotNetplay: {
         title: 'Esse sistema ainda não joga online pelo ReEmu.',

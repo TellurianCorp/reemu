@@ -38,7 +38,6 @@ const VERIFIED = {
   singlePort: false,
   hasRtc: false,
 }
-const IDENTITY = 'Identifique o jogo pelo catálogo antes de marcar.'
 
 function friend(id: string, username: string, online: boolean): PartnerFriend {
   return { id, username, avatarUrl: null, profileUrl: `https://x/${username}`, online, playingNow: null }
@@ -102,7 +101,6 @@ async function mount() {
               rom={ROM}
               coreVerified={VERIFIED}
               coreVersion="0.10"
-              identityHint={IDENTITY}
               onPlay={onPlay}
             />
           </MemoryRouter>
@@ -234,7 +232,8 @@ describe('MarkPartyDialog', () => {
     await click(containing('kess'))
     await click(exact(L.now()))
     await click(exact(L.submit()))
-    expect(text()).toContain(IDENTITY)
+    expect(text()).toContain(i18n.t('errors.rules.partyGameUnresolved.title'))
+    expect(text()).toContain(i18n.t('errors.rules.partyGameUnresolved.hint'))
     expect(onPlay).not.toHaveBeenCalled()
     expect(where()).toBe('/rom/r1')
   })

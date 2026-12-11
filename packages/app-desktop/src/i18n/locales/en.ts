@@ -432,8 +432,8 @@ const en: Messages = {
         hint: 'Please try again in a moment.',
       },
       partyGameUnresolved: {
-        title: 'Open the game once so ReEmu can identify it on Alvanista.',
-        hint: 'Then schedule the party again.',
+        title: 'Alvanista has not identified this game yet.',
+        hint: 'On the game page, pick it from the catalog in Full details › Choose game, then schedule the party again.',
       },
       partySystemNotNetplay: {
         title: 'This system cannot play online through ReEmu yet.',

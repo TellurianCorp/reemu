@@ -1455,7 +1455,6 @@ export function RomDetail() {
           }}
           coreVerified={netplayVerified.data ?? null}
           coreVersion={cores.data?.find((c) => c.coreId === chosenCore)?.version ?? null}
-          identityHint={identityHint}
           onPlay={(intent) => {
             setMarkOpen(false);
             play(undefined, intent);

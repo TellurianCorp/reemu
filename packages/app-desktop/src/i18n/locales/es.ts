@@ -432,8 +432,8 @@ const es: Messages = {
         hint: 'Inténtalo de nuevo en un momento.',
       },
       partyGameUnresolved: {
-        title: 'Abre el juego una vez para que ReEmu lo identifique en Alvanista.',
-        hint: 'Después vuelve a programar la partida.',
+        title: 'Alvanista aún no identificó este juego.',
+        hint: 'En la página del juego, elígelo en el catálogo en Información completa › Elegir juego y vuelve a programar la partida.',
       },
       partySystemNotNetplay: {
         title: 'Este sistema aún no juega en línea con ReEmu.',

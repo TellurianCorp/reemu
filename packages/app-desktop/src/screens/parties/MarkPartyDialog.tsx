@@ -22,7 +22,7 @@ import { useNavigate } from 'react-router-dom'
 import { FullscreenDialog } from '../../components/FullscreenDialog'
 import { PARTIES_QUERY_KEY } from '../../hooks/useParties'
 import { ALVANISTA_FRIENDS_KEY } from '../../hooks/useSocial'
-import { describeError, errorText } from '../../lib/errors'
+import { describeError } from '../../lib/errors'
 import { platformLabel } from '../../lib/platform'
 import {
   alvanistaFriends,
@@ -102,7 +102,6 @@ export function MarkPartyDialog({
   rom,
   coreVerified,
   coreVersion = null,
-  identityHint,
   onPlay,
 }: {
   open: boolean
@@ -110,8 +109,6 @@ export function MarkPartyDialog({
   rom: MarkPartyRom
   coreVerified: NetplayVerifiedDto | null
   coreVersion?: string | null
-  /** O texto de jogo não identificado da página (também vale para `game_unresolved`). */
-  identityHint?: string
   onPlay: (intent: NetplayLaunchIntent) => void
 }) {
   const { t, i18n } = useTranslation()
@@ -221,14 +218,8 @@ export function MarkPartyDialog({
       .finally(() => setBusy(false))
   }
 
-  const errorView = (() => {
-    if (error === null) return null
-    const code = errorText(error).replace(/^Error:\s*/i, '').trim()
-    if (code === 'game_unresolved') {
-      return { title: identityHint ?? t('parties.mark.needsIdentity'), hint: undefined }
-    }
-    return describeError(error, 'party')
-  })()
+  // `game_unresolved` cai na regra comum: escolher o jogo no catálogo.
+  const errorView = error === null ? null : describeError(error, 'party')
 
   return (
     <FullscreenDialog
