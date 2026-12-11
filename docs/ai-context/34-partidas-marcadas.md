@@ -47,20 +47,20 @@ O fim, na prática: o servidor fecha a party quando uma sessão conectada termin
 ## 5. Interface (`packages/app-desktop/src/screens/parties/`, `hooks/`, `stores/`)
 
 - **Aba Partidas** em Minha rede (`/rede?aba=partidas`, `PartiesTab.tsx`): sub-abas Próximas, Convites e Passadas, mais a seção "Da minha rede" (a vitrine, `party_board`). O contador de convites pendentes aparece no item Minha rede da barra lateral.
-- **Convite** (`PartyInviteDialog.tsx`): toast "@fulano marcou X com você" com "Ver", e o diálogo com "você tem esta ROM" (por `rom_md5`) ou "você vai precisar da ROM de X" (party nascida no site, sem md5), com Aceitar e Recusar.
+- **Convite** (`PartyInviteDialog.tsx`): toast "@fulano marcou X com você" com "Ver", e o diálogo com "você tem esta ROM" (por `rom_md5`) ou "você vai precisar da ROM de X" (party nascida no site, sem md5), com Aceitar e Recusar. Respondido em outro lugar (aba Partidas, site), fecha quando uma lista buscada depois do convite não o mostra mais como convite; remarcado, mostra o horário da lista.
 - **Lembretes** (`hooks/usePartyReminders.ts`): toasts 10 min antes e na hora, a partir da lista que o ReEmu já tem; só agenda `setTimeout` para o que começa nas próximas 24 h e reavalia a janela a cada 15 min. Não passam pelo modo discreto (são compromissos da pessoa); os toasts dos eventos `party-*` passam (`realtimeToastsAllowed`).
-- **"Marcar partida"** (`MarkPartyDialog.tsx`, na página da ROM ao lado de "Jogar online"): fica desabilitado sem `gameUuid` e a explicação aponta para "Escolher no catálogo" (D335).
-- **"Jogar com @fulano"** (`usePartyPlay.ts`, hook compartilhado pela aba e pela Home): acha a ROM por `rom_for`, abre "Qual ROM?" se preciso e lança `/play/:romId` com a intenção de host. O lobby já endereçado cria a sessão com `party_id`, envia o convite sozinho (uma vez por `partyId`, trava no `usePartiesStore`) e mostra "aguardando @fulano aceitar" com "Chamar de novo".
+- **"Marcar partida"** (`MarkPartyDialog.tsx`, na página da ROM ao lado de "Jogar online"): fica desabilitado sem `gameUuid`, com a explicação apontando para "Escolher no catálogo" (D335), e fora dos sistemas de partida do servidor (`partySystems.ts`, D326), com a explicação mandando usar "Jogar online".
+- **"Jogar com @fulano"** (`usePartyPlay.ts`, hook compartilhado pela aba e pela Home): acha a ROM por `rom_for`, abre "Qual ROM?" se preciso e lança `/play/:romId` com a intenção de host e o primeiro core verificado para netplay entre o padrão do sistema e a lista ranqueada (`netplayCoreCandidates` mais `netplayCoreVerified`); sem nenhum, leva à página da ROM, que diz que o core não foi verificado. O lobby já endereçado cria a sessão com `party_id`, envia o convite sozinho (uma vez por `partyId`, trava no `usePartiesStore`) e mostra "aguardando @fulano aceitar" com "Chamar de novo".
 - **Pausa:** "Encerrar partida" (`netplay.pause.endParty`, com a confirmação `netplay.pause.endPartyConfirm`) no menu de pausa, só para o host de uma party.
-- **Início** (`Home.tsx`): o carrossel ganha o slide "Próxima partida" (a mais próxima aberta com `startsAt` até 30 min atrás, ou ao vivo), com "Jogar com @fulano" como ação irmã, fora do botão do slide. Sem "Qual ROM?" resolvido, a Home leva a `/rede?aba=partidas`.
+- **Início** (`Home.tsx`): o carrossel ganha o slide "Próxima partida" (`selectNextParty`: a ao vivo, ou a mais próxima aberta com `startsAt` entre 30 min atrás e 24 h à frente), com "Jogar com @fulano" como ação irmã, fora do botão do slide. Sem "Qual ROM?" resolvido, a Home leva a `/rede?aba=partidas`.
 
 ### Estado e eventos no frontend
 
-`stores/usePartiesStore.ts` guarda o convite pendente, o status mais recente por party (`statusById`, que nunca regride: `closed` não volta para `live`) e os convites automáticos do lobby. `hooks/useParties.ts` é a consulta (react-query com os padrões; a aba chama `refetch()` ao abrir; reconexão do stream e eventos `party-*` invalidam). `hooks/usePartyEvents.ts` liga os três eventos abaixo ao store, aos toasts e à invalidação.
+`stores/usePartiesStore.ts` guarda o convite pendente, o status mais recente por party (`statusById`, que nunca regride: `closed` não volta para `live`) e os convites automáticos do lobby. `hooks/useParties.ts` é a consulta (react-query com o `staleTime` padrão do app e um `refetchInterval` de 5 min; a aba chama `refetch()` ao abrir; reconexão do stream e eventos `party-*` invalidam). Os toasts do `party-updated` nomeiam quem agiu pela partida na lista guardada de antes do evento: o quadro de cada membro só traz `requested`, `invited` e `confirmed` (quem recusou some dele) e chega também a quem agiu, então ninguém é avisado do próprio ato e uma recusa sem nome conhecido sai sem nome. `hooks/usePartyEvents.ts` liga os três eventos abaixo ao store, aos toasts e à invalidação.
 
 ## 6. Contrato com o Alvanista
 
-A fonte de verdade é o documento `features/specs/launcher/reemu-scheduled-parties.md` (v1.2) no Drive do Alvanista (pasta `alvanista/`), e a seção 13 do `features/specs/integrations/entrar-com-alvanista-partner-kit.md`, o kit do parceiro, no mesmo Drive. Não há URL pública: leia pelo caminho. Escopo: `netplay` (o mesmo do doc 33; o host também precisa de `gamelog` para a sessão de jogo com `party_id`).
+A fonte de verdade é o documento `features/specs/launcher/reemu-scheduled-parties.md` (v1.2) no Drive do Alvanista (pasta `alvanista/`), e a seção 13 do `features/specs/integrations/entrar-com-alvanista-partner-kit.md`, o kit do parceiro, no mesmo Drive. Não há URL pública: leia pelo caminho. Escopo: `netplay` (o mesmo do doc 33; o host também precisa de `gamelog` para a sessão de jogo com `party_id`: o `sync` e o `end` de `/play-sessions` só saem com esse escopo, `has_gamelog_scope` em `apps/desktop/src-tauri/src/gamelog.rs`).
 
 ### As 12 rotas (`/api/partner/v1/parties`)
 
@@ -103,7 +103,7 @@ As rotas respondem `{"error":{"code":"..."}}`. Cinco respostas vêm de camadas c
 | `403 {"error":"account_muted","muted_until","message"}` | `account_muted` (o texto manda ver o aviso no sino do Alvanista) |
 | `429 {"error":"rate_limited","message","retry_after"}` | `rate_limited` |
 
-Os braços explícitos (antes do `(403, _) => forbidden` e do `(404, _) => not_found` genéricos): 403 `not_friend`, `account_muted`, `email_not_verified`, `not_host`, `not_member`, `blocked`; 404 `party_not_found`, `member_not_found`, `game_not_found`. Qualquer outro código aninhado passa como veio (`party_mismatch`, `party_full`, `party_closed`, `member_limit`, `host_limit`, `venue_locked`, `game_unresolved`, `system_not_netplay`, `catalogue_platform_unknown`, `starts_at_out_of_range`...). O texto de cada um vem de `errors.rules.*` (um `{ title, hint }` por código, em pt-BR, en e es). `rom_md5` e `ra_game_id` chegam nulos para quem não é host, convidado ou confirmado: o app nunca assume que existem.
+Os braços explícitos (antes do `(403, _) => forbidden` e do `(404, _) => not_found` genéricos): 403 `not_friend`, `account_muted`, `email_not_verified`, `not_host`, `not_member`, `blocked`; 404 `party_not_found`, `member_not_found`, `game_not_found`. Qualquer outro código aninhado passa como veio (`party_mismatch`, `party_full`, `party_closed`, `member_limit`, `bad_state`, `already_member`, `host_limit`, `venue_locked`, `game_unresolved`, `system_not_netplay`, `catalogue_platform_unknown`, `starts_at_out_of_range`...). O texto de cada um vem de `errors.rules.*` (um `{ title, hint }` por código, em pt-BR, en e es). `rom_md5` e `ra_game_id` chegam nulos para quem não é host, convidado ou confirmado: o app nunca assume que existem.
 
 ## 7. Decisões
 
@@ -111,10 +111,10 @@ Do desenho (`superpowers/specs/2026-12-10-reemu-scheduled-parties-design.md` no 
 
 - **D324.** A party ganha um lugar de jogo (`venue`): `platform` ou `reemu`.
 - **D325.** Party pelo ReEmu: dois jogadores, só Gamers, o contato é a conta Alvanista.
-- **D326.** A plataforma é o sistema da ROM, só entre os que o netplay verificou (NES, Super Nintendo, Game Boy, Game Boy Color, Game Boy Advance).
+- **D326.** A plataforma é o sistema da ROM, só entre os cinco sistemas de partida do servidor (`NetplaySystems` em `internal/service/coopparty/venue.go`: NES, Super Nintendo, Game Boy, Game Boy Color, Game Boy Advance). O netplay em si verifica mais sistemas (Mega Drive, Master System, Game Gear, SG-1000, Atari 2600), onde "Jogar online" vale; o ReEmu desabilita "Marcar partida" fora da lista do servidor (`screens/parties/partySystems.ts`, com um teste que fixa a lista), com explicação.
 - **D327.** As duas portas de entrada valem: "Marcar partida" no ReEmu e "Onde jogar" no site.
 - **D328.** Só o host liga a partida, e o horário é combinado, não trava.
-- **D329.** A conexão põe a party ao vivo; só o host encerra.
+- **D329.** A conexão põe a party ao vivo; só o host encerra (na prática, ver R18 na seção 4).
 - **D330.** Um cartão por jogador: o do host é o post da party.
 - **D331.** Nascida com convidado, a vaga já está tomada; sem convidado, fica aberta à rede.
 - **D332.** "Agora" existe no ReEmu e é diferente de "Jogar online".
