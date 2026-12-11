@@ -661,6 +661,15 @@ impl GamelogState {
         }
     }
 
+    /// A ROM da sessão de jogo aberta, se houver.
+    pub(crate) fn active_rom_id(&self) -> Option<String> {
+        self.session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .rom_id
+            .clone()
+    }
+
     pub fn runtime_dto(&self) -> GamelogRuntimeStateDto {
         let prefs = self.prefs_snapshot();
         let (audio_recording, audio_elapsed_ms) = {
@@ -985,6 +994,11 @@ async fn has_gamelog_scope(alva: &Alvanista) -> bool {
     }
     let st = alva.cached_status().await;
     st.connected && !st.ended && st.scopes.iter().any(|s| s == "gamelog")
+}
+
+/// A ROM da sessão de jogo aberta agora (a que está carregada).
+pub(crate) fn active_session_rom_id<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String> {
+    app.try_state::<Arc<GamelogState>>()?.active_rom_id()
 }
 
 pub(crate) async fn resolve_rom_mapping(

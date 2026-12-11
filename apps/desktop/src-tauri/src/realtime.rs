@@ -882,6 +882,13 @@ async fn run_sse_worker(app: AppHandle, rt: Arc<RealtimeState>) {
                                                 np.on_frame(&app, &frame).await;
                                             }
                                         }
+                                        if frame.event_type.starts_with("party_") {
+                                            if let Some(ps) =
+                                                app.try_state::<crate::parties::PartiesState>()
+                                            {
+                                                ps.on_frame(&app, &frame).await;
+                                            }
+                                        }
                                         let maybe_ev = rt.apply_frame(&frame);
                                         emit_state(&app);
                                         if let Some(ev) = maybe_ev {
