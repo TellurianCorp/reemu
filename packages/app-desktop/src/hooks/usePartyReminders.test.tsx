@@ -106,4 +106,28 @@ describe('usePartyReminders', () => {
     })
     expect(messages()).toEqual([])
   })
+
+  it('a party at 25 h is scheduled once it enters the 24 h window, with an unchanged list', async () => {
+    await mount(emptyList({ hosting: [party({ startsAt: at(25 * 60 * MIN) })] }))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2 * 60 * MIN)
+    })
+    expect(messages()).toEqual([])
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(23 * 60 * MIN)
+    })
+    expect(messages()).toHaveLength(2)
+  })
+
+  it('a reminder that already fired does not fire again on a re-plan tick', async () => {
+    await mount(emptyList({ hosting: [party({ startsAt: at(5 * MIN) })] }))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6 * MIN)
+    })
+    expect(messages()).toHaveLength(1)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60 * MIN)
+    })
+    expect(messages()).toHaveLength(1)
+  })
 })

@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import i18n from '../i18n'
 import { sysToast } from '../lib/toast'
@@ -11,16 +11,26 @@ import { useParties, usePartiesEnabled } from './useParties'
 const REMINDER_LEAD_MS = 10 * 60_000
 /** Só se agenda o que cai nas próximas 24 h: `setTimeout` acima de 2^31-1 ms dispara na hora. */
 const HORIZON_MS = 24 * 3_600_000
+/** A janela de 24 h anda com o relógio, não só com a lista: reavalia neste passo. */
+const REPLAN_MS = 15 * 60_000
 
 /**
  * Lembretes das próprias partidas (10 min antes e na hora). Não passam pelo
- * modo discreto: são compromissos da pessoa. A lista recarrega a cada 5 min,
- * então uma partida a mais de 24 h entra na janela quando chegar perto.
+ * modo discreto: são compromissos da pessoa. Um passo de 15 min
+ * reavalia a janela de 24 h mesmo com a lista igual.
  */
 export function usePartyReminders() {
   const enabled = usePartiesEnabled()
   const { data } = useParties(enabled)
   const navigate = useNavigate()
+  const [tick, setTick] = useState(0)
+  // lembretes já disparados (partida, horário, tipo): reavaliar não repete
+  const fired = useRef(new Set<string>())
+
+  useEffect(() => {
+    const id = setInterval(() => setTick((n) => n + 1), REPLAN_MS)
+    return () => clearInterval(id)
+  }, [])
 
   useEffect(() => {
     if (!data) return
@@ -40,9 +50,11 @@ export function usePartyReminders() {
       ]
       for (const [fireAt, key] of plan) {
         const delay = fireAt - now
-        if (delay <= 0 || delay > HORIZON_MS) continue
+        const mark = `${p.id}|${p.startsAt}|${key}`
+        if (delay <= 0 || delay > HORIZON_MS || fired.current.has(mark)) continue
         timers.push(
           setTimeout(() => {
+            fired.current.add(mark)
             const item = sysToast(t(key, params), 'Info')
             item.durationMs = 8000
             item.action = {
@@ -55,5 +67,5 @@ export function usePartyReminders() {
       }
     }
     return () => timers.forEach(clearTimeout)
-  }, [data, navigate])
+  }, [data, navigate, tick])
 }
