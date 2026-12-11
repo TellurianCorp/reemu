@@ -20,6 +20,13 @@ const api = vi.hoisted(() => ({
   syncStatesFor: vi.fn(),
   syncDownloadState: vi.fn(),
   syncStateNotes: vi.fn(),
+  netplayCoreVerified: vi.fn(),
+  alvanistaCachedStatus: vi.fn(),
+  alvanistaConnect: vi.fn(),
+  alvanistaFriends: vi.fn(),
+  catalogStatus: vi.fn(),
+  partyCreate: vi.fn(),
+  partyArmLaunch: vi.fn(),
 }))
 vi.mock('../lib/tauri', async (orig) => ({ ...(await orig<typeof import('../lib/tauri')>()), ...api }))
 // O Dialog do Fluent não monta no happy-dom desta árvore ("presenceFn is not a
@@ -42,7 +49,7 @@ vi.mock('../components/FullscreenDialog', () => ({
     ) : null,
 }))
 
-import '../i18n'
+import i18n from '../i18n'
 import { useToastStore } from '../stores/useToastStore'
 import { STATUS } from '../components/sync/syncTestSupport'
 import { RomDetail } from './RomDetail'
@@ -78,7 +85,7 @@ const CONFLICT: SyncConflict = {
 function Where() {
   const loc = useLocation()
   return (
-    <div data-testid="where" data-search={loc.search}>
+    <div data-testid="where" data-search={loc.search} data-state={JSON.stringify(loc.state ?? null)}>
       {loc.pathname}
     </div>
   )
@@ -140,6 +147,11 @@ beforeEach(() => {
   api.listSaveStates.mockResolvedValue([])
   api.syncStatesFor.mockResolvedValue({ states: [], offline: false, installedVersion: null })
   api.syncStateNotes.mockResolvedValue([])
+  // Fora do Tauri, como antes do mock: sem core verificado, sem conta, sem catálogo.
+  api.netplayCoreVerified.mockResolvedValue(null)
+  api.alvanistaCachedStatus.mockRejectedValue(new Error('fora do Tauri'))
+  api.catalogStatus.mockRejectedValue(new Error('fora do Tauri'))
+  api.alvanistaFriends.mockResolvedValue([])
 })
 afterEach(async () => {
   await unmount()
@@ -533,5 +545,131 @@ describe('RomDetail title precedence', () => {
     await mount()
     expect(host.querySelector('[data-testid="rom-region-badge"]')?.textContent).toContain('NTSC')
     expect(host.textContent).toContain('Versão e região')
+  })
+})
+
+describe('RomDetail Marcar partida', () => {
+  const VERIFIED = {
+    coreId: 'mgba_libretro',
+    libraryVersion: '1',
+    testedOn: '2026-12-04',
+    notes: '',
+    singlePort: false,
+    hasRtc: false,
+  }
+  const ALVA = {
+    connected: true,
+    ended: false,
+    offline: false,
+    username: 'toymak3r',
+    avatar_url: null,
+    hero_url: null,
+    bio: null,
+    profile_url: null,
+    card: null,
+    fetched_at: 1,
+    connected_at: 1,
+    device_label: 'ReEmu',
+    save_sync: true,
+    scopes: ['profile:read', 'netplay', 'friends:read'],
+  }
+  const CATALOG_ON = {
+    connected: true,
+    enabled: true,
+    disabledByServer: false,
+    running: false,
+    found: 1,
+    pending: 0,
+    unknown: 0,
+  }
+  const META = {
+    title: 'The Legend of Zelda: The Minish Cap',
+    description: null,
+    coverUrl: null,
+    releaseDate: null,
+    genre: null,
+    providerSource: 'alvanista',
+    gameUuid: '01950f10-1111-7222-8333-444455556666',
+    developer: null,
+    publisher: null,
+    players: null,
+    rating: null,
+    ageRating: null,
+    modes: null,
+    screenshotUrl: null,
+    titleScreenUrl: null,
+    fanartUrl: null,
+    logoUrl: null,
+    videoUrl: null,
+    gamekave: null,
+  }
+  const markLabel = () => i18n.t('parties.mark.button')
+  const markButton = () =>
+    [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === markLabel())
+
+  beforeEach(() => {
+    api.netplayCoreVerified.mockResolvedValue(VERIFIED)
+    api.alvanistaCachedStatus.mockResolvedValue(ALVA)
+  })
+
+  it('without the game identity it is disabled and points to the catalog pick', async () => {
+    api.catalogStatus.mockResolvedValue(CATALOG_ON)
+    await mount()
+    expect(markButton()).toBeTruthy()
+    expect(markButton()!.disabled).toBe(true)
+    expect(markButton()!.title).toBe(i18n.t('parties.mark.needsIdentityPick'))
+  })
+
+  it('without the catalog the hint says how to identify the game', async () => {
+    await mount()
+    expect(markButton()!.disabled).toBe(true)
+    expect(markButton()!.title).toBe(i18n.t('parties.mark.needsIdentity'))
+  })
+
+  it('an unverified core keeps it disabled with the online play reason', async () => {
+    api.netplayCoreVerified.mockResolvedValue(null)
+    api.getRomMetadata.mockResolvedValue(META)
+    await mount()
+    expect(markButton()!.disabled).toBe(true)
+    expect(markButton()!.title).toBe(i18n.t('netplay.playOnlineHint.unverifiedCore'))
+  })
+
+  it('without the netplay permission the click asks for it', async () => {
+    api.getRomMetadata.mockResolvedValue(META)
+    api.alvanistaCachedStatus.mockResolvedValue({ ...ALVA, scopes: ['profile:read'] })
+    api.alvanistaConnect.mockReturnValue(new Promise(() => {}))
+    await mount()
+    expect(markButton()!.disabled).toBe(false)
+    await act(async () => markButton()!.click())
+    await settle()
+    expect(api.alvanistaConnect).toHaveBeenCalledWith('pt-BR', false, ['netplay', 'friends:read'])
+    expect(dialog()).toBeNull()
+  })
+
+  it('Agora goes through Jogar: the save conflict is asked, then the game opens with the party intent', async () => {
+    api.getRomMetadata.mockResolvedValue(META)
+    api.alvanistaFriends.mockResolvedValue([
+      { id: 'alva_g', username: 'kess', avatarUrl: null, profileUrl: 'x', online: true, playingNow: null },
+    ])
+    api.partyCreate.mockResolvedValue({ id: 'p1' })
+    await mount()
+    await act(async () => markButton()!.click())
+    await settle()
+    const inDialog = (label: string) =>
+      [...dialog()!.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes(label))
+    await act(async () => inDialog('kess')!.click())
+    await act(async () => inDialog(i18n.t('parties.mark.when.now'))!.click())
+    await act(async () => inDialog(i18n.t('parties.mark.submit'))!.click())
+    await settle()
+    expect(api.partyCreate).toHaveBeenCalledWith('r1', null, 'alva_g', null)
+    // O conflito de save da página é perguntado antes de abrir.
+    expect(where()).toBe('/game/r1')
+    expect(dialog()?.textContent).toContain('Zelda mudou nas duas máquinas')
+    await act(async () => byText('Decidir depois')!.click())
+    await settle()
+    expect(where()).toBe('/play/r1')
+    const state = JSON.parse(host.querySelector('[data-testid="where"]')!.getAttribute('data-state')!)
+    expect(state.netplay).toEqual({ kind: 'host', partyId: 'p1', inviteAlvaId: 'alva_g' })
+    expect(api.partyArmLaunch).not.toHaveBeenCalled()
   })
 })

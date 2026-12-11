@@ -115,6 +115,7 @@ import {
 } from "../hooks/useNetplayConsent";
 import { useCompetitiveStatus } from "../hooks/useRankings";
 import type { NetplayLaunchIntent } from "./play/useLaunchInfo";
+import { MarkPartyDialog } from "./parties/MarkPartyDialog";
 import { formatPlayTime } from "../lib/playTime";
 import { useModalButtonStyles } from "../styles/buttons";
 import { useDetailStyles, useTabStyles } from "../styles/xbox";
@@ -294,6 +295,7 @@ export function RomDetail() {
   const [infoOpen, setInfoOpen] = useState(false);
   const [infoTab, setInfoTab] = useState<"about" | "library">("about");
   const [pickOpen, setPickOpen] = useState(false);
+  const [markOpen, setMarkOpen] = useState(false);
   const catalogStatus = useCatalogStatus();
   const canPickFromCatalog =
     !!catalogStatus.data?.connected &&
@@ -599,6 +601,20 @@ export function RomDetail() {
     }
     play(undefined, { kind: "host" });
   };
+  // "Marcar partida": precisa do core verificado e do jogo identificado no
+  // Alvanista (`gameUuid`); abrir o jogo não identifica, o catálogo sim.
+  const identityHint = canPickFromCatalog
+    ? t("parties.mark.needsIdentityPick")
+    : t("parties.mark.needsIdentity");
+  const markReason = !isCoreVerified ? playOnlineReason : !gameUuid ? identityHint : undefined;
+  const handleMarkClick = () => {
+    if (!isCoreVerified || !gameUuid) return;
+    if (!alvaConnected || !hasNetplayScope) {
+      netplayConsent.connect();
+      return;
+    }
+    setMarkOpen(true);
+  };
 
   return (
     <div className={s.root} data-loading={meta.isPending ? "true" : "false"}>
@@ -685,6 +701,15 @@ export function RomDetail() {
               onClick={handlePlayOnlineClick}
             >
               {playOnlineLabel}
+            </Button>
+            <Button
+              appearance="secondary"
+              size="large"
+              disabled={!isCoreVerified || !gameUuid}
+              title={markReason}
+              onClick={handleMarkClick}
+            >
+              {t("parties.mark.button")}
             </Button>
             {/* Ações secundárias só com ícone (pedido do usuário); o nome vem
                 pelo tooltip e pelo aria-label. */}
@@ -1413,6 +1438,28 @@ export function RomDetail() {
           systemId={rom.systemId}
           initialQuery={rom.title}
           onClose={() => setPickOpen(false)}
+        />
+      )}
+
+      {markOpen && chosenCore && (
+        <MarkPartyDialog
+          open
+          onClose={() => setMarkOpen(false)}
+          rom={{
+            id: rom.id,
+            title,
+            systemId: rom.systemId,
+            coreId: chosenCore,
+            filePath: rom.filePath,
+            boxart: cover ?? null,
+          }}
+          coreVerified={netplayVerified.data ?? null}
+          coreVersion={cores.data?.find((c) => c.coreId === chosenCore)?.version ?? null}
+          identityHint={identityHint}
+          onPlay={(intent) => {
+            setMarkOpen(false);
+            play(undefined, intent);
+          }}
         />
       )}
 

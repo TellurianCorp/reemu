@@ -55,3 +55,10 @@ export function isUpcomingWithin(p: PartyDto, nowMs: number, hours: number): boo
   const startsMs = Date.parse(p.startsAt)
   return startsMs >= nowMs - UPCOMING_GRACE_MS && startsMs <= nowMs + hours * HOUR_MS
 }
+
+/** `YYYY-MM-DDTHH:mm` no fuso local, o formato do `datetime-local`. */
+export function toLocalInput(ms: number): string {
+  const d = new Date(ms)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+}

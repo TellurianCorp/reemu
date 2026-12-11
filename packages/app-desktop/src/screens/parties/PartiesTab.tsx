@@ -52,6 +52,7 @@ import { useTabStyles } from '../../styles/xbox'
 import { ConnectPrompt } from '../network/ConnectPrompt'
 import { launchPartyAsHost } from './launchParty'
 import { PartyCard } from './PartyCard'
+import { toLocalInput } from './partyTime'
 import { useNow } from './useNow'
 import { WhichRomDialog } from './WhichRomDialog'
 
@@ -80,13 +81,6 @@ const useStyles = makeStyles({
   surface: { maxWidth: '520px', width: 'calc(100vw - 32px)' },
   form: { display: 'flex', flexDirection: 'column', rowGap: tokens.spacingVerticalM },
 })
-
-/** `YYYY-MM-DDTHH:mm` no fuso local, o formato do `datetime-local`. */
-function toLocalInput(ms: number): string {
-  const d = new Date(ms)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
 
 /** Live primeiro, depois a de menor horário. */
 function byLiveThenStart(statusById: Record<string, string>) {

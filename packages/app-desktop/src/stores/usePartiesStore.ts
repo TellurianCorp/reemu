@@ -17,9 +17,16 @@ export interface PartiesStore {
   setPendingInvite: (i: PartyInviteEventDto | null) => void
   statusById: Record<string, string>
   applyUpdate: (ev: PartyUpdatedEventDto) => void
+  /** Convite automático do lobby por `partyId` e navegação: `pending`
+   *  enquanto vai, `sent` depois. Remontar o lobby (fechar e abrir,
+   *  StrictMode) não convida de novo. */
+  autoInvitedFor: Record<string, 'pending' | 'sent'>
+  /** Reserva o convite automático de `key`; `false` se ele já saiu. */
+  claimAutoInvite: (key: string) => boolean
+  finishAutoInvite: (key: string) => void
 }
 
-export const usePartiesStore = create<PartiesStore>((set) => ({
+export const usePartiesStore = create<PartiesStore>((set, get) => ({
   pendingInvite: null,
   setPendingInvite: (pendingInvite) => set({ pendingInvite }),
   statusById: {},
@@ -29,6 +36,14 @@ export const usePartiesStore = create<PartiesStore>((set) => ({
       if (known !== undefined && rankOf(ev.status) < rankOf(known)) return s
       return { statusById: { ...s.statusById, [ev.partyId]: ev.status } }
     }),
+  autoInvitedFor: {},
+  claimAutoInvite: (key) => {
+    if (get().autoInvitedFor[key]) return false
+    set((s) => ({ autoInvitedFor: { ...s.autoInvitedFor, [key]: 'pending' } }))
+    return true
+  },
+  finishAutoInvite: (key) =>
+    set((s) => ({ autoInvitedFor: { ...s.autoInvitedFor, [key]: 'sent' } })),
 }))
 
 /**
