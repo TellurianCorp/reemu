@@ -98,3 +98,18 @@ describe('describeError em outro idioma', () => {
     await i18n.changeLanguage('pt-BR')
   })
 })
+
+describe('describeError, partidas marcadas', () => {
+  it.each([
+    ['game_unresolved', /Abra o jogo/],
+    ['not_friend', /Gamers conectados/],
+    ['party_mismatch', /não é mais esta/],
+    ['account_muted', /silenciada/],
+    ['party_not_found', /não encontrada/],
+    ['venue_locked', /dois jogadores/],
+  ])('%s tem texto proprio', (code, title) => {
+    const d = describeError(new Error(code), 'openGame')
+    expect(d.title).toMatch(title)
+    expect(d.technical).toBe(code)
+  })
+})

@@ -430,6 +430,78 @@ const en: Messages = {
         title: 'Something went wrong in the online match.',
         hint: 'Please try again in a moment.',
       },
+      partyGameUnresolved: {
+        title: 'Open the game once so ReEmu can identify it on Alvanista.',
+        hint: 'Then schedule the party again.',
+      },
+      partySystemNotNetplay: {
+        title: 'This system cannot play online through ReEmu yet.',
+        hint: 'Pick a game from a system with online play.',
+      },
+      partyCataloguePlatformUnknown: {
+        title: 'The catalogue does not list this game for this system.',
+        hint: 'Pick the game from the catalogue and try again.',
+      },
+      partyMismatch: {
+        title: 'This party is no longer the same party.',
+        hint: 'Refresh the party list and try again.',
+      },
+      partyHostLimit: {
+        title: 'You already have too many parties scheduled.',
+        hint: 'Cancel one or wait for one to finish before scheduling another.',
+      },
+      partyStartsAtOutOfRange: {
+        title: 'The date must be between now and 30 days from now.',
+        hint: 'Pick a time within that range.',
+      },
+      partyFull: {
+        title: 'The party is already full.',
+        hint: 'Look for another party or schedule your own.',
+      },
+      partyClosed: {
+        title: 'The party has already ended.',
+        hint: 'Schedule a new party.',
+      },
+      partyNotFound: {
+        title: 'Party not found.',
+        hint: 'It may have been cancelled. Refresh the list.',
+      },
+      partyVenueLocked: {
+        title: 'This is a two-player party through ReEmu; that does not change.',
+        hint: 'Schedule another party if you want a different format.',
+      },
+      accountMuted: {
+        title: 'Your Alvanista account is muted.',
+        hint: 'See the notice in the Alvanista notification bell.',
+      },
+      emailNotVerified: {
+        title: 'Confirm your email on Alvanista.',
+        hint: 'Try again once it is confirmed.',
+      },
+      partyNotHost: {
+        title: 'Only the person who scheduled the party can do this.',
+        hint: 'Ask the host, or use the participant options.',
+      },
+      partyNotMember: {
+        title: 'You are not in this party.',
+        hint: 'Ask to join the party first.',
+      },
+      partyBlocked: {
+        title: 'You cannot join this party.',
+        hint: 'The host is not accepting new participants right now.',
+      },
+      partyMemberNotFound: {
+        title: 'This person is no longer in the party.',
+        hint: 'Refresh the party list.',
+      },
+      partyGameNotFound: {
+        title: 'The party game was not found.',
+        hint: 'Pick the game from the catalogue and try again.',
+      },
+      partyMemberLimit: {
+        title: 'The party already has too many participants.',
+        hint: 'Cancel a request or invite before continuing.',
+      },
     },
   },
   onboarding: {
@@ -2611,6 +2683,30 @@ const en: Messages = {
     imageOpenBrowser: 'Open in browser',
     imageUnavailable: 'Picture unavailable',
     close: 'Close',
+  },
+  parties: {
+    status: {
+      open: 'Scheduled',
+      live: 'Live',
+      closed: 'Ended',
+      cancelled: 'Cancelled',
+    },
+    startsNow: 'Starting now',
+    startsIn: 'Starts {{when}}',
+    startsAt: '{{when}}',
+    toast: {
+      invite: '{{user}} scheduled {{game}} with you',
+      open: 'View',
+      request: '{{user}} asked to join your party',
+      started: 'The party has started',
+      cancelled: 'The party was cancelled',
+      rescheduled: 'The party was rescheduled',
+      confirmed: '{{user}} is in',
+      declined: '{{user}} declined the party',
+      reminder10: '{{game}} with {{user}} starts in 10 min',
+      reminderNow: '{{game}} with {{user}} starts now',
+      openAction: 'Open',
+    },
   },
   netplay: {
     playOnline: 'Play online',

@@ -430,6 +430,78 @@ const es: Messages = {
         title: 'Algo salió mal en la partida en línea.',
         hint: 'Inténtalo de nuevo en un momento.',
       },
+      partyGameUnresolved: {
+        title: 'Abre el juego una vez para que ReEmu lo identifique en Alvanista.',
+        hint: 'Después vuelve a programar la partida.',
+      },
+      partySystemNotNetplay: {
+        title: 'Este sistema aún no juega en línea con ReEmu.',
+        hint: 'Elige un juego de un sistema con partida en línea.',
+      },
+      partyCataloguePlatformUnknown: {
+        title: 'El catálogo no lista este juego para este sistema.',
+        hint: 'Elige el juego en el catálogo e inténtalo de nuevo.',
+      },
+      partyMismatch: {
+        title: 'Esta partida ya no es la misma party.',
+        hint: 'Actualiza la lista de partidas e inténtalo de nuevo.',
+      },
+      partyHostLimit: {
+        title: 'Ya tienes demasiadas partidas programadas.',
+        hint: 'Cancela una o espera a que termine otra para programar más.',
+      },
+      partyStartsAtOutOfRange: {
+        title: 'La fecha debe estar entre ahora y 30 días.',
+        hint: 'Elige una hora dentro de ese plazo.',
+      },
+      partyFull: {
+        title: 'La partida ya está llena.',
+        hint: 'Busca otra partida o programa la tuya.',
+      },
+      partyClosed: {
+        title: 'La partida ya terminó.',
+        hint: 'Programa una nueva partida.',
+      },
+      partyNotFound: {
+        title: 'Partida no encontrada.',
+        hint: 'Puede haberse cancelado. Actualiza la lista.',
+      },
+      partyVenueLocked: {
+        title: 'Esta partida es de dos jugadores con ReEmu; eso no cambia.',
+        hint: 'Programa otra partida si quieres otro formato.',
+      },
+      accountMuted: {
+        title: 'Tu cuenta de Alvanista está silenciada.',
+        hint: 'Mira el aviso en la campana de notificaciones de Alvanista.',
+      },
+      emailNotVerified: {
+        title: 'Confirma tu correo en Alvanista.',
+        hint: 'Inténtalo de nuevo cuando lo confirmes.',
+      },
+      partyNotHost: {
+        title: 'Solo quien programó la partida puede hacer esto.',
+        hint: 'Pídeselo al anfitrión o usa las opciones de participante.',
+      },
+      partyNotMember: {
+        title: 'No participas en esta partida.',
+        hint: 'Pide unirte a la partida primero.',
+      },
+      partyBlocked: {
+        title: 'No fue posible unirse a esta partida.',
+        hint: 'El anfitrión no acepta nuevos participantes ahora.',
+      },
+      partyMemberNotFound: {
+        title: 'Esta persona ya no está en la partida.',
+        hint: 'Actualiza la lista de partidas.',
+      },
+      partyGameNotFound: {
+        title: 'No se encontró el juego de la partida.',
+        hint: 'Elige el juego en el catálogo e inténtalo de nuevo.',
+      },
+      partyMemberLimit: {
+        title: 'La partida ya tiene demasiados participantes.',
+        hint: 'Cancela una solicitud o invitación antes de continuar.',
+      },
     },
   },
   onboarding: {
@@ -2611,6 +2683,30 @@ const es: Messages = {
     imageOpenBrowser: 'Abrir en el navegador',
     imageUnavailable: 'Imagen no disponible',
     close: 'Cerrar',
+  },
+  parties: {
+    status: {
+      open: 'Programada',
+      live: 'En vivo',
+      closed: 'Terminada',
+      cancelled: 'Cancelada',
+    },
+    startsNow: 'Empieza ahora',
+    startsIn: 'Empieza {{when}}',
+    startsAt: '{{when}}',
+    toast: {
+      invite: '{{user}} programó {{game}} contigo',
+      open: 'Ver',
+      request: '{{user}} pidió unirse a tu partida',
+      started: 'La partida comenzó',
+      cancelled: 'La partida fue cancelada',
+      rescheduled: 'La partida fue reprogramada',
+      confirmed: '{{user}} va a jugar',
+      declined: '{{user}} rechazó la partida',
+      reminder10: '{{game}} con {{user}} empieza en 10 min',
+      reminderNow: '{{game}} con {{user}} empieza ahora',
+      openAction: 'Abrir',
+    },
   },
   netplay: {
     playOnline: 'Jugar en línea',
