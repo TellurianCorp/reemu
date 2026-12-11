@@ -116,6 +116,7 @@ import {
 import { useCompetitiveStatus } from "../hooks/useRankings";
 import type { NetplayLaunchIntent } from "./play/useLaunchInfo";
 import { MarkPartyDialog } from "./parties/MarkPartyDialog";
+import { isPartySystem } from "./parties/partySystems";
 import { formatPlayTime } from "../lib/playTime";
 import { useModalButtonStyles } from "../styles/buttons";
 import { useDetailStyles, useTabStyles } from "../styles/xbox";
@@ -601,14 +602,24 @@ export function RomDetail() {
     }
     play(undefined, { kind: "host" });
   };
-  // "Marcar partida": precisa do core verificado e do jogo identificado no
-  // Alvanista (`gameUuid`); abrir o jogo não identifica, o catálogo sim.
+  // "Marcar partida": precisa do core verificado, de um sistema em que o
+  // servidor aceita partida (`isPartySystem`, menos sistemas que o netplay) e
+  // do jogo identificado no Alvanista (`gameUuid`); abrir o jogo não
+  // identifica, o catálogo sim.
   const identityHint = canPickFromCatalog
     ? t("parties.mark.needsIdentityPick")
     : t("parties.mark.needsIdentity");
-  const markReason = !isCoreVerified ? playOnlineReason : !gameUuid ? identityHint : undefined;
+  const partySystem = isPartySystem(rom.systemId);
+  const canMark = isCoreVerified && partySystem && Boolean(gameUuid);
+  const markReason = !isCoreVerified
+    ? playOnlineReason
+    : !partySystem
+      ? t("parties.mark.systemNotSupported")
+      : !gameUuid
+        ? identityHint
+        : undefined;
   const handleMarkClick = () => {
-    if (!isCoreVerified || !gameUuid) return;
+    if (!canMark) return;
     if (!alvaConnected || !hasNetplayScope) {
       netplayConsent.connect();
       return;
@@ -705,7 +716,7 @@ export function RomDetail() {
             <Button
               appearance="secondary"
               size="large"
-              disabled={!isCoreVerified || !gameUuid}
+              disabled={!canMark}
               title={markReason}
               onClick={handleMarkClick}
             >

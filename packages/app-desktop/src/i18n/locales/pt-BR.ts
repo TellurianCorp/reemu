@@ -437,8 +437,8 @@ const ptBR = {
         hint: 'Na página do jogo, escolha-o no catálogo em Informações completas › Escolher o jogo e marque a partida de novo.',
       },
       partySystemNotNetplay: {
-        title: 'Esse sistema ainda não joga online pelo ReEmu.',
-        hint: 'Escolha um jogo de um sistema com partida online.',
+        title: 'Esse sistema ainda não aceita partida marcada.',
+        hint: 'Use Jogar online na página do jogo para jogar agora.',
       },
       partyCataloguePlatformUnknown: {
         title: 'O catálogo não lista esse jogo para este sistema.',
@@ -2806,6 +2806,7 @@ const ptBR = {
       back: 'Voltar',
       submit: 'Marcar partida',
       created: 'Partida marcada para {{when}}',
+      systemNotSupported: 'Partida marcada ainda não existe para este sistema. Use Jogar online.',
     },
     home: {
       kicker: 'Próxima partida',

@@ -436,8 +436,8 @@ const es: Messages = {
         hint: 'En la página del juego, elígelo en el catálogo en Información completa › Elegir juego y vuelve a programar la partida.',
       },
       partySystemNotNetplay: {
-        title: 'Este sistema aún no juega en línea con ReEmu.',
-        hint: 'Elige un juego de un sistema con partida en línea.',
+        title: 'Este sistema aún no acepta partidas programadas.',
+        hint: 'Usa Jugar en línea en la página del juego para jugar ahora.',
       },
       partyCataloguePlatformUnknown: {
         title: 'El catálogo no lista este juego para este sistema.',
@@ -2805,6 +2805,7 @@ const es: Messages = {
       back: 'Volver',
       submit: 'Programar partida',
       created: 'Partida programada para {{when}}',
+      systemNotSupported: 'La partida programada aún no existe para este sistema. Usa Jugar en línea.',
     },
     home: {
       kicker: 'Próxima partida',

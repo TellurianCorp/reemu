@@ -436,8 +436,8 @@ const en: Messages = {
         hint: 'On the game page, pick it from the catalog in Full details › Choose game, then schedule the party again.',
       },
       partySystemNotNetplay: {
-        title: 'This system cannot play online through ReEmu yet.',
-        hint: 'Pick a game from a system with online play.',
+        title: 'This system does not take scheduled parties yet.',
+        hint: 'Use Play online on the game page to play now.',
       },
       partyCataloguePlatformUnknown: {
         title: 'The catalogue does not list this game for this system.',
@@ -2805,6 +2805,7 @@ const en: Messages = {
       back: 'Back',
       submit: 'Schedule party',
       created: 'Party scheduled for {{when}}',
+      systemNotSupported: 'Scheduled parties are not available for this system yet. Use Play online.',
     },
     home: {
       kicker: 'Next party',
