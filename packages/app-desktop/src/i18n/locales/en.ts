@@ -2806,6 +2806,10 @@ const en: Messages = {
       submit: 'Schedule party',
       created: 'Party scheduled for {{when}}',
     },
+    home: {
+      kicker: 'Next party',
+      with: 'with {{user}}',
+    },
   },
   netplay: {
     playOnline: 'Play online',
@@ -2860,6 +2864,9 @@ const en: Messages = {
       acceptWithRom: 'Accept and receive for this match',
       preparingReceive: 'Connecting to receive the game for this match...',
       receivingProgress: 'Receiving game for this match: {{received}} MB / {{total}} MB ({{pct}}%)',
+      partyLine: 'Scheduled party with {{user}} · {{when}}',
+      partyLineShort: 'Scheduled party with {{user}}',
+      declineParty: 'Decline the party',
     },
     pause: {
       inviteGamer: 'Invite Gamer',
@@ -2871,6 +2878,8 @@ const en: Messages = {
       pathDirect4: 'direct (IPv4)',
       pathRelay: 'relay',
       swapSides: 'Swap controller (you: P{{port}})',
+      endParty: 'End party',
+      endPartyConfirm: 'End the party for both of you? It will be counted and closed on Alvanista.',
     },
     hud: {
       rtt: '{{ms}} ms',

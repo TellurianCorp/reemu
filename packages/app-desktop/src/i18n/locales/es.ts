@@ -2806,6 +2806,10 @@ const es: Messages = {
       submit: 'Programar partida',
       created: 'Partida programada para {{when}}',
     },
+    home: {
+      kicker: 'Próxima partida',
+      with: 'con {{user}}',
+    },
   },
   netplay: {
     playOnline: 'Jugar en línea',
@@ -2860,6 +2864,9 @@ const es: Messages = {
       acceptWithRom: 'Aceptar y recibir para esta partida',
       preparingReceive: 'Conectando para recibir el juego para esta partida...',
       receivingProgress: 'Recibiendo juego para esta partida: {{received}} MB / {{total}} MB ({{pct}}%)',
+      partyLine: 'Partida programada con {{user}} · {{when}}',
+      partyLineShort: 'Partida programada con {{user}}',
+      declineParty: 'Rechazar la partida',
     },
     pause: {
       inviteGamer: 'Invitar Gamer',
@@ -2871,6 +2878,8 @@ const es: Messages = {
       pathDirect4: 'directa (IPv4)',
       pathRelay: 'relay',
       swapSides: 'Cambiar mando (tú: P{{port}})',
+      endParty: 'Terminar partida',
+      endPartyConfirm: '¿Terminar la partida para los dos? Se contará y se cerrará en Alvanista.',
     },
     hud: {
       rtt: '{{ms}} ms',

@@ -1,4 +1,5 @@
 import {
+  Button,
   Carousel,
   CarouselCard,
   CarouselNav,
@@ -7,6 +8,7 @@ import {
   CarouselSlider,
   CarouselViewport,
   makeStyles,
+  mergeClasses,
   tokens,
   useCarouselContext_unstable as useCarouselContext,
 } from '@fluentui/react-components'
@@ -18,6 +20,7 @@ import type {
   AlvanistaCard,
   AlvanistaHomeItem,
   AlvanistaStatus,
+  PartyDto,
   RomEntry,
 } from '../lib/tauri'
 import { useTranslation } from 'react-i18next'
@@ -58,6 +61,8 @@ const useStyles = makeStyles({
     },
   },
   card: { height: '100%' },
+  // Slide da partida: o botão de ação fica por cima, irmão do botão do slide.
+  partyCard: { position: 'relative' },
   slide: {
     position: 'relative',
     display: 'block',
@@ -160,6 +165,14 @@ const useStyles = makeStyles({
     WebkitBoxOrient: 'vertical',
     WebkitLineClamp: 2,
     overflow: 'hidden',
+  },
+  // Com o botão de ação embaixo, o texto sobe para dar lugar a ele.
+  bodyAboveAction: { bottom: '72px' },
+  action: {
+    position: 'absolute',
+    left: '24px',
+    bottom: '24px',
+    zIndex: 2,
   },
   sub: {
     fontSize: tokens.fontSizeBase300,
@@ -307,16 +320,39 @@ type SlideEntry =
       sub: string
       onClick: () => void
     }
+  | {
+      key: string
+      kind: 'party'
+      imageUrl: string | null
+      kicker: string
+      title: string
+      sub: string
+      onClick: () => void
+      action?: { label: string; onClick: () => void }
+    }
+
+/** A próxima partida marcada, primeiro slide do carrossel quando existe. */
+export interface HeroPartyProps {
+  next: PartyDto | null
+  /** Quando e com quem, já pronto. */
+  sub: string
+  /** O slide leva à aba Partidas. */
+  onOpen: () => void
+  /** "Jogar com", quando quem vê é o host e pode jogar. */
+  play?: { label: string; onClick: () => void }
+}
 
 /** Carrossel de destaque da Início (ver `AutoAdvance`). */
 export function HeroCarousel({
   items,
   onOpen,
   alvanista,
+  party,
 }: {
   items: readonly RomEntry[]
   onOpen: (id: string) => void
   alvanista?: HeroAlvanistaProps
+  party?: HeroPartyProps
 }) {
   const { t, i18n } = useTranslation()
   const s = useStyles()
@@ -324,16 +360,32 @@ export function HeroCarousel({
   const nowSecs = alvanista?.nowSecs ?? mountedNowSecs
   const lang = i18n.resolvedLanguage ?? i18n.language
 
-  const slides: SlideEntry[] = items.map((r) => ({
-    key: `game:${r.id}`,
-    kind: 'game',
-    imageUrl: r.boxart ?? null,
-    fallbackText: initials(r.title),
-    kicker: r.lastPlayedAt ? t('shell2.continue') : t('shell2.featured'),
-    title: r.title,
-    sub: platformLabel(r.systemId),
-    onClick: () => onOpen(r.id),
-  }))
+  const slides: SlideEntry[] = []
+  if (party?.next) {
+    const next = party.next
+    slides.push({
+      key: `party:${next.id}`,
+      kind: 'party',
+      imageUrl: next.game.coverUrl,
+      kicker: t('parties.home.kicker'),
+      title: next.game.title,
+      sub: party.sub,
+      onClick: party.onOpen,
+      action: party.play,
+    })
+  }
+  for (const r of items) {
+    slides.push({
+      key: `game:${r.id}`,
+      kind: 'game',
+      imageUrl: r.boxart ?? null,
+      fallbackText: initials(r.title),
+      kicker: r.lastPlayedAt ? t('shell2.continue') : t('shell2.featured'),
+      title: r.title,
+      sub: platformLabel(r.systemId),
+      onClick: () => onOpen(r.id),
+    })
+  }
 
   if (alvanista?.enabled) {
     const st = alvanista.status
@@ -421,7 +473,7 @@ export function HeroCarousel({
           {slides.map((slide, i) => (
             <CarouselCard
               key={slide.key}
-              className={s.card}
+              className={mergeClasses(s.card, slide.kind === 'party' && s.partyCard)}
               aria-label={t('shell2.slideOf', { n: i + 1, total: n })}
             >
               <button
@@ -439,16 +491,30 @@ export function HeroCarousel({
                 ) : (
                   <AlvaSlideMedia
                     imageUrl={slide.imageUrl}
-                    badgeIconUrl={slide.badgeIconUrl}
+                    badgeIconUrl={slide.kind === 'alvanista' ? slide.badgeIconUrl : null}
                   />
                 )}
                 <span className={s.scrim} />
-                <span className={s.body}>
+                <span
+                  className={mergeClasses(
+                    s.body,
+                    slide.kind === 'party' && slide.action && s.bodyAboveAction,
+                  )}
+                >
                   <span className={s.kicker}>{slide.kicker}</span>
                   <span className={s.title}>{slide.title}</span>
                   {slide.sub && <span className={s.sub}>{slide.sub}</span>}
                 </span>
               </button>
+              {slide.kind === 'party' && slide.action && (
+                <Button
+                  appearance="primary"
+                  className={s.action}
+                  onClick={slide.action.onClick}
+                >
+                  {slide.action.label}
+                </Button>
+              )}
             </CarouselCard>
           ))}
         </CarouselSlider>

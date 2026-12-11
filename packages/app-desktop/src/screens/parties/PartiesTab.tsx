@@ -25,12 +25,8 @@ import { EmptyState, LoadingState } from '../../components/EmptyState'
 import { useAlvanistaCachedStatus } from '../../hooks/useCreatorRadar'
 import { isNetplayAuthorized, NETPLAY_SCOPES } from '../../hooks/useNetplayConsent'
 import { PARTIES_QUERY_KEY, useParties } from '../../hooks/useParties'
-import { chooseCore } from '../../lib/coreChoice'
 import { DIALOG_FADE_ONLY } from '../../lib/motion'
 import {
-  listInstalledCores,
-  listRoms,
-  listSystemCores,
   partyAcceptInvite,
   partyAcceptRequest,
   partyBoard,
@@ -50,10 +46,10 @@ import { useToastStore } from '../../stores/useToastStore'
 import { useModalButtonStyles } from '../../styles/buttons'
 import { useTabStyles } from '../../styles/xbox'
 import { ConnectPrompt } from '../network/ConnectPrompt'
-import { launchPartyAsHost } from './launchParty'
 import { PartyCard } from './PartyCard'
 import { toLocalInput } from './partyTime'
 import { useNow } from './useNow'
+import { usePartyPlay } from './usePartyPlay'
 import { WhichRomDialog } from './WhichRomDialog'
 
 const BOARD_KEY = [...PARTIES_QUERY_KEY, 'board'] as const
@@ -164,26 +160,7 @@ export function PartiesTab({ pane }: { pane: string }) {
     if (st.pendingInvite?.partyId === partyId) st.setPendingInvite(null)
   }
 
-  const play = (p: PartyDto) => {
-    void (async () => {
-      try {
-        // A biblioteca sempre relida: uma ROM apagada não vira um id morto.
-        const [roms, cores, sysDefaults] = await Promise.all([
-          qc.fetchQuery({ queryKey: ['roms'], queryFn: listRoms, staleTime: 0 }),
-          qc.ensureQueryData({ queryKey: ['installed-cores'], queryFn: listInstalledCores }),
-          qc.ensureQueryData({ queryKey: ['system-cores'], queryFn: listSystemCores }),
-        ])
-        await launchPartyAsHost(p, myAlvaId, {
-          navigate,
-          roms,
-          chosenCoreFor: (rom) => chooseCore(rom, cores, sysDefaults) || null,
-          openWhichRom: (party) => setWhichRom({ party, launch: true }),
-        })
-      } catch (e) {
-        fail(e)
-      }
-    })()
-  }
+  const play = usePartyPlay((party) => setWhichRom({ party, launch: true }))
 
   const cardHandlers = {
     onPlay: play,

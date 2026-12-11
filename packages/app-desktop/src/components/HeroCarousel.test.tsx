@@ -5,7 +5,13 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import '../i18n'
 import type { AlvanistaHomeItem, AlvanistaStatus, RomEntry } from '../lib/tauri'
-import { HeroCarousel, isHeroPlayingNowFresh, type HeroAlvanistaProps } from './HeroCarousel'
+import { party as partyFixture } from '../screens/parties/partyFixtures'
+import {
+  HeroCarousel,
+  isHeroPlayingNowFresh,
+  type HeroAlvanistaProps,
+  type HeroPartyProps,
+} from './HeroCarousel'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -71,10 +77,12 @@ async function renderHero({
   items = [GAME_1],
   onOpen = vi.fn(),
   alvanista,
+  party,
 }: {
   items?: readonly RomEntry[]
   onOpen?: (id: string) => void
   alvanista?: HeroAlvanistaProps
+  party?: HeroPartyProps
 }) {
   host = document.createElement('div')
   document.body.appendChild(host)
@@ -82,7 +90,7 @@ async function renderHero({
   await act(async () => {
     root.render(
       <FluentProvider theme={webDarkTheme}>
-        <HeroCarousel items={items} onOpen={onOpen} alvanista={alvanista} />
+        <HeroCarousel items={items} onOpen={onOpen} alvanista={alvanista} party={party} />
       </FluentProvider>,
     )
   })
@@ -247,5 +255,70 @@ describe('HeroCarousel with Alvanista highlights', () => {
         NOW,
       ),
     ).toBe(false)
+  })
+})
+
+describe('HeroCarousel with the next party', () => {
+  it('party_slide_comes_first_with_its_play_button', async () => {
+    const onPartyOpen = vi.fn()
+    const onPlay = vi.fn()
+    const { onOpen } = await renderHero({
+      party: {
+        next: partyFixture({
+          id: 'p1',
+          game: { ...partyFixture().game, title: 'Super Game', coverUrl: 'https://cdn.example/sg.jpg' },
+        }),
+        sub: 'Começa em 1 hora · com bruno',
+        onOpen: onPartyOpen,
+        play: { label: 'Jogar com bruno', onClick: onPlay },
+      },
+    })
+
+    const slideButtons = [...host!.querySelectorAll<HTMLButtonElement>('button[data-slide-kind]')]
+    expect(slideButtons).toHaveLength(2)
+    expect(slideButtons[0].dataset.slideKind).toBe('party')
+    expect(slideButtons[0].textContent).toContain('Próxima partida')
+    expect(slideButtons[0].textContent).toContain('Super Game')
+    expect(slideButtons[0].textContent).toContain('Começa em 1 hora · com bruno')
+    expect(slideButtons[0].querySelector('img[src="https://cdn.example/sg.jpg"]')).toBeTruthy()
+    expect(slideButtons[1].dataset.slideKind).toBe('game')
+
+    // O botão da ação é irmão do botão do slide, nunca dentro dele.
+    expect(host!.querySelector('button button')).toBeNull()
+    const playBtn = [...host!.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent?.trim() === 'Jogar com bruno',
+    )
+    expect(playBtn).toBeTruthy()
+    expect(playBtn!.closest('button[data-slide-kind]')).toBeNull()
+
+    await act(async () => playBtn!.click())
+    expect(onPlay).toHaveBeenCalledTimes(1)
+    expect(onPartyOpen).not.toHaveBeenCalled()
+
+    await act(async () => slideButtons[0].click())
+    expect(onPartyOpen).toHaveBeenCalledTimes(1)
+    expect(onOpen).not.toHaveBeenCalled()
+  })
+
+  it('without_a_next_party_the_slides_stay_as_today', async () => {
+    await renderHero({
+      party: { next: null, sub: '', onOpen: vi.fn() },
+    })
+    const slideButtons = [...host!.querySelectorAll<HTMLButtonElement>('button[data-slide-kind]')]
+    expect(slideButtons).toHaveLength(1)
+    expect(slideButtons[0].dataset.slideKind).toBe('game')
+    expect(host!.textContent).not.toContain('Próxima partida')
+    expect(host!.querySelectorAll('button:not([data-slide-kind])')).toHaveLength(0)
+  })
+
+  it('a party slide without play has no action button', async () => {
+    await renderHero({
+      items: [],
+      party: { next: partyFixture({ id: 'p1' }), sub: 'Começa agora', onOpen: vi.fn() },
+    })
+    const slideButtons = [...host!.querySelectorAll<HTMLButtonElement>('button[data-slide-kind]')]
+    expect(slideButtons).toHaveLength(1)
+    expect(slideButtons[0].dataset.slideKind).toBe('party')
+    expect(host!.querySelectorAll('button:not([data-slide-kind])')).toHaveLength(0)
   })
 })

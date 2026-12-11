@@ -2807,6 +2807,10 @@ const ptBR = {
       submit: 'Marcar partida',
       created: 'Partida marcada para {{when}}',
     },
+    home: {
+      kicker: 'Próxima partida',
+      with: 'com {{user}}',
+    },
   },
   netplay: {
     playOnline: 'Jogar online',
@@ -2861,6 +2865,9 @@ const ptBR = {
       acceptWithRom: 'Aceitar e receber para esta partida',
       preparingReceive: 'Conectando para receber o jogo para esta partida...',
       receivingProgress: 'Recebendo jogo para esta partida: {{received}} MB / {{total}} MB ({{pct}}%)',
+      partyLine: 'Partida marcada com {{user}} · {{when}}',
+      partyLineShort: 'Partida marcada com {{user}}',
+      declineParty: 'Recusar a partida',
     },
     pause: {
       inviteGamer: 'Convidar Gamer',
@@ -2872,6 +2879,8 @@ const ptBR = {
       pathDirect4: 'direta (IPv4)',
       pathRelay: 'relay',
       swapSides: 'Trocar controle (você: P{{port}})',
+      endParty: 'Encerrar partida',
+      endPartyConfirm: 'Encerrar a partida para os dois? Ela vai ser contada e fechada no Alvanista.',
     },
     hud: {
       rtt: '{{ms}} ms',
