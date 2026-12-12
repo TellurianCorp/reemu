@@ -24,6 +24,7 @@ use domain::library::RomRepository as _;
 use live_seat::{CloseReason, PadReader, PadState, PendingGuest, SeatEvent, SeatHost, SeatOptions};
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_notification::NotificationExt;
 
 use crate::commands::AppState;
 use crate::realtime::PartnerSseFrame;
@@ -34,8 +35,8 @@ use self::api::{
 };
 use self::dto::{
     parse_host_seats_view, parse_request_entry, parse_seat_entry, GuestLivePreviewDto,
-    GuestLiveSeatStateDto, HostLiveSeatsStateDto, HostSeatBackupDto, RestoreBackupReportDto,
-    TurnCredentials,
+    GuestLiveSeatStateDto, HostLiveSeatsStateDto, HostSeatBackupDto, LiveSeatRequestNoticeDto,
+    RestoreBackupReportDto, TurnCredentials,
 };
 
 pub const HOST_SEATS_EVENT: &str = "live-seats-host-changed";
@@ -228,12 +229,17 @@ impl LiveSeatsState {
             "live_seat_request" => {
                 if let Some(req_val) = frame.data.get("request") {
                     if let Some(req) = parse_request_entry(req_val) {
+                        let notice = LiveSeatRequestNoticeDto {
+                            id: req.id.clone(),
+                            username: req.username.clone(),
+                            mode: req.mode.clone(),
+                        };
                         {
                             let mut hv = self.host_view.lock().unwrap_or_else(|p| p.into_inner());
                             hv.requests.retain(|r| r.id != req.id);
                             hv.requests.push(req);
                         }
-                        let _ = app.emit(HOST_REQUEST_CHIME_EVENT, ());
+                        let _ = app.emit(HOST_REQUEST_CHIME_EVENT, &notice);
                         self.emit_host(app);
                     }
                 }
@@ -1105,6 +1111,16 @@ pub async fn on_game_unloaded(app: &AppHandle) {
 }
 
 // --- Comandos Tauri: Host (Plano 4) -----------------------------------------
+
+#[tauri::command]
+pub fn live_seats_show_request_notice(app: AppHandle, title: String, body: String) {
+    if title.trim().is_empty() || body.trim().is_empty() {
+        return;
+    }
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        log::warn!(target: "live", "notificação de pedido de assento falhou: {e}");
+    }
+}
 
 #[tauri::command]
 pub async fn live_seats_host_state(
