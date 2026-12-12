@@ -1630,6 +1630,7 @@ const en: Messages = {
       capture_screenshot: 'Capture screenshot (My Log)',
       toggle_audio_note: 'Start/stop audio note (My Log)',
       toggle_video_recording: 'Start/stop gameplay video (My Log)',
+      toggle_mic_mute: 'Mute/unmute the microphone (call)',
     },
     notSet: 'not set',
     intro: 'Hold+press combo: hold the first key/button and press another. <kbd>Esc</kbd> always opens/closes the in-game menu (safety net, not editable).',

@@ -1384,6 +1384,7 @@ export type SystemActionKey =
   | 'capture_screenshot'
   | 'toggle_audio_note'
   | 'toggle_video_recording'
+  | 'toggle_mic_mute'
 
 export async function onRawInputCaptured(
   cb: (ev: RawInputEvent) => void,

@@ -271,7 +271,8 @@ fn write_prefs_file(data_dir: &Path, prefs: &GamelogPrefsFile) -> Result<(), Str
     std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
-/// Semeia os 3 atalhos padrao do Meu Log (`F8`, `F9`, `F10`) uma unica vez na
+/// Semeia os atalhos padrao do Meu Log (`F8`, `F9`, `F10`) e o do microfone da
+/// ligacao (`F7`) uma unica vez na
 /// instalacao, sem sobrescrever atalhos que a pessoa ja tenha gravado ou apagado.
 pub async fn seed_default_hotkeys_once(data_dir: &Path, pool: &db::Db) {
     let mut prefs = read_prefs_file(data_dir);
@@ -301,6 +302,7 @@ pub async fn seed_default_hotkeys_once(data_dir: &Path, pool: &db::Db) {
         (SystemAction::CaptureScreenshot, "F8"),
         (SystemAction::ToggleAudioNote, "F9"),
         (SystemAction::ToggleVideoRecording, "F10"),
+        (SystemAction::ToggleMicMute, "F7"),
     ];
 
     for (action, key_code) in defaults {
@@ -3281,6 +3283,45 @@ pub async fn gamelog_upload_local_screenshots(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn seeded_keys(
+        pre: Option<(SystemAction, &str)>,
+    ) -> Vec<(SystemAction, Vec<domain::input::RawInputEvent>)> {
+        let pool = db::connect_in_memory().await.unwrap();
+        let repo = db::SystemHotkeysRepo::new(pool.clone());
+        if let Some((action, key)) = pre {
+            repo.set(&HotkeyBinding {
+                action,
+                trigger: vec![domain::input::RawInputEvent::Keyboard {
+                    scancode: input_desktop::keymap::key_scancode(key),
+                }],
+                device_guid: None,
+            })
+            .await
+            .unwrap();
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        seed_default_hotkeys_once(tmp.path(), &pool).await;
+        repo.list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.action, b.trigger))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn toggle_mic_default_is_f7_unless_f7_is_taken() {
+        let f7 = vec![domain::input::RawInputEvent::Keyboard {
+            scancode: input_desktop::keymap::key_scancode("F7"),
+        }];
+        let free = seeded_keys(None).await;
+        assert!(free.contains(&(SystemAction::ToggleMicMute, f7.clone())));
+
+        let taken = seeded_keys(Some((SystemAction::QuickSave, "F7"))).await;
+        assert!(!taken.iter().any(|(a, _)| *a == SystemAction::ToggleMicMute));
+        assert!(taken.contains(&(SystemAction::QuickSave, f7)));
+    }
 
     #[test]
     fn a_preferences_change_with_check_in_or_visibility_concerns_the_live_gate() {

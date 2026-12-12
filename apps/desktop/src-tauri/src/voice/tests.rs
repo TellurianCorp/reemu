@@ -738,6 +738,41 @@ async fn the_mic_toggles_with_a_cue_only_inside_a_call() {
 }
 
 #[tokio::test]
+async fn hotkey_toggles_the_mic_and_plays_the_matching_cue() {
+    let mut r = rig();
+    be_in_a_call(&mut r).await;
+    assert!(r.state.status().mic_on);
+    r.state.toggle_mic_from_hotkey();
+    assert!(!r.state.status().mic_on);
+    assert_eq!(r.link.cue_count(Cue::MicOff), 1);
+    assert_eq!(r.link.cue_count(Cue::MicOn), 0);
+    r.state.toggle_mic_from_hotkey();
+    assert!(r.state.status().mic_on);
+    assert_eq!(r.link.cue_count(Cue::MicOn), 1);
+    assert_eq!(*r.link.mics.lock().unwrap(), vec![false, true]);
+}
+
+#[tokio::test]
+async fn hotkey_without_a_call_does_nothing() {
+    let r = rig();
+    let before = r.state.status();
+    r.state.toggle_mic_from_hotkey();
+    assert_eq!(r.state.status(), before);
+    assert!(r.link.cues.lock().unwrap().is_empty());
+    assert!(r.link.mics.lock().unwrap().is_empty());
+
+    // ligacao tocando (ainda nao ativa): tambem nada
+    let mut r = rig();
+    r.state.on_frame_settled(&ringing("c1")).await;
+    assert_eq!(r.state.status().phase, "incoming");
+    let cues_before = r.link.cues.lock().unwrap().len();
+    r.state.toggle_mic_from_hotkey();
+    assert_eq!(r.link.cues.lock().unwrap().len(), cues_before);
+    assert!(r.link.mics.lock().unwrap().is_empty());
+    r.drain_events().await;
+}
+
+#[tokio::test]
 async fn speakers_show_up_only_while_active() {
     let mut r = rig();
     r.state

@@ -1631,6 +1631,7 @@ const ptBR = {
       capture_screenshot: 'Capturar screenshot (Meu Log)',
       toggle_audio_note: 'Gravar/parar nota de áudio (Meu Log)',
       toggle_video_recording: 'Gravar/parar vídeo da partida (Meu Log)',
+      toggle_mic_mute: 'Ligar/silenciar o microfone (ligação)',
     },
     notSet: 'não definido',
     intro: 'Combinação hold+press: segure a primeira tecla/botão e aperte outra. <kbd>Esc</kbd> sempre abre/fecha o menu no jogo (rede de segurança, não editável).',

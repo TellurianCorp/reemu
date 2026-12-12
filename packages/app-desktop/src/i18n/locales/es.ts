@@ -1630,6 +1630,7 @@ const es: Messages = {
       capture_screenshot: 'Capturar pantalla (Mi Log)',
       toggle_audio_note: 'Iniciar/detener nota de audio (Mi Log)',
       toggle_video_recording: 'Iniciar/detener video de partida (Mi Log)',
+      toggle_mic_mute: 'Silenciar/activar el micrófono (llamada)',
     },
     notSet: 'sin asignar',
     intro: 'Combinación mantener+pulsar: mantén la primera tecla/botón y pulsa otra. <kbd>Esc</kbd> siempre abre/cierra el menú en el juego (red de seguridad, no editable).',

@@ -1187,6 +1187,22 @@ impl VoiceState {
         Ok(self.status())
     }
 
+    /// Atalho do microfone: inverte o microfone so com a ligacao ativa. Em
+    /// qualquer outra fase nao faz nada (sem som e sem erro). Nao bloqueia:
+    /// `set_mic` e sincrono e so troca estado e dispara o som.
+    pub fn toggle_mic_from_hotkey(&self) {
+        let (active, mic_on) = {
+            let i = self.lock();
+            (i.phase == Phase::Active && i.linked, i.mic_on)
+        };
+        if !active {
+            return;
+        }
+        if self.set_mic(!mic_on).is_ok() {
+            log::info!("voice.hotkey_mic");
+        }
+    }
+
     pub async fn can_call(&self, other: &str) -> Result<bool, String> {
         self.api.can_call(other).await
     }
@@ -1280,6 +1296,14 @@ pub async fn voice_call_decline(vs: State<'_, Arc<VoiceState>>) -> Result<VoiceS
 #[tauri::command]
 pub async fn voice_call_hangup(vs: State<'_, Arc<VoiceState>>) -> Result<VoiceStatusDto, String> {
     vs.hangup().await
+}
+
+/// Despacho do atalho de sistema `ToggleMicMute` (vem do caminho de entrada,
+/// por isso nao espera nada).
+pub fn hotkey_toggle_mic<R: tauri::Runtime>(app: AppHandle<R>) {
+    if let Some(vs) = app.try_state::<Arc<VoiceState>>() {
+        vs.toggle_mic_from_hotkey();
+    }
 }
 
 #[tauri::command]
