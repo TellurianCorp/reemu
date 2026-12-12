@@ -6494,6 +6494,7 @@ dependencies = [
  "url",
  "uuid",
  "video-surface",
+ "voice-chat",
  "walkdir",
  "wayland-client",
  "wgpu",

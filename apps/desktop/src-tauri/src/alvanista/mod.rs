@@ -1010,6 +1010,7 @@ fn allowed_extra_scope(s: &str) -> Option<&'static str> {
         config::SCOPE_CHAT => Some(config::SCOPE_CHAT),
         config::SCOPE_NETPLAY => Some(config::SCOPE_NETPLAY),
         config::SCOPE_LIVE => Some(config::SCOPE_LIVE),
+        config::SCOPE_VOICE => Some(config::SCOPE_VOICE),
         _ => None,
     }
 }
@@ -2275,6 +2276,11 @@ mod tests {
             promo: Some(false),
             max_seconds: Some(180),
         }
+    }
+
+    #[test]
+    fn voice_is_an_allowed_extra_scope() {
+        assert_eq!(allowed_extra_scope("voice"), Some(config::SCOPE_VOICE));
     }
 
     #[test]

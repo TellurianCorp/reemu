@@ -10,11 +10,13 @@ pub mod frames;
 mod playout;
 pub mod reference;
 pub mod resample;
+mod ringer;
 #[cfg(feature = "test-io")]
 pub mod test_io;
 
 pub use cues::Cue;
 pub use engine::{list_devices, Devices, EngineEvent, VoiceError, VoiceSession};
+pub use ringer::Ringer;
 
 /// Taxa unica do caminho de voz: 48 kHz, mono, 16 bits.
 pub const RATE: u32 = 48_000;
