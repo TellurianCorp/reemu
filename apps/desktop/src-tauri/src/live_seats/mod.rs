@@ -323,9 +323,13 @@ impl LiveSeatsState {
             return;
         }
 
-        let Ok(ready) = self.api.ready(seat_id).await else {
-            let _ = self.refresh_host_view(app).await;
-            return;
+        let ready = match self.api.ready(seat_id).await {
+            Ok(ready) => ready,
+            Err(code) => {
+                log::warn!(target: "live", "assento {seat_id}: POST /ready falhou ({code})");
+                let _ = self.refresh_host_view(app).await;
+                return;
+            }
         };
 
         let mut map = self.host_seats.lock().await;
@@ -405,7 +409,8 @@ impl LiveSeatsState {
         let (mut seat_host, answer_sdp) =
             match SeatHost::accept(offer_sdp, &relay, SeatOptions::default()).await {
                 Ok(pair) => pair,
-                Err(_) => {
+                Err(err) => {
+                    log::warn!(target: "live", "assento {seat_id}: canal de controle recusou oferta ({err})");
                     let mut map = self.host_seats.lock().await;
                     if let Some(mut s) = map.remove(seat_id) {
                         s.abort_all();
@@ -417,12 +422,8 @@ impl LiveSeatsState {
                 }
             };
 
-        if self
-            .api
-            .signal(seat_id, "answer", &answer_sdp)
-            .await
-            .is_err()
-        {
+        if let Err(code) = self.api.signal(seat_id, "answer", &answer_sdp).await {
+            log::warn!(target: "live", "assento {seat_id}: envio da resposta SDP falhou ({code})");
             seat_host.close();
             let mut map = self.host_seats.lock().await;
             if let Some(mut s) = map.remove(seat_id) {
@@ -1065,6 +1066,14 @@ pub fn init(app: &AppHandle, data_dir: PathBuf) {
     app.manage(Arc::new(LiveSeatsState::new(api, data_dir)));
 }
 
+pub async fn dispatch_sse_frame(app: &AppHandle, frame: &PartnerSseFrame) {
+    if let Some(ls) = app.try_state::<Arc<LiveSeatsState>>() {
+        ls.on_frame(app, frame).await;
+    } else {
+        log::warn!(target: "live", "assentos: estado gerenciado ausente ao despachar {}", frame.event_type);
+    }
+}
+
 /// Chamado por `live::commands` quando a fase da transmissao entra ou sai de `Live`.
 pub fn notify_live_phase(app: &AppHandle, is_live: bool) {
     let Some(ls) = app.try_state::<Arc<LiveSeatsState>>() else {
@@ -1533,5 +1542,18 @@ mod tests {
             Some("peer_closed")
         );
         assert_eq!(map_close_reason(CloseReason::Local), None);
+    }
+
+    #[test]
+    fn realtime_dispatches_live_seat_frames_via_managed_arc_helper() {
+        let rt_src = include_str!("../realtime.rs");
+        assert!(
+            rt_src.contains("crate::live_seats::dispatch_sse_frame(&app, &frame)"),
+            "realtime.rs must dispatch live_seat* SSE frames via live_seats::dispatch_sse_frame"
+        );
+        assert!(
+            !rt_src.contains("try_state::<crate::live_seats::LiveSeatsState>()"),
+            "LiveSeatsState is managed as Arc<LiveSeatsState>, never bare LiveSeatsState"
+        );
     }
 }
