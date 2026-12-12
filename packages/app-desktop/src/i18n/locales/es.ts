@@ -424,9 +424,9 @@ const es: Messages = {
         title: 'Instala el núcleo de la invitación para aceptar.',
         hint: 'Descarga el núcleo requerido en Configuración › Núcleos.',
       },
-      netplayCoreInstallFailed: {
-        title: 'No se pudo instalar el núcleo de la invitación.',
-        hint: 'Revisa tu conexión de red o instala el núcleo en Configuración › Núcleos.',
+      netplayCoreMismatch: {
+        title: 'El juego está abierto con otro núcleo.',
+        hint: 'Vuelve a abrir la ROM con el núcleo de la invitación para aceptar.',
       },
       netplayUnsupported: {
         title: 'Todavía no se puede cambiar de lado en una partida.',
@@ -3004,7 +3004,7 @@ const es: Messages = {
       prepare_failed: 'No se pudo preparar la partida. Intenta de nuevo.',
       rom_missing: 'No tienes este juego en la biblioteca.',
       core_missing: 'Instala el núcleo de la invitación para aceptar.',
-      core_install_failed: 'No se pudo instalar el núcleo de la invitación. Intenta de nuevo.',
+      core_mismatch: 'Vuelve a abrir el juego con el núcleo de la invitación para aceptar.',
       unsupported: 'Todavía no se puede cambiar de lado en una partida.',
       failed: 'Algo salió mal en la partida en línea.',
       party_mismatch: 'Esta sesión ya no es de la partida programada. Actualiza tus partidas.',
