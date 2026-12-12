@@ -583,12 +583,10 @@ Infra:
   `NetplayInviteDialog.tsx` permite aceitar convites de partida mesmo quando o core exigido
   pelo host ainda não está instalado localmente (desde que conste no catálogo `core_catalog`),
   exibindo aviso informativo e baixando o core com barra de progresso (`downloadCore`) antes de
-  iniciar o recebimento da ROM temporária ou abrir a ROM local com o core do convite (mantendo o
-  convite aberto para nova tentativa caso o download falhe e cancelando com `netplayDecline` se o
-  usuário desistir durante a instalação). No backend (`commands/cores.rs` e `netplay/mod.rs`),
-  `netplay_accept` também reutiliza `install_core_by_id` como fallback defensivo para cores
-  verificados em `NETPLAY_VERIFIED` e presentes em `core_catalog::CATALOG`, revalidando fase e
-  expiração do convite após o download.
+  abrir a ROM local com o core do convite (mantendo o convite aberto para nova tentativa caso o
+  download falhe e cancelando com `netplayDecline` se o usuário desistir durante a instalação).
+  O fallback no backend (`netplay_accept` instalando o core) saiu na revisão da PR #130; ver a
+  entrada "Netplay: correções da revisão da PR #130".
 
 - **2026-12-11: Predefinicoes reais para Dolphin e ParaLLEl PS2, dica de reinicio, ajustes de transmissao (`live/end` + `Date`) e correcao de jogos PAL 50 Hz no Dolphin**.
   `packages/app-desktop/src/lib/corePresets.ts` e `GamePresets.tsx` acrescentam
@@ -6218,6 +6216,39 @@ Limpeza proposta na análise de 2026-11-12: os itens `done` que ainda estavam na
 - **Perfil completo de contato (`ContactProfile.tsx`, `social.rs`, `alvanista/client.rs`):** consulta `alvanista_contact_profile` (`/api/v1/public/profiles/:username`, respeitando `state: "restricted"`) e `alvanista_contact_checkins` (com filtro estrito por `actor_id` e paginacao sob demanda), exibindo capa, bio, nivel, plano, reino, selos recentes, estatisticas do Alvanista, plataformas principais, jogos em comum com a biblioteca local, zerados e check-ins publicos.
 - **Sincronizacao da biblioteca com a Colecao (`collection.rs`, `AlvanistaGalleries.tsx`, `SettingsMetadata.tsx`):** `alvanista_collection_sync_library` agrupa os `game_uuid` resolvidos localmente (somando o tempo jogado entre copias), consulta `/api/partner/v1/collection/status` em lotes de 200 e vincula na Colecao do Alvanista apenas o que falta ou teve avanco de tempo de jogo.
 
+## 2026-12-11 — Ícones revisados contra o Windows e o Xbox
+
+- **Revisão:** os 121 ícones do frontend (`@fluentui/react-icons` 2.0.347, os Fluent System Icons do Windows 11). A navegação já segue o Xbox e o Windows: Início (Home), Biblioteca (Library), Configurações (engrenagem), Minha Rede (pessoas), Mensagens (balão), notificações (sino), energia (Power), conquistas (troféu), captura (câmera), tela cheia, e no hub de Configurações Perfil (pessoa, como Contas), Aparência (pincel, como Personalização), Áudio (alto-falante, como Som), Atalhos (teclado), Controles (controle do Xbox, como Jogos/Dispositivos) e Sistema (monitor).
+- **"Atualizar" usa a seta circular:** oito botões de recarregar (Conquistas, Rankings, Minha Rede, Radar de Criadores, painéis de conquistas e rankings do jogo e "Buscar dados de novo" na página do jogo) usavam o ícone de sincronizar (`ArrowSync`), enquanto Mensagens e Perfil já usavam `ArrowClockwise`. No Windows, recarregar é a seta circular e as duas setas ficam para sincronização. O `ArrowSync` continua onde há sincronização ou atualização de pacote (nuvem, coleção, pacote de shaders, BIOS).
+- **"TV e Transmissão" usa o ícone de transmitir (`CastRegular`):** antes era a TV, o mesmo ícone da aba Vídeo de Aparência.
+- **Fontes:** Segoe Fluent Icons (<https://learn.microsoft.com/en-us/windows/apps/design/style/segoe-fluent-icons-font>): glifos separados "Refresh" (E72C) e "Sync" (E895), "ProjectToDevice" (F117) e "TVMonitor" (E7F4). A página não diz quando usar cada um: a escolha segue o uso do próprio Windows e fica marcada como não verificada na documentação. Fluent 2, iconografia (<https://fluent2.microsoft.design/iconography>): os ícones são nomeados pela forma, não pela função. Para o Xbox não há guia oficial de ícones publicado; a comparação é com a interface do app e do console.
+
+## 2026-12-11 — Minha rede: abas dentro do card geral
+
+- **`Network.tsx`:** as abas Gamers e Partidas saíram do papel de parede e foram para um cabeçalho dentro do card geral, no mesmo molde de Conquistas (`padding` L/XXL, `marginLeft: 0`). O título e o card ficam colados, como nas outras telas. Sem a parede atrás, as abas usam as cores do tema (saiu o `reemu-on-wallpaper` e o ajuste de cor no hover).
+
+## 2026-12-11 — Simple Vibes revisado (contraste, só cinza, traço nos cards)
+
+- **Contagem:** o tema escreve 28 valores (16 cinzas da rampa da marca, 10 neutros e 2 traços translúcidos); o tema completo tem 217 valores distintos em 403 tokens, quase todos da paleta pronta do Fluent que o app não usa. O código do ReEmu usa 29 cores sólidas: 19 cinzas e brancos e 10 coloridas, 9 delas de status.
+- **Texto de marca no tom 70 da rampa (`#5B5D62`):** o tom 80 (`#6B6E74`) em `colorBrandForeground1`, `colorCompoundBrandForeground1`, `colorBrandForegroundOnLight` e no acento dava 4,49:1 sobre a página (`#F0F0F1`) e 3,68:1 sobre a superfície 3; o 70 dá 5,79:1 e 4,74:1. O teste antigo media só contra o branco do card, por isso não pegou; o novo mede contra a página.
+- **Ícone das opções de shader em cinza:** era o verde fixo dos temas claros (`#287d24`), a única cor que não era de status.
+- **Traço de 1 px nos cards de dentro (`reemuCardStroke`):** preto a 5,9 %, o `CardStrokeColorDefault` do WinUI no claro. O branco sobre a página tem só 1,14:1. É exceção à regra dos temas claros sem traço (como no app Xbox), que segue nos outros; o card geral da página continua sem borda.
+- **Fontes:** Fluent 2, acessibilidade (<https://fluent2.microsoft.design/accessibility>): texto 4,5:1, componentes e ícones 3:1; Fluent 2, cor (<https://fluent2.microsoft.design/color>): não usar a cor como único sinal. WinUI, `Common_themeresources_any.xaml` (<https://github.com/microsoft/microsoft-ui-xaml/blob/main/controls/dev/CommonStyles/Common_themeresources_any.xaml>): `CardStrokeColorDefault` `#0F000000` no claro. O Fluent 2 não trata de traço contra sombra em cards; a escolha do traço segue o WinUI.
+
+## 2026-12-11 — Contraste revisado em todos os temas (claros e escuros)
+
+- **Ícone dos quadrados de Cores, BIOS, Bezels e Gerenciar biblioteca em branco:** antes era a cor do texto (quase preto nos claros) sobre a marca. O fundo do quadrado agora é a marca ajustada pra 3:1 contra o branco (`reemuSettingsTileBg`); o tom muda pouco no ReEmu, no Claro (o verde escurece para o branco passar), no PS1 claro, no SNES claro e no Serene. "Gerenciar biblioteca" passou a usar o mesmo quadrado das listas.
+- **Auditoria:** em cada tema, texto (4,5:1) e indicadores (3:1) medidos sobre a página, a superfície e as camadas 2 e 3 (as misturas `color-mix` que o CSS resolve) — 115 pares abaixo do mínimo. O teste antigo media só contra o branco ou o `Background1`, por isso não pegava. Novo teste em `themes.test.ts` com as mesmas regras para todos os temas.
+- **Correções em `make()` (`fixContrast`), sempre no tom do próprio tema:** texto de marca e links andam pela rampa (escurecem no claro, clareiam no escuro) até passar em todos os fundos; o acento considera também as camadas 2 e 3; o `Foreground3` vai em direção ao `Foreground1` só o necessário; o fundo do botão primário escurece até o texto branco ter 4,5:1 (no ReEmu, verde `#1E8216`, como os botões do Xbox; a cor viva fica nas abas e nos quadrados); o texto sobre a cor sólida do tema (`reemuOnBrand`) passa a ser o de maior contraste em vez do brilho YIQ — preto no Alva e no Dream, claros e escuros.
+- **Ficou de fora:** PS azul (claro e escuro), aba selecionada e focada: nem branco (4,46) nem preto chegam a 4,5:1 sobre `#0A7BCB` sem mudar a cor-base do tema. Botão primário contra a página (PS1, SNES) não precisa de 3:1 porque o texto identifica o botão.
+- **Fonte:** Fluent 2, acessibilidade (<https://fluent2.microsoft.design/accessibility>): "Standard text must have a contrast ratio of at least 4.5:1"; "Interactive components and non-textual components (like icons) must have a contrast ratio of at least 3:1 against adjacent colors."
+
+## 2026-12-11 — Página do jogo: botões em duas linhas; Rewind em duas colunas
+
+- **Hero da página do jogo (`RomDetail.tsx`, `useDetailStyles` em `xbox.ts`):** a linha de cima tem o Jogar e as ações só com ícone (favoritar, editar, informações, remover); a de baixo, Jogar online e Marcar partida, alinhados à esquerda e com a altura do Jogar. A coluna da esquerda (capa, nome e ações) passou de 5fr para 7fr e a do Tempo jogado, que vai receber mais informações, de 4fr para 3fr.
+- **Rewind em Configurações › Sistema (`SettingBlock.tsx`, `SettingsSystem.tsx`):** "Ativar rewind" ocupa duas colunas e o "Limite de memória" fica ao lado, na mesma linha, quando a grade tem três colunas (a partir de 924 px: 3 × 300 + 2 × 12). Com menos colunas, um bloco por coluna, sem coluna extra. A grade só mede a própria largura (`container-type: inline-size`) nesse grupo (`BlockGroup measured`), porque a contenção não serve a um pai que encolhe ao conteúdo.
+- **Fonte:** CSS Containment Module Level 3, container queries (<https://www.w3.org/TR/css-contain-3/#container-queries>); CSS Grid Level 1, `grid-column: span N` (<https://www.w3.org/TR/css-grid-1/#line-placement>).
+
 ## 2026-12-11 - Voz: portão do SDK do LiveKit (crate `voice-chat`)
 
 - **O que é:** primeira tarefa do plano de voz do ReEmu. Prova se o SDK do LiveKit para Rust compila e liga em todos os alvos antes de qualquer código de voz. Crate novo `crates/voice-chat` (nome escolhido para o `mod voice` do app Tauri não ficar ambíguo com um crate `voice`), com `sdk_version()` e um teste de fumaça. Branch `feat/voice`, PR de rascunho TellurianCorp/reemu#31 (só no fork).
@@ -6229,6 +6260,18 @@ Limpeza proposta na análise de 2026-11-12: os itens `done` que ainda estavam na
 - **Tamanho (sonda fora do repositório, release, lto thin, programa que só referencia `RoomOptions`):** Windows sem o SDK 233.472 bytes, com o SDK 3.939.328 bytes (+3,7 MB); Linux glibc 2.35 (container ubuntu:22.04) sem o SDK 436.152 bytes, com o SDK 2.313.896 bytes (+1,9 MB). São pisos, a sonda não usa a pilha de áudio, e não são o crescimento do instalador. A medida do instalador fica adiada para o plano 3, Task 7: o `workflow_dispatch` da `release.yml` exige a aprovação do ambiente pelo Edward e a `release.yml` não foi disparada aqui. Por isso o passo do clang 21 na perna Linux (ubuntu-22.04, `llvm.sh 21`) está sem exercício, e o piso de glibc do instalador depois da troca para o clang 21 não foi verificado; uma quebra latente do release é possível até a Task 7.
 - **Pendências:** (1) medir o instalador e exercitar o passo do clang 21 do `release.yml` (plano 3, Task 7); (2) conferir o piso de glibc do instalador Linux com o clang 21; (3) ler docs.livekit.io e a documentação do áudio do libwebrtc na Task 2 do plano 3.
 - **Decisão do dono:** CRT estática no Windows msvc para o app inteiro (`[target.x86_64-pc-windows-msvc]` com `+crt-static` em `.cargo/config.toml`, restrito ao alvo) e clang 21 do apt.llvm.org no `ci.yml` (job de testes Rust) e no `release.yml` (perna Linux), com `CC`/`CXX` apontando para ele. As duas mudanças sobem para o upstream junto com o trabalho de voz.
+
+## 2026-12-12 — Netplay: correções da revisão da PR #130
+
+- **Core ausente só pelo diálogo.** `netplay_accept` volta a devolver `core_missing` quando o core do convite não está instalado. O fallback que baixava o core no backend não levava a uma partida: a verificação seguinte (`verify_core`) olha o core já carregado, que não pode ser o recém-instalado, e o download prendia o `op_lock` (recusar, sair, cancelar e convidar ficavam esperando). `install_core_by_id` voltou a ser o corpo de `download_core`, e o código de erro `core_install_failed` e os textos dele saíram dos três idiomas. Um teste confere que todo core de `NETPLAY_VERIFIED` está no catálogo, porque é por ele que o diálogo baixa.
+- **Confirmação antes de fechar o jogo.** Em `NetplayInviteDialog.tsx`, aceitar antes de a lista de cores instalados chegar pulava a confirmação `closeRunning`: `coreMissing` vale `false` enquanto a lista não chega. Depois o diálogo descobria que faltava o core, baixava e navegava, fechando o jogo sem perguntar. Agora a ordem é descobrir se falta o core, conferir o catálogo (core fora dele avisa `coreMissing` e não baixa), pedir a confirmação e só então baixar e aceitar. Três testes novos cobrem a corrida; os três falham no diálogo anterior.
+- **Release sem script do apt.llvm.org.** O passo que baixava `llvm.sh` e o rodava com `sudo` saiu do `release.yml`: o job recebe a chave de assinatura, e o release compila só `core-host-desktop` e o app, que não dependem de `voice-chat` (`webrtc-sys`). Isso também tira o risco, anotado na entrada do portão do LiveKit, de o clang 21 mudar o piso de glibc do instalador Linux. Quando a voz entrar no app, o passo volta fixado por checksum. No `ci.yml`, o script segue (o clippy compila o workspace inteiro) e só roda se o SHA-256 for o conferido em 2026-12-12 (`03878e08…`); uso oficial `sudo ./llvm.sh 21`, conforme <https://apt.llvm.org/>. Esta parte desfaz o clang 21 no `release.yml` da decisão registrada na entrada do portão do LiveKit.
+
+## 2026-12-12 — Página do jogo: ações numa linha, região na grade e widescreen no core
+
+- **Ações do hero numa linha (`RomDetail.tsx`, `useDetailStyles` em `xbox.ts`):** Jogar, Jogar online, Marcar partida e as ações só com ícone ficam na mesma linha, nessa ordem. Os dois botões de rede têm a largura do conteúdo e a altura do Jogar (`heroNetBtn`); a linha quebra quando falta espaço.
+- **Versão e região na grade das opções de imagem:** o seletor entra depois da Proporção (Core, Proporção, Versão e região), no lugar que era do patch widescreen. Sem core escolhido, aparece sozinho.
+- **Patch widescreen nas opções do core (`CoreOptions.tsx`):** é uma opção do próprio core (`lib/widescreen.ts` mapeia a chave de cada core), então saiu de `GameImageOptions` e virou o primeiro item das opções do core, no escopo do core e no "Personalizado" de cada jogo. A opção crua do core some da lista para não aparecer duas vezes. No escopo do core, `widescreenActiveAtCore` lê o valor do core (ou o padrão) em vez do valor por jogo.
 
 ## 2026-12-12 - Voz: peças de áudio e gancho do jogo (crate `voice-chat`, `audio-desktop`)
 

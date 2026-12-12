@@ -21,7 +21,7 @@ import {
   Tooltip,
 } from "@fluentui/react-components";
 import {
-  ArrowSyncRegular,
+  ArrowClockwiseRegular,
   ClockRegular,
   DeleteFilled,
   DeleteRegular,
@@ -627,6 +627,25 @@ export function RomDetail() {
     setMarkOpen(true);
   };
 
+  // Versão e região: na grade das opções de imagem, depois da proporção, ou
+  // sozinha se ainda não há core.
+  const regionPicker =
+    siblings.length > 1 ? (
+      <SelectBlock
+        label={t("game.regionVersion")}
+        value={rom.id}
+        options={siblings.map((sibling) => ({
+          value: sibling.id,
+          label: romVariantLabel(sibling, siblings, t),
+        }))}
+        onChange={(nextId) => {
+          if (nextId && nextId !== rom.id) {
+            navigate(`/rom/${nextId}`, { replace: true });
+          }
+        }}
+      />
+    ) : null;
+
   return (
     <div className={s.root} data-loading={meta.isPending ? "true" : "false"}>
       <div className={s.hero}>
@@ -690,6 +709,7 @@ export function RomDetail() {
           </div>
 
           <div className={s.actions}>
+            {/* Jogar, as ações de rede e as só com ícone, numa linha. */}
             <Button
               ref={playRef}
               appearance="primary"
@@ -706,6 +726,7 @@ export function RomDetail() {
             <Button
               appearance={isCoreVerified && !canPlayOnline ? "primary" : "secondary"}
               size="large"
+              className={s.heroNetBtn}
               disabled={!isCoreVerified}
               title={playOnlineReason}
               icon={netplayConsent.connecting ? <Spinner size="tiny" /> : undefined}
@@ -716,6 +737,7 @@ export function RomDetail() {
             <Button
               appearance="secondary"
               size="large"
+              className={s.heroNetBtn}
               disabled={!canMark}
               title={markReason}
               onClick={handleMarkClick}
@@ -958,7 +980,7 @@ export function RomDetail() {
             <Tooltip content={t("game.rescrape")} relationship="label">
               <Button
                 appearance="subtle"
-                icon={rescrape.isPending ? <Spinner size="tiny" /> : <ArrowSyncRegular />}
+                icon={rescrape.isPending ? <Spinner size="tiny" /> : <ArrowClockwiseRegular />}
                 aria-label={rescrape.isPending ? t("game.rescraping") : t("game.rescrape")}
                 aria-busy={rescrape.isPending}
                 disabledFocusable={rescrape.isPending}
@@ -1187,26 +1209,12 @@ export function RomDetail() {
 
       <section className={mergeClasses(s.section, s.tabsOverlap, s.tabsCard)}>
         <div className={s.panel}>
-          {siblings.length > 1 && (
-            <SelectBlock
-              label={t("game.regionVersion")}
-              value={rom.id}
-              options={siblings.map((sibling) => ({
-                value: sibling.id,
-                label: romVariantLabel(sibling, siblings, t),
-              }))}
-              onChange={(nextId) => {
-                if (nextId && nextId !== rom.id) {
-                  navigate(`/rom/${nextId}`, { replace: true });
-                }
-              }}
-            />
-          )}
+          {!chosenCore && regionPicker}
           {chosenCore && (
             <>
               <GameImageOptions
-                coreId={chosenCore}
                 romId={romId}
+                trailing={regionPicker}
                 leading={
                   <SelectBlock
                     label={t("game.core")}
