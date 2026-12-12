@@ -21,6 +21,8 @@ static STREAM_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STREAM_HOOK: Mutex<Option<StreamAudioHook>> = Mutex::new(None);
 static LIVE_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIVE_HOOK: Mutex<Option<StreamAudioHook>> = Mutex::new(None);
+static VOICE_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static VOICE_HOOK: Mutex<Option<StreamAudioHook>> = Mutex::new(None);
 
 /// Registra ou remove um consumidor de áudio em tempo real (ex.: transmissão LAN
 /// para TV / Cast). Custo zero (um `AtomicBool::load(Relaxed)`) quando `None`.
@@ -37,6 +39,17 @@ pub fn set_live_audio_hook(hook: Option<StreamAudioHook>) {
     let active = hook.is_some();
     *LIVE_HOOK.lock().unwrap_or_else(|p| p.into_inner()) = hook;
     LIVE_HOOK_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Registra ou remove o consumidor da voz da sala (referencia do cancelamento
+/// de eco). Independente dos outros dois ganchos. O som do jogo chega ao pai
+/// por `ToParent::AudioBatch` e passa por `push_game_samples` qualquer que seja
+/// o core, entao o gancho nao depende do processo filho. Custo zero (um
+/// `AtomicBool::load(Relaxed)`) quando `None`.
+pub fn set_voice_audio_hook(hook: Option<StreamAudioHook>) {
+    let active = hook.is_some();
+    *VOICE_HOOK.lock().unwrap_or_else(|p| p.into_inner()) = hook;
+    VOICE_HOOK_ACTIVE.store(active, Ordering::Release);
 }
 
 struct GameAudioWriter {
@@ -124,6 +137,13 @@ pub fn push_game_samples(samples: &[i16], core_sample_rate: u32) {
     }
     if LIVE_HOOK_ACTIVE.load(Ordering::Relaxed) {
         if let Ok(guard) = LIVE_HOOK.try_lock() {
+            if let Some(hook) = guard.as_ref() {
+                hook(samples, core_sample_rate);
+            }
+        }
+    }
+    if VOICE_HOOK_ACTIVE.load(Ordering::Relaxed) {
+        if let Ok(guard) = VOICE_HOOK.try_lock() {
             if let Some(hook) = guard.as_ref() {
                 hook(samples, core_sample_rate);
             }
@@ -243,6 +263,50 @@ mod tests {
         set_live_audio_hook(None);
         push_game_samples(&[1, 2, 3, 4], 44_100);
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn voice_hook_receives_game_samples_alongside_live_hook() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let (live_hook, live_calls) = recorder();
+        let (voice_hook, voice_calls) = recorder();
+        set_live_audio_hook(Some(live_hook));
+        set_voice_audio_hook(Some(voice_hook));
+        push_game_samples(&[7, 8], 48_000);
+        set_live_audio_hook(None);
+        push_game_samples(&[9, 10], 44_100);
+        set_voice_audio_hook(None);
+        assert_eq!(live_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            *voice_calls.lock().unwrap(),
+            vec![(vec![7, 8], 48_000), (vec![9, 10], 44_100)]
+        );
+    }
+
+    #[test]
+    fn the_voice_hook_survives_a_core_respawn() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let (hook, calls) = recorder();
+        set_voice_audio_hook(Some(hook));
+        push_game_samples(&[1, 2], 48_000);
+        // O sink do pai e recriado quando o core reinicia e volta a chamar
+        // `push_game_samples`; o gancho e estatico e nao depende do filho.
+        push_game_samples(&[3, 4], 32_040);
+        set_voice_audio_hook(None);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(vec![1, 2], 48_000), (vec![3, 4], 32_040)]
+        );
+    }
+
+    #[test]
+    fn no_voice_hook_costs_one_atomic_load() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_voice_audio_hook(None);
+        assert!(!VOICE_HOOK_ACTIVE.load(Ordering::Relaxed));
+        // Com o mutex trancado por outra thread, o push sem gancho nao o toca.
+        let _held = VOICE_HOOK.lock().unwrap();
+        push_game_samples(&[1, 2], 48_000);
     }
 
     #[test]

@@ -1,5 +1,15 @@
 //! Voz da sala. Por enquanto so prova que o SDK do LiveKit compila e liga.
 
+pub mod cues;
+pub mod frames;
+pub mod reference;
+pub mod resample;
+
+/// Taxa unica do caminho de voz: 48 kHz, mono, 16 bits.
+pub const RATE: u32 = 48_000;
+/// 10 ms mono em 48 kHz: o quadro que o processamento de audio exige.
+pub const FRAME: usize = 480;
+
 /// Versao do SDK fixada em `Cargo.toml` (`=0.13.0`); o SDK nao exporta constante.
 const SDK_VERSION: &str = "0.13.0";
 
