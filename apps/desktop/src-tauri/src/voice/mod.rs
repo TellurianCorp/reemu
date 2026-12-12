@@ -74,7 +74,19 @@ pub struct RealLink {
     devices: Arc<Mutex<Devices>>,
     events: UnboundedSender<EngineEvent>,
     session: Mutex<Option<VoiceSession>>,
-    ringer: Mutex<Option<Ringer>>,
+    ring: Arc<Mutex<RingSlot>>,
+}
+
+/// A saida do toque. Abrir um dispositivo de audio pode travar por segundos,
+/// entao abre numa thread de bloqueio; uma abertura que falha nao e repetida
+/// no mesmo toque.
+#[derive(Default)]
+struct RingSlot {
+    ringer: Option<Ringer>,
+    opening: bool,
+    failed: bool,
+    /// Sobe a cada `stop_ring`: a abertura de um toque que ja acabou se descarta.
+    gen: u64,
 }
 
 impl RealLink {
@@ -83,7 +95,7 @@ impl RealLink {
             devices,
             events,
             session: Mutex::new(None),
-            ringer: Mutex::new(None),
+            ring: Arc::new(Mutex::new(RingSlot::default())),
         }
     }
 }
@@ -142,30 +154,54 @@ impl VoiceLink for RealLink {
             s.play_cue(cue);
             return;
         }
-        // Sem sala: so o toque tem o que tocar.
-        let mut ringer = self.ringer.lock().unwrap_or_else(|p| p.into_inner());
-        if ringer.is_none() {
-            let output = self
-                .devices
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .output
-                .clone();
-            match Ringer::open(output) {
-                Ok(r) => *ringer = Some(r),
+        // Sem sala: so o toque tem o que tocar, e so ele abre a saida.
+        if !matches!(cue, Cue::Ringing) {
+            return;
+        }
+        let mut slot = self.ring.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(r) = slot.ringer.as_ref() {
+            r.play(cue);
+            return;
+        }
+        if slot.opening || slot.failed {
+            return;
+        }
+        slot.opening = true;
+        let gen = slot.gen;
+        drop(slot);
+        let output = self
+            .devices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .output
+            .clone();
+        let ring = Arc::clone(&self.ring);
+        tokio::task::spawn_blocking(move || {
+            let opened = Ringer::open(output);
+            let mut slot = ring.lock().unwrap_or_else(|p| p.into_inner());
+            slot.opening = false;
+            match opened {
+                Ok(r) => {
+                    if slot.gen == gen {
+                        r.play(Cue::Ringing);
+                        slot.ringer = Some(r);
+                    }
+                }
                 Err(e) => {
                     log::warn!("voice.ring_unavailable code={}", engine_code(&e));
-                    return;
+                    if slot.gen == gen {
+                        slot.failed = true;
+                    }
                 }
             }
-        }
-        if let Some(r) = ringer.as_ref() {
-            r.play(cue);
-        }
+        });
     }
 
     fn stop_ring(&self) {
-        self.ringer.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let mut slot = self.ring.lock().unwrap_or_else(|p| p.into_inner());
+        slot.gen += 1;
+        slot.failed = false;
+        slot.ringer = None;
     }
 
     fn leave(&self) -> BoxFuture<'_, ()> {
@@ -286,6 +322,9 @@ struct Inner {
     connecting: bool,
     /// Ha uma sala viva neste lado, ainda sem `leave`.
     linked: bool,
+    /// Um `leave` roda: a vaga segue ocupada ate ele acabar, para um desmonte
+    /// velho nunca soltar o gancho do jogo de uma sala nova.
+    leaving: bool,
     pending_end: Option<PendingEnd>,
     /// `Disconnected` que chegou com o `join` ainda no meio.
     early_disconnect: Option<String>,
@@ -311,6 +350,7 @@ impl Inner {
             busy: false,
             connecting: false,
             linked: false,
+            leaving: false,
             pending_end: None,
             early_disconnect: None,
             joined_cue: false,
@@ -388,6 +428,8 @@ pub struct VoiceState {
     data_dir: Option<PathBuf>,
     sink: StatusSink,
     inner: Mutex<Inner>,
+    #[cfg(test)]
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl VoiceState {
@@ -406,6 +448,8 @@ impl VoiceState {
             data_dir,
             sink,
             inner: Mutex::new(Inner::new()),
+            #[cfg(test)]
+            tasks: Mutex::new(Vec::new()),
         })
     }
 
@@ -429,6 +473,38 @@ impl VoiceState {
             (self.sink)(&snap);
         }
         out
+    }
+
+    /// Roda em segundo plano o que um quadro do SSE nao pode esperar (rede,
+    /// audio): o laco do SSE e de todos.
+    fn spawn_with<F, Fut>(&self, f: F)
+    where
+        F: FnOnce(Arc<VoiceState>) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let Some(me) = self.me.upgrade() else { return };
+        let handle = tokio::spawn(f(me));
+        #[cfg(test)]
+        self.tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(handle);
+        #[cfg(not(test))]
+        drop(handle);
+    }
+
+    /// Espera o trabalho em segundo plano ja disparado (so nos testes).
+    #[cfg(test)]
+    pub async fn settle(&self) {
+        loop {
+            let next = self.tasks.lock().unwrap_or_else(|p| p.into_inner()).pop();
+            match next {
+                Some(h) => {
+                    let _ = h.await;
+                }
+                None => break,
+            }
+        }
     }
 
     pub fn status(&self) -> VoiceStatusDto {
@@ -535,8 +611,7 @@ impl VoiceState {
                     (i.pending_end.take(), i.early_disconnect.take())
                 });
                 if let Some(p) = pending {
-                    self.leave_link().await;
-                    self.update(|i| i.finish(Some(p.reason()), None));
+                    self.teardown(Some(p.reason()), None).await;
                     return Ok(());
                 }
                 if let Some(reason) = early {
@@ -549,12 +624,36 @@ impl VoiceState {
         }
     }
 
-    /// Sai da sala uma vez so: um `Disconnected` que o proprio `leave` anuncia
-    /// nao encontra mais sala para largar.
-    async fn leave_link(&self) {
-        let was = self.update(|i| std::mem::replace(&mut i.linked, false));
-        if was {
-            self.link.leave().await;
+    /// Acaba a ligacao deste lado e, se havia sala, a marca como saindo (a
+    /// vaga fica ocupada ate `finish_leave`). Sai da sala uma vez so: um
+    /// `Disconnected` que o proprio `leave` anuncia nao encontra sala para largar.
+    fn begin_teardown(&self, reason: Option<String>, error: Option<String>) -> bool {
+        self.update(|i| {
+            let was = std::mem::replace(&mut i.linked, false);
+            i.finish(reason, error);
+            if was {
+                i.leaving = true;
+            }
+            was
+        })
+    }
+
+    async fn finish_leave(&self) {
+        self.link.leave().await;
+        self.update(|i| i.leaving = false);
+    }
+
+    async fn teardown(&self, reason: Option<String>, error: Option<String>) {
+        if self.begin_teardown(reason, error) {
+            self.finish_leave().await;
+        }
+    }
+
+    /// Como `teardown`, mas o `leave` (que leva segundos) corre fora de quem
+    /// chama: o quadro do SSE volta logo.
+    fn teardown_in_background(&self, reason: Option<String>, error: Option<String>) {
+        if self.begin_teardown(reason, error) {
+            self.spawn_with(|me| async move { me.finish_leave().await });
         }
     }
 
@@ -566,11 +665,19 @@ impl VoiceState {
             {
                 return false;
             }
+            // Um fim ja pedido: nao anuncia uma entrada que vai ser desfeita.
+            if i.pending_end.is_some() {
+                return false;
+            }
             i.phase = Phase::Active;
-            i.mic_on = true;
             i.error = None;
             let first = !i.joined_cue;
             i.joined_cue = true;
+            // So a primeira entrada liga o microfone (D373): o motor repete
+            // `Connected` a cada reconexao e o mudo sobrevive a ela.
+            if first {
+                i.mic_on = true;
+            }
             first
         });
         if play {
@@ -614,17 +721,17 @@ impl VoiceState {
     /// aparelho: a ligacao segue la, entao nao ha `hangup` na API.
     async fn handle_disconnect(&self, reason: &str) {
         let id = self.update(|i| i.call_id().map(str::to_owned));
-        self.leave_link().await;
         log::info!("voice.engine_disconnect reason={reason}");
         match reason {
             "DUPLICATE_IDENTITY" => {
-                self.update(|i| i.finish(Some(MOVED_ELSEWHERE.to_owned()), None));
+                self.teardown(Some(MOVED_ELSEWHERE.to_owned()), None).await;
             }
             "ROOM_DELETED" | "PARTICIPANT_REMOVED" => {
-                self.update(|i| i.finish(Some(ROOM_CLOSED.to_owned()), None));
+                self.teardown(Some(ROOM_CLOSED.to_owned()), None).await;
             }
             _ => {
-                self.update(|i| i.finish(None, Some("connection_lost".to_owned())));
+                self.teardown(None, Some("connection_lost".to_owned()))
+                    .await;
                 if let Some(id) = id {
                     let _ = self.api.hangup(&id).await;
                 }
@@ -649,7 +756,7 @@ impl VoiceState {
                     .get("origin")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                self.on_answered(&call_id, origin).await;
+                self.on_answered(&call_id, origin);
             }
             "voice_call_cancelled" => {
                 let reason = frame
@@ -665,7 +772,7 @@ impl VoiceState {
                     .get("reason")
                     .and_then(Value::as_str)
                     .unwrap_or("hangup");
-                self.on_ended(&call_id, reason).await;
+                self.on_ended(&call_id, reason);
             }
             _ => {}
         }
@@ -707,14 +814,14 @@ impl VoiceState {
         }
     }
 
-    async fn on_answered(&self, call_id: &str, origin: &str) {
+    fn on_answered(&self, call_id: &str, origin: &str) {
         if call_id.is_empty() {
             return;
         }
         // Quem liga: o outro lado atendeu. Ou a ligacao automatica do netplay,
         // que ja nasce ativa para os dois: nao toca, entra sozinha.
         let claimed = self.update(|i| {
-            if i.busy {
+            if i.busy || i.leaving {
                 return false;
             }
             let caller_side = i.phase == Phase::Outgoing && i.call_id() == Some(call_id);
@@ -735,6 +842,12 @@ impl VoiceState {
             return;
         }
         log::info!("voice.answered origin={origin}");
+        let call_id = call_id.to_owned();
+        self.spawn_with(|me| async move { me.answered_flow(&call_id).await });
+    }
+
+    /// O que vem depois de reclamar a vaga: busca a entrada fresca e conecta.
+    async fn answered_flow(&self, call_id: &str) {
         let fetched = self.api.active().await;
         if let Some(p) = self.update(|i| i.pending_end.take()) {
             self.update(|i| i.finish(Some(p.reason()), None));
@@ -756,7 +869,7 @@ impl VoiceState {
         }
     }
 
-    async fn on_ended(&self, call_id: &str, reason: &str) {
+    fn on_ended(&self, call_id: &str, reason: &str) {
         enum Act {
             Nothing,
             Leave,
@@ -792,8 +905,7 @@ impl VoiceState {
                 log::info!("voice.ended reason={reason}");
             }
             Act::Leave => {
-                self.leave_link().await;
-                self.update(|i| i.finish(Some(reason.to_owned()), None));
+                self.teardown_in_background(Some(reason.to_owned()), None);
                 log::info!("voice.ended reason={reason}");
             }
         }
@@ -841,7 +953,7 @@ impl VoiceState {
             if i.phase == Phase::Disabled {
                 return Err("voice_disabled");
             }
-            if !matches!(i.phase, Phase::Idle | Phase::Ended) || i.busy {
+            if !matches!(i.phase, Phase::Idle | Phase::Ended) || i.busy || i.leaving {
                 return Err("busy");
             }
             i.busy = true;
@@ -880,16 +992,17 @@ impl VoiceState {
     pub async fn accept(&self) -> Result<VoiceStatusDto, String> {
         let claim = self.update(|i| {
             if i.phase != Phase::Incoming || i.busy {
-                return None;
+                return Err("not_ringing");
+            }
+            if i.leaving {
+                return Err("busy");
             }
             i.busy = true;
             i.phase = Phase::Connecting;
             i.error = None;
-            i.call_id().map(str::to_owned)
+            i.call_id().map(str::to_owned).ok_or("not_ringing")
         });
-        let Some(id) = claim else {
-            return Err("not_ringing".to_owned());
-        };
+        let id = claim.map_err(str::to_owned)?;
         self.stop_ring();
         match self.api.accept(&id).await {
             Err(code) => {
@@ -972,8 +1085,7 @@ impl VoiceState {
             Act::Nothing => return Ok(self.status()),
             Act::Deferred(id) | Act::Quiet(id) => id,
             Act::Leave(id) => {
-                self.leave_link().await;
-                self.update(|i| i.finish(Some("hangup".to_owned()), None));
+                self.teardown(Some("hangup".to_owned()), None).await;
                 id
             }
         };
@@ -981,6 +1093,37 @@ impl VoiceState {
         // Se o servidor nao ouvir, a sala vazia o encerra (o varredor).
         let _ = self.api.hangup(&id).await;
         Ok(self.status())
+    }
+
+    /// A conta saiu (desconectou, ou a sessao acabou): desliga o que estiver
+    /// no ar. Com o token ainda valendo, avisa o servidor primeiro; depois sai
+    /// da sala e fecha o microfone.
+    pub async fn on_account_ended(&self) {
+        let (id, phase) = self.update(|i| (i.call_id().map(str::to_owned), i.phase));
+        let Some(id) = id else { return };
+        match phase {
+            Phase::Incoming => {
+                self.stop_ring();
+                let _ = self.api.decline(&id).await;
+                self.update(|i| i.go_idle());
+            }
+            Phase::Outgoing | Phase::Connecting | Phase::Active => {
+                let _ = self.api.hangup(&id).await;
+                let deferred = self.update(|i| {
+                    if i.busy || i.connecting {
+                        i.pending_end = Some(PendingEnd::Local);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !deferred {
+                    self.teardown(Some("hangup".to_owned()), None).await;
+                }
+                log::info!("voice.account_ended");
+            }
+            _ => {}
+        }
     }
 
     /// Liga ou desliga o microfone da ligacao, com o som correspondente.

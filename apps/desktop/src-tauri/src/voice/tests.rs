@@ -15,6 +15,19 @@ use super::dto::{VoiceCallDto, VoiceJoinDto, VoiceStatusDto};
 use super::{pump, VoiceLink, VoiceState};
 use crate::realtime::PartnerSseFrame;
 
+/// O estado larga o trabalho lento do quadro em segundo plano; os testes que
+/// olham o resultado esperam por ele.
+trait Settled {
+    async fn on_frame_settled(&self, frame: &PartnerSseFrame);
+}
+
+impl Settled for VoiceState {
+    async fn on_frame_settled(&self, frame: &PartnerSseFrame) {
+        self.on_frame(frame).await;
+        self.settle().await;
+    }
+}
+
 // --- API falsa ---------------------------------------------------------------
 
 type Active = Result<(Option<VoiceCallDto>, Option<VoiceJoinDto>), String>;
@@ -120,6 +133,9 @@ struct FakeLink {
     /// Quando existe, `join` espera por ele e avisa que comecou.
     join_gate: Mutex<Option<Arc<Notify>>>,
     join_started: Arc<Notify>,
+    /// Quando existe, `leave` espera por ele e avisa que comecou.
+    leave_gate: Mutex<Option<Arc<Notify>>>,
+    leave_started: Arc<Notify>,
     events: UnboundedSender<EngineEvent>,
 }
 
@@ -134,6 +150,8 @@ impl FakeLink {
             join_result: Mutex::new(Ok(())),
             join_gate: Mutex::new(None),
             join_started: Arc::new(Notify::new()),
+            leave_gate: Mutex::new(None),
+            leave_started: Arc::new(Notify::new()),
             events,
         })
     }
@@ -177,7 +195,14 @@ impl VoiceLink for FakeLink {
     }
     fn leave(&self) -> BoxFuture<'_, ()> {
         self.leaves.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {})
+        let gate = self.leave_gate.lock().unwrap().clone();
+        let started = Arc::clone(&self.leave_started);
+        Box::pin(async move {
+            started.notify_one();
+            if let Some(g) = gate {
+                g.notified().await;
+            }
+        })
     }
 }
 
@@ -299,7 +324,7 @@ fn server_has_active(r: &Rig, id: &str) {
 
 /// Leva o estado a `active` pelo caminho de quem atende.
 async fn be_in_a_call(r: &mut Rig) {
-    r.state.on_frame(&ringing("c1")).await;
+    r.state.on_frame_settled(&ringing("c1")).await;
     r.state.accept().await.unwrap();
     r.drain_events().await;
     assert_eq!(r.state.status().phase, "active");
@@ -310,7 +335,7 @@ async fn be_in_a_call(r: &mut Rig) {
 #[tokio::test]
 async fn ringing_frame_makes_the_status_incoming_and_plays_the_ring() {
     let r = rig();
-    r.state.on_frame(&ringing("c1")).await;
+    r.state.on_frame_settled(&ringing("c1")).await;
     let s = r.state.status();
     assert_eq!(s.phase, "incoming");
     let c = s.call.unwrap();
@@ -327,14 +352,14 @@ async fn ringing_frame_makes_the_status_incoming_and_plays_the_ring() {
 #[tokio::test]
 async fn answered_elsewhere_stops_the_ring_here() {
     let r = rig();
-    r.state.on_frame(&ringing("c1")).await;
+    r.state.on_frame_settled(&ringing("c1")).await;
     r.state
-        .on_frame(&cancelled("c1", "answered_elsewhere"))
+        .on_frame_settled(&cancelled("c1", "answered_elsewhere"))
         .await;
     assert_eq!(r.state.status().phase, "idle");
     assert!(r.link.stop_rings.load(Ordering::SeqCst) >= 1);
     // Outro toque, outra ligacao: continua funcionando.
-    r.state.on_frame(&ringing("c2")).await;
+    r.state.on_frame_settled(&ringing("c2")).await;
     assert_eq!(r.state.status().phase, "incoming");
 }
 
@@ -343,9 +368,9 @@ async fn answered_elsewhere_for_the_call_this_app_answered_is_ignored() {
     let mut r = rig();
     be_in_a_call(&mut r).await;
     // O servidor manda o fim do toque tambem ao aparelho que atendeu.
-    r.state.on_frame(&answered("c1", "manual")).await;
+    r.state.on_frame_settled(&answered("c1", "manual")).await;
     r.state
-        .on_frame(&cancelled("c1", "answered_elsewhere"))
+        .on_frame_settled(&cancelled("c1", "answered_elsewhere"))
         .await;
     assert_eq!(r.state.status().phase, "active");
     assert_eq!(r.link.leaves.load(Ordering::SeqCst), 0);
@@ -355,9 +380,9 @@ async fn answered_elsewhere_for_the_call_this_app_answered_is_ignored() {
 #[tokio::test]
 async fn the_interface_hears_each_change_once() {
     let r = rig();
-    r.state.on_frame(&ringing("c1")).await;
-    r.state.on_frame(&ringing("c1")).await;
-    r.state.on_frame(&cancelled("c1", "timeout")).await;
+    r.state.on_frame_settled(&ringing("c1")).await;
+    r.state.on_frame_settled(&ringing("c1")).await;
+    r.state.on_frame_settled(&cancelled("c1", "timeout")).await;
     let phases: Vec<String> = r
         .statuses
         .lock()
@@ -386,8 +411,8 @@ async fn a_repeated_answered_frame_does_not_open_a_second_connection() {
     r.state.start("alva_b").await.unwrap();
     assert_eq!(r.state.status().phase, "outgoing");
     server_has_active(&r, "c1");
-    r.state.on_frame(&answered("c1", "manual")).await;
-    r.state.on_frame(&answered("c1", "manual")).await;
+    r.state.on_frame_settled(&answered("c1", "manual")).await;
+    r.state.on_frame_settled(&answered("c1", "manual")).await;
     r.drain_events().await;
     assert_eq!(r.link.joins.load(Ordering::SeqCst), 1);
     assert_eq!(r.api.calls("active"), 1);
@@ -401,14 +426,11 @@ async fn a_repeated_answered_frame_during_the_connect_is_ignored() {
     server_has_active(&r, "c1");
     let gate = Arc::new(Notify::new());
     *r.link.join_gate.lock().unwrap() = Some(Arc::clone(&gate));
-    let first = {
-        let s = Arc::clone(&r.state);
-        tokio::spawn(async move { s.on_frame(&answered("c1", "manual")).await })
-    };
+    r.state.on_frame(&answered("c1", "manual")).await;
     r.link.join_started.notified().await;
     r.state.on_frame(&answered("c1", "manual")).await;
     gate.notify_one();
-    first.await.unwrap();
+    r.state.settle().await;
     assert_eq!(r.link.joins.load(Ordering::SeqCst), 1);
 }
 
@@ -416,7 +438,9 @@ async fn a_repeated_answered_frame_during_the_connect_is_ignored() {
 async fn auto_netplay_answered_fetches_active_joins_and_plays_voice_joined() {
     let mut r = rig();
     server_has_active(&r, "auto1");
-    r.state.on_frame(&answered("auto1", "netplay_auto")).await;
+    r.state
+        .on_frame_settled(&answered("auto1", "netplay_auto"))
+        .await;
     r.drain_events().await;
     assert_eq!(r.api.calls("active"), 1);
     assert_eq!(r.link.joins.load(Ordering::SeqCst), 1);
@@ -429,7 +453,7 @@ async fn auto_netplay_answered_fetches_active_joins_and_plays_voice_joined() {
 #[tokio::test]
 async fn a_manual_answer_this_app_knows_nothing_about_is_ignored() {
     let r = rig();
-    r.state.on_frame(&answered("other", "manual")).await;
+    r.state.on_frame_settled(&answered("other", "manual")).await;
     assert_eq!(r.api.calls("active"), 0);
     assert_eq!(r.state.status().phase, "idle");
 }
@@ -438,7 +462,7 @@ async fn a_manual_answer_this_app_knows_nothing_about_is_ignored() {
 async fn ended_frame_leaves_and_keeps_the_reason() {
     let mut r = rig();
     be_in_a_call(&mut r).await;
-    r.state.on_frame(&ended("c1", "muted")).await;
+    r.state.on_frame_settled(&ended("c1", "muted")).await;
     let s = r.state.status();
     assert_eq!(s.phase, "ended");
     assert_eq!(s.ended_reason.as_deref(), Some("muted"));
@@ -452,7 +476,7 @@ async fn the_other_party_reason_is_kept_as_the_frame_says() {
     let mut r = rig();
     be_in_a_call(&mut r).await;
     // Quem nao e o assunto de uma moderacao recebe `hangup`: o app so repassa.
-    r.state.on_frame(&ended("c1", "hangup")).await;
+    r.state.on_frame_settled(&ended("c1", "hangup")).await;
     assert_eq!(r.state.status().ended_reason.as_deref(), Some("hangup"));
 }
 
@@ -465,11 +489,13 @@ async fn a_second_call_while_in_one_is_refused_locally() {
     assert_eq!(r.api.calls("start"), before, "a API nao foi chamada");
     // Ligacao automatica de outra sala tambem nao abre uma segunda conexao.
     server_has_active(&r, "auto9");
-    r.state.on_frame(&answered("auto9", "netplay_auto")).await;
+    r.state
+        .on_frame_settled(&answered("auto9", "netplay_auto"))
+        .await;
     assert_eq!(r.link.joins.load(Ordering::SeqCst), 1);
     assert_eq!(r.api.calls("active"), 0);
     // Um toque em cima de uma ligacao nao mexe no estado.
-    r.state.on_frame(&ringing("c7")).await;
+    r.state.on_frame_settled(&ringing("c7")).await;
     assert_eq!(r.state.status().phase, "active");
     assert_eq!(r.state.status().call.unwrap().id, "c1");
 }
@@ -502,7 +528,7 @@ async fn start_without_the_voice_scope_reports_needs_scope() {
 async fn accepting_without_the_voice_scope_keeps_the_ring_and_asks_for_it() {
     let r = rig();
     *r.api.accept.lock().unwrap() = Err("needs_consent".into());
-    r.state.on_frame(&ringing("c1")).await;
+    r.state.on_frame_settled(&ringing("c1")).await;
     assert_eq!(r.state.accept().await.unwrap_err(), "needs_consent");
     let s = r.state.status();
     assert!(s.needs_scope);
@@ -514,7 +540,7 @@ async fn accepting_without_the_voice_scope_keeps_the_ring_and_asks_for_it() {
 async fn accepting_a_call_that_ended_meanwhile_reports_it_without_a_connection() {
     let r = rig();
     *r.api.accept.lock().unwrap() = Err("not_ringing".into());
-    r.state.on_frame(&ringing("c1")).await;
+    r.state.on_frame_settled(&ringing("c1")).await;
     assert_eq!(r.state.accept().await.unwrap_err(), "not_ringing");
     let s = r.state.status();
     assert_eq!(s.phase, "ended");
@@ -525,7 +551,7 @@ async fn accepting_a_call_that_ended_meanwhile_reports_it_without_a_connection()
 #[tokio::test]
 async fn declining_stops_the_ring_and_tells_the_server() {
     let r = rig();
-    r.state.on_frame(&ringing("c1")).await;
+    r.state.on_frame_settled(&ringing("c1")).await;
     r.state.decline().await.unwrap();
     assert_eq!(r.state.status().phase, "idle");
     assert_eq!(r.api.calls("decline"), 1);
@@ -584,7 +610,7 @@ async fn a_room_closed_by_the_server_waits_for_the_ended_frame_to_say_why() {
     assert_eq!(s.ended_reason.as_deref(), Some("room_closed"));
     assert_eq!(r.link.leaves.load(Ordering::SeqCst), 1);
     assert_eq!(r.api.calls("hangup"), 0);
-    r.state.on_frame(&ended("c1", "empty")).await;
+    r.state.on_frame_settled(&ended("c1", "empty")).await;
     assert_eq!(r.state.status().ended_reason.as_deref(), Some("empty"));
     assert_eq!(
         r.link.leaves.load(Ordering::SeqCst),
@@ -614,16 +640,19 @@ async fn a_repeated_connected_plays_voice_joined_once() {
     let mut r = rig();
     be_in_a_call(&mut r).await;
     r.state.on_engine_event(EngineEvent::Reconnecting).await;
+    // O mudo sobrevive a reconexao: `Connected` repetido nao liga o microfone.
+    r.state.set_mic(false).unwrap();
     r.state.on_engine_event(EngineEvent::Connected).await;
     r.state.on_engine_event(EngineEvent::Connected).await;
     assert_eq!(r.link.cue_count(Cue::VoiceJoined), 1);
     assert_eq!(r.state.status().phase, "active");
+    assert!(!r.state.status().mic_on);
 }
 
 #[tokio::test]
 async fn a_hangup_during_connecting_lets_the_connect_finish_then_leaves() {
     let mut r = rig();
-    r.state.on_frame(&ringing("c1")).await;
+    r.state.on_frame_settled(&ringing("c1")).await;
     let gate = Arc::new(Notify::new());
     *r.link.join_gate.lock().unwrap() = Some(Arc::clone(&gate));
     let accept = {
@@ -632,7 +661,7 @@ async fn a_hangup_during_connecting_lets_the_connect_finish_then_leaves() {
     };
     r.link.join_started.notified().await;
     // O fim chega com a conexao ainda no meio.
-    r.state.on_frame(&ended("c1", "hangup")).await;
+    r.state.on_frame_settled(&ended("c1", "hangup")).await;
     assert_eq!(
         r.link.leaves.load(Ordering::SeqCst),
         0,
@@ -652,7 +681,7 @@ async fn a_hangup_during_connecting_lets_the_connect_finish_then_leaves() {
 #[tokio::test]
 async fn our_hangup_during_connecting_lets_the_connect_finish_then_leaves() {
     let r = rig();
-    r.state.on_frame(&ringing("c1")).await;
+    r.state.on_frame_settled(&ringing("c1")).await;
     let gate = Arc::new(Notify::new());
     *r.link.join_gate.lock().unwrap() = Some(Arc::clone(&gate));
     let accept = {
@@ -673,7 +702,7 @@ async fn our_hangup_during_connecting_lets_the_connect_finish_then_leaves() {
 async fn a_failed_connect_ends_the_call_and_hangs_up() {
     let r = rig();
     *r.link.join_result.lock().unwrap() = Err("connect_failed".into());
-    r.state.on_frame(&ringing("c1")).await;
+    r.state.on_frame_settled(&ringing("c1")).await;
     let _ = r.state.accept().await;
     let s = r.state.status();
     assert_eq!(s.phase, "ended");
@@ -734,7 +763,7 @@ async fn the_ring_repeats_and_gives_up() {
     let r = rig();
     r.state
         .set_ring_timing(Duration::from_millis(10), Duration::from_millis(55));
-    r.state.on_frame(&ringing("c1")).await;
+    r.state.on_frame_settled(&ringing("c1")).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let rings = r.link.cue_count(Cue::Ringing);
     assert!(rings >= 3, "o toque repete em laco, tocou {rings}");
@@ -750,7 +779,7 @@ async fn an_answered_ring_stops_looping() {
     let mut r = rig();
     r.state
         .set_ring_timing(Duration::from_millis(10), Duration::from_secs(5));
-    r.state.on_frame(&ringing("c1")).await;
+    r.state.on_frame_settled(&ringing("c1")).await;
     r.state.accept().await.unwrap();
     r.drain_events().await;
     let after = r.link.cue_count(Cue::Ringing);
@@ -777,7 +806,7 @@ async fn a_report_names_the_last_call() {
         "not_found"
     );
     be_in_a_call(&mut r).await;
-    r.state.on_frame(&ended("c1", "hangup")).await;
+    r.state.on_frame_settled(&ended("c1", "hangup")).await;
     r.state.report("harassment", "x").await.unwrap();
     assert_eq!(r.api.calls("report"), 1);
     assert!(r.api.log.lock().unwrap().contains(&"report:c1".to_owned()));
@@ -799,4 +828,185 @@ fn devices_are_saved_in_voice_json_and_read_back() {
         super::read_devices(&dir.path().join("nada")),
         Devices::default()
     );
+}
+
+// --- Rodada de correcao 1 -----------------------------------------------------
+
+#[tokio::test]
+async fn on_frame_returns_promptly_while_the_connect_is_slow() {
+    let r = rig();
+    r.state.start("alva_b").await.unwrap();
+    server_has_active(&r, "c1");
+    let gate = Arc::new(Notify::new());
+    *r.link.join_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        r.state.on_frame(&answered("c1", "manual")),
+    )
+    .await
+    .expect("o quadro do SSE nao pode esperar o connect");
+    r.link.join_started.notified().await;
+    assert_eq!(r.state.status().phase, "connecting");
+    gate.notify_one();
+    r.state.settle().await;
+    assert_eq!(r.link.joins.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn on_frame_returns_promptly_while_the_leave_is_slow() {
+    let mut r = rig();
+    be_in_a_call(&mut r).await;
+    let gate = Arc::new(Notify::new());
+    *r.link.leave_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        r.state.on_frame(&ended("c1", "hangup")),
+    )
+    .await
+    .expect("o quadro do SSE nao pode esperar o leave");
+    r.link.leave_started.notified().await;
+    let s = r.state.status();
+    assert_eq!(s.phase, "ended");
+    assert_eq!(s.ended_reason.as_deref(), Some("hangup"));
+    gate.notify_one();
+    r.state.settle().await;
+    assert_eq!(r.link.leaves.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_start_or_accept_during_a_slow_leave_is_refused_then_allowed() {
+    let mut r = rig();
+    be_in_a_call(&mut r).await;
+    let gate = Arc::new(Notify::new());
+    *r.link.leave_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    r.state.on_frame(&ended("c1", "hangup")).await;
+    r.link.leave_started.notified().await;
+    // Outro toque chega enquanto o leave anterior roda.
+    r.state.on_frame(&ringing("c2")).await;
+    assert_eq!(r.state.status().phase, "incoming");
+    assert_eq!(r.state.accept().await.unwrap_err(), "busy");
+    r.state.decline().await.unwrap();
+    assert_eq!(r.state.start("alva_b").await.unwrap_err(), "busy");
+    // Entrar sozinho tambem espera.
+    server_has_active(&r, "auto1");
+    r.state.on_frame(&answered("auto1", "netplay_auto")).await;
+    assert_eq!(r.link.joins.load(Ordering::SeqCst), 1);
+    gate.notify_one();
+    r.state.settle().await;
+    r.state.start("alva_b").await.unwrap();
+    assert_eq!(r.state.status().phase, "outgoing");
+}
+
+#[tokio::test]
+async fn an_accept_after_a_slow_leave_is_allowed() {
+    let mut r = rig();
+    be_in_a_call(&mut r).await;
+    let gate = Arc::new(Notify::new());
+    *r.link.leave_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    r.state.on_frame(&ended("c1", "hangup")).await;
+    r.link.leave_started.notified().await;
+    r.state.on_frame(&ringing("c2")).await;
+    assert_eq!(r.state.accept().await.unwrap_err(), "busy");
+    assert_eq!(r.state.status().phase, "incoming");
+    gate.notify_one();
+    r.state.settle().await;
+    r.state.accept().await.unwrap();
+    r.drain_events().await;
+    assert_eq!(r.state.status().phase, "active");
+}
+
+#[tokio::test]
+async fn voice_joined_never_opens_a_ringer() {
+    let (tx, _rx) = unbounded_channel();
+    let link = super::RealLink::new(Arc::new(Mutex::new(Devices::default())), tx);
+    link.cue(Cue::VoiceJoined);
+    link.cue(Cue::MicOn);
+    let slot = link.ring.lock().unwrap();
+    assert!(slot.ringer.is_none());
+    assert!(!slot.opening, "so o toque abre a saida");
+}
+
+#[tokio::test]
+async fn no_voice_joined_when_an_end_is_pending() {
+    let mut r = rig();
+    r.state.on_frame(&ringing("c1")).await;
+    let gate = Arc::new(Notify::new());
+    *r.link.join_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let accept = {
+        let s = Arc::clone(&r.state);
+        tokio::spawn(async move { s.accept().await })
+    };
+    r.link.join_started.notified().await;
+    r.state.on_frame(&ended("c1", "hangup")).await;
+    // O motor ja avisou `Connected` com o fim pedido.
+    r.state.on_engine_event(EngineEvent::Connected).await;
+    gate.notify_one();
+    accept.await.unwrap().unwrap();
+    r.drain_events().await;
+    r.state.settle().await;
+    assert_eq!(r.link.cue_count(Cue::VoiceJoined), 0);
+    assert_eq!(r.link.leaves.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_logout_during_an_active_call_hangs_up_and_leaves() {
+    let mut r = rig();
+    be_in_a_call(&mut r).await;
+    r.state.on_account_ended().await;
+    assert_eq!(r.api.calls("hangup"), 1);
+    assert_eq!(r.link.leaves.load(Ordering::SeqCst), 1);
+    let s = r.state.status();
+    assert_eq!(s.phase, "ended");
+    assert!(!s.mic_on);
+}
+
+#[tokio::test]
+async fn an_ended_session_leaves_the_room_and_stops_a_ring() {
+    let mut r = rig();
+    be_in_a_call(&mut r).await;
+    r.state.on_account_ended().await;
+    assert_eq!(r.link.leaves.load(Ordering::SeqCst), 1);
+    // Sem ligacao, nao ha nada a fazer.
+    r.state.on_account_ended().await;
+    assert_eq!(r.link.leaves.load(Ordering::SeqCst), 1);
+    // Um toque e recusado.
+    r.state.on_frame(&ringing("c9")).await;
+    r.state.on_account_ended().await;
+    assert_eq!(r.state.status().phase, "idle");
+    assert_eq!(r.api.calls("decline"), 1);
+}
+
+#[tokio::test]
+async fn a_logout_during_the_connect_leaves_after_it_finishes() {
+    let mut r = rig();
+    r.state.on_frame(&ringing("c1")).await;
+    let gate = Arc::new(Notify::new());
+    *r.link.join_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let accept = {
+        let s = Arc::clone(&r.state);
+        tokio::spawn(async move { s.accept().await })
+    };
+    r.link.join_started.notified().await;
+    r.state.on_account_ended().await;
+    assert_eq!(r.link.leaves.load(Ordering::SeqCst), 0);
+    gate.notify_one();
+    accept.await.unwrap().unwrap();
+    r.drain_events().await;
+    assert_eq!(r.link.leaves.load(Ordering::SeqCst), 1);
+    assert_eq!(r.state.status().phase, "ended");
+}
+
+#[tokio::test]
+async fn a_netplay_auto_answered_frame_twice_joins_once() {
+    let mut r = rig();
+    server_has_active(&r, "auto1");
+    r.state
+        .on_frame_settled(&answered("auto1", "netplay_auto"))
+        .await;
+    r.state
+        .on_frame_settled(&answered("auto1", "netplay_auto"))
+        .await;
+    r.drain_events().await;
+    assert_eq!(r.link.joins.load(Ordering::SeqCst), 1);
+    assert_eq!(r.state.status().phase, "active");
 }

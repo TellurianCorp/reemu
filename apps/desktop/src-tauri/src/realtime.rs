@@ -949,6 +949,10 @@ async fn run_sse_worker(app: AppHandle, rt: Arc<RealtimeState>) {
                 emit_state(&app);
             }
             Err(ClientError::AuthEnded) => {
+                if let Some(vs) = app.try_state::<Arc<crate::voice::VoiceState>>() {
+                    let vs = Arc::clone(&vs);
+                    tauri::async_runtime::spawn(async move { vs.on_account_ended().await });
+                }
                 rt.reset_disconnected(true);
                 emit_state(&app);
                 rt.wake.notified().await;
