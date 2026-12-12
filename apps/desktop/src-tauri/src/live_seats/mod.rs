@@ -412,21 +412,26 @@ impl LiveSeatsState {
         };
 
         let relay = turn.to_relay_config();
-        let (mut seat_host, answer_sdp) =
-            match SeatHost::accept(offer_sdp, &relay, SeatOptions::default()).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    log::warn!(target: "live", "assento {seat_id}: canal de controle recusou oferta ({err})");
-                    let mut map = self.host_seats.lock().await;
-                    if let Some(mut s) = map.remove(seat_id) {
-                        s.abort_all();
-                    }
-                    drop(map);
-                    let _ = self.api.host_close(seat_id, "peer_closed", 0).await;
-                    let _ = self.refresh_host_view(app).await;
-                    return;
+        let (mut seat_host, answer_sdp) = match SeatHost::accept(
+            offer_sdp,
+            &relay,
+            SeatOptions::default(),
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                log::warn!(target: "live", "assento {seat_id}: canal de controle recusou oferta ({err})");
+                let mut map = self.host_seats.lock().await;
+                if let Some(mut s) = map.remove(seat_id) {
+                    s.abort_all();
                 }
-            };
+                drop(map);
+                let _ = self.api.host_close(seat_id, "peer_closed", 0).await;
+                let _ = self.refresh_host_view(app).await;
+                return;
+            }
+        };
 
         if let Err(code) = self.api.signal(seat_id, "answer", &answer_sdp).await {
             log::warn!(target: "live", "assento {seat_id}: envio da resposta SDP falhou ({code})");
