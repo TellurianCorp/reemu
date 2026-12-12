@@ -168,6 +168,49 @@ pub fn song(n: i64) -> f32 {
     0.8 * (bass + pad + lead + kick + snare + hat)
 }
 
+/// Musica de chip no estilo do APU do NES, deterministica e funcao pura da
+/// amostra `n` a 48 kHz: melodia em pulso de 25% de ciclo, arpejo em onda
+/// quadrada (50%) e baixo em triangulo de 32 degraus, ondas cruas (com todos os
+/// harmonicos, sem filtro), notas em colcheias a 150 bpm com um respiro no fim
+/// de cada uma. Sem canal de ruido: o caso dificil e o tonal. Pico perto de
+/// 0,8. `n < 0` e silencio.
+pub fn chiptune(n: i64) -> f32 {
+    if n < 0 {
+        return 0.0;
+    }
+    let sr = f64::from(RATE);
+    // 150 bpm: colcheia de 200 ms; acorde troca a cada compasso (8 colcheias).
+    let step_len = (sr * 0.2) as i64;
+    let step = n / step_len;
+    let in_step = (n % step_len) as f64 / step_len as f64;
+    let t = n as f64 / sr;
+    let semis = |s: i32| 440.0 * 2f64.powf(f64::from(s) / 12.0);
+    // Tonica de cada compasso em semitons a partir do La 440 (La, Fa, Do, Sol).
+    const ROOTS: [i32; 4] = [0, -4, 3, -2];
+    const LEAD: [i32; 16] = [
+        12, 15, 19, 17, 15, 12, 10, 12, 19, 22, 24, 22, 19, 17, 15, 17,
+    ];
+    const ARP: [i32; 4] = [0, 4, 7, 12];
+    let root = ROOTS[((step / 8) % 4) as usize];
+    let phase = |f: f64| (t * f).fract();
+    let pulse = |f: f64, duty: f64| if phase(f) < duty { 1.0 } else { -1.0 };
+    let gate = if in_step < 0.85 { 1.0 } else { 0.0 };
+    let lead = pulse(semis(root + LEAD[(step % 16) as usize]), 0.25) * 0.30 * gate;
+    // Arpejo em semicolcheias (100 ms), uma oitava abaixo da melodia.
+    let arp_note = ARP[((n / (step_len / 2)) % 4) as usize];
+    let arp = pulse(semis(root + arp_note), 0.5) * 0.18;
+    // Triangulo do NES: 32 degraus de 4 bits, sem envelope de volume.
+    let tri_phase = phase(semis(root - 24));
+    let level = (tri_phase * 32.0).floor();
+    let tri_step = if level < 16.0 {
+        15.0 - level
+    } else {
+        level - 16.0
+    };
+    let tri = (tri_step / 7.5 - 1.0) * 0.32;
+    (0.8 * (lead + arp + tri)) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +223,16 @@ mod tests {
         assert!(peak > 0.3 && peak < 1.0, "pico {peak}");
         assert_eq!(song(12_345).to_bits(), song(12_345).to_bits());
         assert_eq!(song(-1), 0.0);
+    }
+
+    #[test]
+    fn chiptune_is_deterministic_and_within_full_scale() {
+        let peak = (0..RATE as i64 * 4)
+            .map(|n| chiptune(n).abs())
+            .fold(0.0f32, f32::max);
+        assert!(peak > 0.3 && peak <= 0.8 + 1e-6, "pico {peak}");
+        assert_eq!(chiptune(54_321).to_bits(), chiptune(54_321).to_bits());
+        assert_eq!(chiptune(-1), 0.0);
     }
 
     #[test]

@@ -56,16 +56,16 @@ impl Default for Apm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_io::song;
     use crate::RATE;
 
     fn rms(s: &[i16]) -> f64 {
         (s.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / s.len().max(1) as f64).sqrt()
     }
 
-    /// `secs` segundos com o microfone ouvindo a musica 40 ms depois e 6 dB
-    /// abaixo; devolve o rms dos ultimos 3 s do microfone e do que sai limpo.
-    fn run(with_reference: bool, secs: usize) -> (f64, f64) {
+    /// `secs` segundos de `music` com o microfone ouvindo a musica 40 ms
+    /// depois e 6 dB abaixo, eco linear e sem ruido (o teto de laboratorio);
+    /// devolve o rms dos ultimos 3 s do microfone e do que sai limpo.
+    fn run(music: fn(i64) -> f32, with_reference: bool, secs: usize) -> (f64, f64) {
         let mut apm = Apm::new();
         let delay = 40 * i64::from(RATE / 1000);
         let frames = secs * 100;
@@ -77,9 +77,9 @@ mod tests {
             for i in 0..FRAME {
                 let n = (k * FRAME + i) as i64;
                 if with_reference {
-                    reference[i] = (song(n) * 32767.0) as i16;
+                    reference[i] = (music(n) * 32767.0) as i16;
                 }
-                mic[i] = (song(n - delay) * 0.5 * 32767.0) as i16;
+                mic[i] = (music(n - delay) * 0.5 * 32767.0) as i16;
             }
             if k >= tail {
                 mic_in.extend_from_slice(&mic);
@@ -92,16 +92,35 @@ mod tests {
         (rms(&mic_in), rms(&out))
     }
 
-    #[test]
-    fn the_echo_of_the_reference_is_removed_from_the_microphone() {
-        let (mic, without) = run(false, 6);
-        let (_, with) = run(true, 6);
+    /// (contra o controle sem referencia, contra o microfone), em dB.
+    fn attenuation(name: &str, music: fn(i64) -> f32) -> (f64, f64) {
+        let (mic, without) = run(music, false, 6);
+        let (_, with) = run(music, true, 6);
         let vs_control = 20.0 * (without / with.max(1e-9)).log10();
         let vs_mic = 20.0 * (mic / with.max(1e-9)).log10();
         eprintln!(
-            "apm: microfone {mic:.0}, sem referencia {without:.0}, com referencia {with:.1}: \
+            "apm {name}: microfone {mic:.0}, sem referencia {without:.0}, com referencia {with:.1}: \
              {vs_control:.1} dB contra o controle, {vs_mic:.1} dB contra o microfone"
         );
+        (vs_control, vs_mic)
+    }
+
+    #[test]
+    fn the_echo_of_the_reference_is_removed_from_the_microphone() {
+        let (vs_control, _) = attenuation("song", crate::test_io::song);
+        assert!(vs_control >= 15.0, "atenuou so {vs_control:.1} dB");
+    }
+
+    /// Musica de chip (pulso, quadrada e triangulo, sem ruido): o caso tonal
+    /// que mais se parece com o som de um core de 8 bits. Mede 7,4 dB contra o
+    /// controle nos segundos 3 a 6; o AEC3 converge devagar nela (21,1 dB nos
+    /// segundos 9 a 12, 28,3 dB nos 27 a 30). O limite de 15 dB fica como esta
+    /// e o teste fica ignorado ate a decisao do produto (R-T3b); rodar com
+    /// `cargo test -p voice-chat -- --ignored chiptune`.
+    #[test]
+    #[ignore = "mede 7,4 dB em 6 s, abaixo dos 15 dB; decisao do produto pendente (R-T3b)"]
+    fn the_echo_of_chiptune_music_is_removed_from_the_microphone() {
+        let (vs_control, _) = attenuation("chiptune", crate::test_io::chiptune);
         assert!(vs_control >= 15.0, "atenuou so {vs_control:.1} dB");
     }
 
