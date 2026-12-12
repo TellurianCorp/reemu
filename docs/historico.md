@@ -568,6 +568,23 @@ Infra:
 
 ## Notas de progresso
 
+- **2026-12-11: Integração nativa com o Epilogue Operator SDK (GB Operator e SN Operator)**.
+  Nova crate Rust pura `crates/epilogue-operator` implementando o Wire Protocol v1 oficial
+  (<https://www.epilogue.co/developers/wire-protocol>, conferido contra `epilogue-co/operator-sdk-c`
+  v0.3.0) sobre USB serial CDC ACM (`serialport` sem `libudev`), com 17 testes via `MockTransport`.
+  Adicionadas as interfaces `RETRO_MEMORY_RTC`, `RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE` (23),
+  `RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE` (25 | EXPERIMENTAL) e
+  `RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE` (26 | EXPERIMENTAL, `RAW_FRAMEBUFFER` XRGB8888)
+  conferidas contra `libretro-common/include/libretro.h`, ligadas via `core-ipc`,
+  `core-host-desktop` e `emu-session::load_cartridge`. No desktop (`src-tauri/src/operator/`),
+  12 comandos Tauri cobrem identificação, leitura verificada de ROM/save com backup automático,
+  gravação segura de save em 9 passos com confirmação explícita, backup/importação para a
+  biblioteca, leitura/sincronização de RTC, controle de LED e ponte de periféricos em tempo real
+  com keepalive de sessão. Na interface (`packages/app-desktop`), entraram `HomeOperatorCard`,
+  o hub `/operator` (`useConsoleHubStyles`), a aba `Cartucho` no `PauseMenu`,
+  `Configurações › Epilogue Operator` e traduções pt-BR/en/es. Documentação e pendências de
+  validação em hardware físico em `docs/ai-context/35-epilogue-operator.md`.
+
 - **2026-12-11: Predefinicoes reais para Dolphin e ParaLLEl PS2, dica de reinicio, ajustes de transmissao (`live/end` + `Date`) e correcao de jogos PAL 50 Hz no Dolphin**.
   `packages/app-desktop/src/lib/corePresets.ts` e `GamePresets.tsx` acrescentam
   predefinicoes completas para `dolphin_libretro` e `pcsx2_libretro` (chaves e valores

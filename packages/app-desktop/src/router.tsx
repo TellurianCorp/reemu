@@ -55,6 +55,7 @@ export const router = createHashRouter([
               { path: 'radar', lazy: page(() => import('./screens/CreatorRadar'), (m) => m.CreatorRadar) },
               { path: 'mensagens', lazy: page(() => import('./screens/Messages'), (m) => m.Messages) },
               { path: 'perfil', lazy: page(() => import('./screens/ProfilePage'), (m) => m.ProfilePage) },
+              { path: 'operator', lazy: page(() => import('./screens/OperatorHub'), (m) => m.OperatorHub) },
               { path: 'live-seat/:liveId', lazy: page(() => import('./screens/LiveSeatGuestScreen'), (m) => m.LiveSeatGuestScreen) },
               {
                 path: 'settings',
@@ -83,6 +84,7 @@ export const router = createHashRouter([
                   { path: 'controllers', lazy: page(() => import('./screens/settings/SettingsControllers'), (m) => m.SettingsControllers) },
                   { path: 'tv', lazy: page(() => import('./screens/settings/SettingsRemotePlay'), (m) => m.SettingsRemotePlay) },
                   { path: 'jogo-online', lazy: page(() => import('./screens/settings/SettingsNetplay'), (m) => m.SettingsNetplay) },
+                  { path: 'operator', lazy: page(() => import('./screens/settings/SettingsOperator'), (m) => m.SettingsOperator) },
                   { path: 'cores', lazy: page(() => import('./screens/settings/SettingsCores'), (m) => m.SettingsCores) },
                   { path: 'cores/:coreId', lazy: page(() => import('./screens/settings/SettingsCoreDetail'), (m) => m.SettingsCoreDetail) },
                   { path: 'bios', lazy: page(() => import('./screens/settings/SettingsBios'), (m) => m.SettingsBios) },

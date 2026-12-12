@@ -9,6 +9,7 @@ import { LoadingState } from "../components/EmptyState";
 import { GameCard } from "../components/GameCard";
 import { HeroCarousel } from "../components/HeroCarousel";
 import { HomeHighlights } from "../components/HomeHighlights";
+import { HomeOperatorCard } from "../components/HomeOperatorCard";
 import { SectionHeader } from "../components/SectionHeader";
 import { libraryPlatform, platformLabel } from "../lib/platform";
 import {
@@ -259,6 +260,7 @@ export function Home() {
   if (!roms.isError && all.length === 0) {
     return (
       <>
+        <HomeOperatorCard />
         <NoGamesState onAdd={() => setAddOpen(true)} />
         <HomeHighlights />
         <AddRomsDialog open={addOpen} onOpenChange={setAddOpen} onScan={startScan} />
@@ -306,6 +308,8 @@ export function Home() {
           {t("home.addRoms")}
         </Button>
       </div>
+
+      <HomeOperatorCard />
 
       <Row
         title={t("home.recent")}

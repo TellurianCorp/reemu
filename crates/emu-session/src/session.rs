@@ -90,12 +90,38 @@ pub enum SessionError {
     Netplay(String),
 }
 
+/// Evento de periférico físico emitido pelo core em execução (Epilogue GB Operator).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeripheralEvent {
+    Rumble { strong: u16, weak: u16 },
+    SensorEnabled {
+        accel: bool,
+        gyro: bool,
+        illuminance: bool,
+    },
+    CameraActive(bool),
+}
+
+/// Ouvinte de eventos de periféricos físicos disparados pelo core.
+pub type PeripheralSink = Arc<dyn Fn(PeripheralEvent) + Send + Sync>;
+
+/// Opções extras ao abrir um jogo carregado diretamente de um cartucho físico
+/// (Epilogue GB Operator / SN Operator).
+#[derive(Debug, Clone, Default)]
+pub struct CartridgeLoadOptions {
+    pub initial_save_ram: Option<Vec<u8>>,
+    pub initial_rtc_data: Option<Vec<u8>>,
+    pub enable_operator_peripherals: bool,
+    pub srm_override_path: Option<PathBuf>,
+}
+
 enum Command {
     Load(
         CoreId,
         String,
         HashMap<String, String>,
         bool,
+        Option<CartridgeLoadOptions>,
         Sender<Result<SystemAvInfo, CoreLoadError>>,
     ),
     Unload(Sender<()>),
@@ -104,6 +130,13 @@ enum Command {
     RestoreState(Vec<u8>, Sender<bool>),
     GetSaveRam(Sender<Option<Vec<u8>>>),
     SetSaveRam(Vec<u8>, Sender<bool>),
+    GetRtcData(Sender<Option<Vec<u8>>>),
+    SetSensorValues([f32; 7]),
+    CameraFrame {
+        width: u32,
+        height: u32,
+        pixels: Vec<u32>,
+    },
     KeyboardEvent {
         down: bool,
         keycode: u32,
@@ -256,6 +289,8 @@ struct Shared {
     extracted_content_path: Mutex<Option<PathBuf>>,
     /// Ouvinte de pedidos HTTP e eventos do RetroAchievements vindos do core.
     ra_sink: Mutex<Option<RaHostSink>>,
+    /// Ouvinte de eventos de periféricos físicos (rumble, sensores, câmera — Epilogue Operator).
+    peripheral_sink: Mutex<Option<PeripheralSink>>,
     /// Época monotônica da partida atual para descartar respostas HTTP atrasadas
     /// de uma partida já fechada.
     ra_gen: AtomicU64,
@@ -433,6 +468,7 @@ impl EmuSession {
             keyboard_callback_active: AtomicBool::new(false),
             extracted_content_path: Mutex::new(None),
             ra_sink: Mutex::new(None),
+            peripheral_sink: Mutex::new(None),
             ra_gen: AtomicU64::new(0),
             ra_last_idle: Mutex::new(None),
             rewinding: AtomicBool::new(false),
@@ -727,6 +763,29 @@ impl EmuSession {
                 rom_path.to_string(),
                 initial_option_values,
                 false,
+                None,
+                reply,
+            )
+        })?
+        .map_err(SessionError::from)
+    }
+
+    /// Carrega um jogo originado de cartucho físico (Epilogue Operator), injetando
+    /// a SRAM verificada, registradores RTC e ponte de periféricos no core.
+    pub fn load_cartridge(
+        &self,
+        core_id: &str,
+        rom_path: &str,
+        initial_option_values: HashMap<String, String>,
+        cart_opts: CartridgeLoadOptions,
+    ) -> Result<SystemAvInfo, SessionError> {
+        self.call(|reply| {
+            Command::Load(
+                CoreId(core_id.to_string()),
+                rom_path.to_string(),
+                initial_option_values,
+                false,
+                Some(cart_opts),
                 reply,
             )
         })?
@@ -768,6 +827,34 @@ impl EmuSession {
     /// Substitui a save RAM (bateria) do core em execução e atualiza o `.srm`.
     pub fn set_save_ram(&self, data: Vec<u8>) -> Result<bool, SessionError> {
         self.call(|reply| Command::SetSaveRam(data, reply))
+    }
+
+    /// Lê a região `RETRO_MEMORY_RTC` do core em execução, se existir.
+    pub fn get_rtc_data(&self) -> Result<Option<Vec<u8>>, SessionError> {
+        self.call(Command::GetRtcData)
+    }
+
+    /// Atualiza os sensores físicos lidos pelo core (`[acc_x..z, gyro_x..z, lux]`).
+    pub fn set_sensor_values(&self, values: [f32; 7]) {
+        let _ = self.tx.send(Command::SetSensorValues(values));
+    }
+
+    /// Envia um quadro XRGB8888 capturado da Pocket Camera ao core.
+    pub fn push_camera_frame(&self, width: u32, height: u32, pixels: Vec<u32>) {
+        let _ = self.tx.send(Command::CameraFrame {
+            width,
+            height,
+            pixels,
+        });
+    }
+
+    /// Registra o receptor de eventos de periféricos físicos (rumble, sensores, câmera).
+    pub fn set_peripheral_sink(&self, sink: Option<PeripheralSink>) {
+        *self
+            .shared
+            .peripheral_sink
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = sink;
     }
 
     /// Recria o `AudioSink` na thread supervisora (mudança de device/sample
@@ -1988,6 +2075,44 @@ fn handle_event(
                 .keyboard_callback_active
                 .store(active, Ordering::Release);
         }
+        ToParent::RumbleState { strong, weak } => {
+            if let Some(sink) = shared
+                .peripheral_sink
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                sink(PeripheralEvent::Rumble { strong, weak });
+            }
+        }
+        ToParent::SensorStateChanged {
+            accel,
+            gyro,
+            illuminance,
+        } => {
+            if let Some(sink) = shared
+                .peripheral_sink
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                sink(PeripheralEvent::SensorEnabled {
+                    accel,
+                    gyro,
+                    illuminance,
+                });
+            }
+        }
+        ToParent::CameraStateChanged(active) => {
+            if let Some(sink) = shared
+                .peripheral_sink
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                sink(PeripheralEvent::CameraActive(active));
+            }
+        }
         ToParent::CoreOptionSet { key, value } => {
             if shared.netplay_active.load(Ordering::Acquire) {
                 // Na partida o core roda com as opções do host (o convidado as
@@ -2528,6 +2653,28 @@ fn request_save_ram(
     .flatten()
 }
 
+fn request_rtc_data(
+    proc: &ChildProc,
+    erx: &Receiver<InboundEvent>,
+    shared: &Shared,
+    sink: &mut Option<Box<dyn AudioSink>>,
+    ring: &mut Option<core_ipc::FrameRing>,
+) -> Option<Vec<u8>> {
+    proc.channel.send(&ToChild::GetRtcData, &[]).ok()?;
+    wait_for_reply(
+        erx,
+        Duration::from_secs(2),
+        shared,
+        sink,
+        ring,
+        |ev| match ev.msg {
+            ToParent::RtcDataResult(bytes) => Ok(bytes),
+            _ => Err(ev),
+        },
+    )
+    .flatten()
+}
+
 /// `<save_dir>/<stem da rom>.srm` — convenção do RetroArch pra battery save.
 pub fn srm_path(dir: &std::path::Path, rom_path: &str) -> PathBuf {
     let stem = std::path::Path::new(rom_path)
@@ -2717,7 +2864,7 @@ fn core_loop(mut cfg: SessionConfig, rx: Receiver<Command>, shared: Arc<Shared>)
         };
 
         match cmd {
-            Command::Load(id, rom, initial_option_values, ephemeral_netplay, reply) => {
+            Command::Load(id, rom, initial_option_values, ephemeral_netplay, cart_opts, reply) => {
                 shared.rewinding.store(false, Ordering::Release);
                 shared.ra_gen.fetch_add(1, Ordering::AcqRel);
                 *shared
@@ -2789,12 +2936,22 @@ fn core_loop(mut cfg: SessionConfig, rx: Receiver<Command>, shared: Arc<Shared>)
                 let is_arduous = id.0 == "arduous_libretro";
                 // Arduous grava só a EEPROM de 1 KiB. O Ardens pode ter um
                 // .srm anterior com EEPROM e flash FX para o mesmo jogo.
-                let target_srm = if is_arduous {
+                let target_srm = if let Some(override_srm) = cart_opts
+                    .as_ref()
+                    .and_then(|c| c.srm_override_path.clone())
+                {
+                    override_srm
+                } else if is_arduous {
                     srm_path(&save_dir.join("arduous_libretro"), &rom)
                 } else {
                     legacy_srm.clone()
                 };
-                let initial_save_ram = if ephemeral_netplay {
+                let initial_save_ram = if let Some(cart_sram) = cart_opts
+                    .as_ref()
+                    .and_then(|c| c.initial_save_ram.clone())
+                {
+                    Some(cart_sram)
+                } else if ephemeral_netplay {
                     None
                 } else {
                     match std::fs::read(&target_srm) {
@@ -2809,6 +2966,12 @@ fn core_loop(mut cfg: SessionConfig, rx: Receiver<Command>, shared: Arc<Shared>)
                         Err(_) => None,
                     }
                 };
+                let initial_rtc_data = cart_opts
+                    .as_ref()
+                    .and_then(|c| c.initial_rtc_data.clone());
+                let enable_operator_peripherals = cart_opts
+                    .as_ref()
+                    .is_some_and(|c| c.enable_operator_peripherals);
                 // Jogo novo: volta a dobrar o stick como d-pad até o core
                 // mostrar que lê analógico (`AnalogUsed` / rota local).
                 PARENT_ANALOG.clear();
@@ -2967,6 +3130,8 @@ fn core_loop(mut cfg: SessionConfig, rx: Receiver<Command>, shared: Arc<Shared>)
                                     .unwrap_or_else(|p| p.into_inner())
                                     .clone()
                                     .map(Box::new),
+                                initial_rtc_data,
+                                enable_operator_peripherals,
                             },
                             &[],
                         );
@@ -3299,6 +3464,36 @@ fn core_loop(mut cfg: SessionConfig, rx: Receiver<Command>, shared: Arc<Shared>)
                     }
                 }
                 let _ = reply.send(ok);
+            }
+            Command::GetRtcData(reply) => {
+                let bytes = match (proc.as_ref(), events.as_ref()) {
+                    (Some(p), Some(erx)) => {
+                        request_rtc_data(p, erx, &shared, &mut sink, &mut ring)
+                    }
+                    _ => None,
+                };
+                let _ = reply.send(bytes);
+            }
+            Command::SetSensorValues(values) => {
+                if let Some(p) = proc.as_ref() {
+                    let _ = p.channel.send(&ToChild::SetSensorValues(values), &[]);
+                }
+            }
+            Command::CameraFrame {
+                width,
+                height,
+                pixels,
+            } => {
+                if let Some(p) = proc.as_ref() {
+                    let _ = p.channel.send(
+                        &ToChild::CameraFrame {
+                            width,
+                            height,
+                            pixels,
+                        },
+                        &[],
+                    );
+                }
             }
             Command::KeyboardEvent {
                 down,

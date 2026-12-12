@@ -1,0 +1,19 @@
+[package]
+name = "epilogue-operator"
+version.workspace = true
+edition.workspace = true
+description = "Cliente Rust puro do Epilogue Operator SDK (Wire Protocol v1) para GB Operator e SN Operator"
+license = "MIT"
+
+[features]
+default = []
+# Expõe o simulador virtual de hardware (`mock::MockTransport`) fora de `#[cfg(test)]`
+# para testes de integração no app desktop ou modo de demonstração.
+mock = []
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+# `default-features = false` evita dependência de `libudev-dev` no Linux (usa sysfs)
+# mantendo enumeração USB VID/PID nativa em Windows (SetupAPI), Linux (sysfs) e macOS (IOKit).
+serialport = { version = "4", default-features = false }

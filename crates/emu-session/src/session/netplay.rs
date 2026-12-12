@@ -91,6 +91,7 @@ impl EmuSession {
                 rom_path.to_string(),
                 initial_option_values,
                 true,
+                None,
                 reply,
             )
         })?

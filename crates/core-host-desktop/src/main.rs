@@ -795,6 +795,8 @@ fn run(channel: Channel, rx: Receiver<ToChild>) {
                 dmabuf_modifiers,
                 vk_interop,
                 vulkan_in_child,
+                initial_rtc_data,
+                enable_operator_peripherals,
             } => {
                 close_match(
                     &mut netplay,
@@ -811,6 +813,7 @@ fn run(channel: Channel, rx: Receiver<ToChild>) {
                 game = None;
                 ra = None;
                 core = None; // não deveria haver um core já — o pai mata e sobe de novo a cada troca.
+                core_loader_desktop::set_operator_peripherals_enabled(enable_operator_peripherals);
                 core_loader_desktop::set_dmabuf_import_modifiers(dmabuf_modifiers);
                 core_loader_desktop::set_vk_interop(vk_interop.map(|b| *b));
                 core_loader_desktop::silence_core_stdout();
@@ -838,6 +841,11 @@ fn run(channel: Channel, rx: Receiver<ToChild>) {
                             }
                             ok
                         });
+                        if let Some(rtc) = initial_rtc_data {
+                            if c.restore_rtc_data(&rtc) {
+                                log::info!("RTC do cartucho restaurado ({} bytes)", rtc.len());
+                            }
+                        }
 
                         // O GW monta a tela do simulador no primeiro retro_run.
                         // Restaura a SRAM antes da inicialização e usa a geometria
@@ -1039,6 +1047,20 @@ fn run(channel: Channel, rx: Receiver<ToChild>) {
                 if let Some(c) = core.as_mut() {
                     c.restore_save_ram(&bytes);
                 }
+            }
+            ToChild::GetRtcData => {
+                let bytes = core.as_ref().and_then(|c| c.rtc_data());
+                let _ = channel.send(&ToParent::RtcDataResult(bytes), &[]);
+            }
+            ToChild::SetSensorValues(values) => {
+                core_loader_desktop::set_sensor_values(values);
+            }
+            ToChild::CameraFrame {
+                width,
+                height,
+                pixels,
+            } => {
+                core_loader_desktop::push_camera_frame(width, height, &pixels);
             }
             ToChild::Input { ports } => {
                 apply_input(&ports);
@@ -1484,6 +1506,22 @@ fn run_one_frame(
         && !ANALOG_SENT.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
         let _ = channel.send(&ToParent::AnalogUsed, &[]);
+    }
+    if let Some((strong, weak)) = core_loader_desktop::take_rumble_update() {
+        let _ = channel.send(&ToParent::RumbleState { strong, weak }, &[]);
+    }
+    if let Some((accel, gyro, illuminance)) = core_loader_desktop::take_sensor_state_update() {
+        let _ = channel.send(
+            &ToParent::SensorStateChanged {
+                accel,
+                gyro,
+                illuminance,
+            },
+            &[],
+        );
+    }
+    if let Some(active) = core_loader_desktop::take_camera_active_update() {
+        let _ = channel.send(&ToParent::CameraStateChanged(active), &[]);
     }
     forward_core_set_options(channel);
     // Cópia zero do Direct3D: o filho criou o anel e pede que o app importe.

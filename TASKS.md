@@ -33,6 +33,14 @@ Desktop (01–10) fechado. Detalhe de cada etapa: `docs/historico.md` ›
 
 ## Em aberto
 
+### Epilogue Operator (GB Operator e SN Operator)
+
+Integração nativa com o Epilogue Operator SDK (Wire Protocol v1) para jogar e gerenciar cartuchos físicos de GB, GBC, GBA e SNES. Detalhes e fontes oficiais em [`docs/ai-context/35-epilogue-operator.md`](docs/ai-context/35-epilogue-operator.md).
+
+- [x] `done` - **Crate `crates/epilogue-operator` (Wire Protocol v1 em Rust puro)** - todas as 19 operações (`0xA0..=0xBE`), transporte serial USB CDC ACM (VID `0x16D0`, PIDs `0x123D` / `0x123E`), leitura em blocos de 64 KiB com verificação por bloco e CRC-32, gravação segura em 9 passos com backup e confirmação explícita, RTC-4513, LED, câmera, sensor, rumble e 17 testes com simulador `MockTransport` (2026-12-11).
+- [x] `done` - **Periféricos libretro, shell desktop e interface Modo Console** - `RETRO_MEMORY_RTC`, `GET_RUMBLE_INTERFACE`, `GET_SENSOR_INTERFACE` e `GET_CAMERA_INTERFACE` em `core-loader-desktop`/`core-ipc`/`core-host-desktop`/`emu-session`; gerenciador e 12 comandos Tauri em `apps/desktop/src-tauri/src/operator/`; cartão dinâmico na Início (`HomeOperatorCard`), hub `/operator` (`OperatorHub`), aba `Cartucho` no `PauseMenu`, `Configurações › Epilogue Operator` e i18n pt-BR/en/es (2026-12-11).
+- [ ] `todo` - **Validação em hardware físico (GB Operator firmware ≥ 10.1.0 e SN Operator firmware ≥ 1.1.0)** - testar dump de ROM, gravação/recuperação de save, desconexão durante leitura/gravação, RTC e calibração de sensores (MBC7, GBA tilt/gyro/solar) e Pocket Camera em cartuchos reais no Windows e Linux.
+
 ### TV e Transmissão (Google Chromecast / Google TV, Apple TV via Moonlight e Gamepad Híbrido)
 
 Arquitetura, protocolos e plano completo em [`docs/ai-context/30-streaming-cast-appletv.md`](docs/ai-context/30-streaming-cast-appletv.md).

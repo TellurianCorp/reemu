@@ -19,6 +19,7 @@ import { useFocusStore } from "../../stores/useFocusStore";
 import { useToastStore } from "../../stores/useToastStore";
 import {
   EPHEMERAL_NETPLAY_ROM_ID,
+  OPERATOR_CARTRIDGE_ROM_ID,
   type LaunchInfo,
 } from "./useLaunchInfo";
 
@@ -82,10 +83,15 @@ export function useGameSession(launch: LaunchInfo | null, romId: string) {
     // não recarrega; a promise em voo checa `loadedKey` e continua.
     if (loadedKey.current !== key) {
       loadedKey.current = key;
-      const isEphemeral =
+      const isPreloaded =
         romId === EPHEMERAL_NETPLAY_ROM_ID ||
+        romId === OPERATOR_CARTRIDGE_ROM_ID ||
         launch.netplay?.kind === "ephemeral";
-      if (isEphemeral) {
+      if (isPreloaded) {
+        if (launch.aspectRatio && launch.aspectRatio > 0) {
+          declaredAspect.current = launch.aspectRatio;
+          setAspect(launch.aspectRatio);
+        }
         setStatus("ready");
         void (async () => {
           const f = await currentFocus().catch(() => "GameFocused" as const);

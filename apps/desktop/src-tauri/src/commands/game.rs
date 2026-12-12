@@ -64,6 +64,7 @@ pub async fn load_game(
     crate::gamelog::on_game_unloaded(&app).await;
     crate::netplay::on_game_unloaded(&app);
     crate::ra::on_game_unloaded(&app);
+    crate::operator::on_game_unloaded(&app);
 
     // Valores de opção salvos — o filho os aplica já durante o load (ele
     // pede via `GET_VARIABLE`), mandados junto no `EmuSession::load`. Cascata:
@@ -889,6 +890,7 @@ pub async fn unload_game(app: AppHandle) -> Result<(), AppError> {
     crate::gamelog::on_game_unloaded(&app).await;
     crate::netplay::on_game_unloaded(&app);
     crate::ra::on_game_unloaded(&app);
+    crate::operator::on_game_unloaded(&app);
     // A subsurface é escondida pelo `reemu-video-pump` assim que a sessão fica
     // `Idle` (que `Command::Unload` marca antes do teardown bloqueante). Tocar
     // na conexão Wayland fora da thread do pump corrompe o `wl_display`

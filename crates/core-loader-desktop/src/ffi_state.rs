@@ -479,6 +479,37 @@ pub(crate) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
             *(data as *mut *const c_void) = reemu_log_printf as *const c_void;
             true
         }
+        sys::RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE => {
+            if data.is_null() {
+                return false;
+            }
+            let iface = &mut *(data as *mut sys::retro_rumble_interface);
+            iface.set_rumble_state = Some(set_rumble_state_cb);
+            true
+        }
+        sys::RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE => {
+            if data.is_null() {
+                return false;
+            }
+            let iface = &mut *(data as *mut sys::retro_sensor_interface);
+            iface.set_sensor_state = Some(set_sensor_state_cb);
+            iface.get_sensor_input = Some(get_sensor_input_cb);
+            true
+        }
+        sys::RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE => {
+            if data.is_null() || !operator_peripherals_enabled() {
+                return false;
+            }
+            let cb = &mut *(data as *mut sys::retro_camera_callback);
+            if (cb.caps & (1u64 << sys::RETRO_CAMERA_BUFFER_RAW_FRAMEBUFFER)) == 0 {
+                return false;
+            }
+            cb.start = Some(camera_start_cb);
+            cb.stop = Some(camera_stop_cb);
+            let snapshot = *cb;
+            register_camera_callback(snapshot);
+            true
+        }
         // VFS v3 sobre `std::fs` (ver `vfs.rs`).
         sys::RETRO_ENVIRONMENT_GET_VFS_INTERFACE => crate::vfs::get_interface(data),
         sys::RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE => {
@@ -1353,6 +1384,215 @@ impl GameInfoExt {
             _strings: strings,
             info,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Periféricos de cartucho (Rumble, Sensores, Câmera — Epilogue Operator)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct PeripheralBridge {
+    enabled: bool,
+    rumble_strong: u16,
+    rumble_weak: u16,
+    rumble_dirty: bool,
+    accel_enabled: bool,
+    gyro_enabled: bool,
+    illuminance_enabled: bool,
+    sensor_state_dirty: bool,
+    sensor_values: [f32; 7],
+    camera_cb: Option<sys::retro_camera_callback>,
+    camera_initialized_called: bool,
+    camera_active: bool,
+    camera_dirty: bool,
+}
+
+static PERIPHERALS: Mutex<PeripheralBridge> = Mutex::new(PeripheralBridge {
+    enabled: false,
+    rumble_strong: 0,
+    rumble_weak: 0,
+    rumble_dirty: false,
+    accel_enabled: false,
+    gyro_enabled: false,
+    illuminance_enabled: false,
+    sensor_state_dirty: false,
+    sensor_values: [0.0; 7],
+    camera_cb: None,
+    camera_initialized_called: false,
+    camera_active: false,
+    camera_dirty: false,
+});
+
+fn operator_peripherals_enabled() -> bool {
+    PERIPHERALS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .enabled
+}
+
+fn register_camera_callback(cb: sys::retro_camera_callback) {
+    let mut p = PERIPHERALS.lock().unwrap_or_else(|e| e.into_inner());
+    p.camera_cb = Some(cb);
+    p.camera_initialized_called = false;
+    p.camera_active = false;
+}
+
+/// Liga ou desliga a ponte de periféricos físicos (Epilogue GB Operator) antes do load.
+pub fn set_operator_peripherals_enabled(enabled: bool) {
+    let mut p = PERIPHERALS.lock().unwrap_or_else(|e| e.into_inner());
+    *p = PeripheralBridge {
+        enabled,
+        ..PeripheralBridge::default()
+    };
+}
+
+/// Atualiza o snapshot mais recente de sensores físicos (`[acc_x, acc_y, acc_z, gyro_x, gyro_y, gyro_z, lux]`).
+pub fn set_sensor_values(values: [f32; 7]) {
+    let mut p = PERIPHERALS.lock().unwrap_or_else(|e| e.into_inner());
+    p.sensor_values = values;
+}
+
+/// Entrega um quadro XRGB8888 capturado da Pocket Camera ao core libretro.
+pub fn push_camera_frame(width: u32, height: u32, pixels: &[u32]) {
+    let (init_cb, frame_cb) = {
+        let mut p = PERIPHERALS.lock().unwrap_or_else(|e| e.into_inner());
+        if !p.camera_active {
+            return;
+        }
+        let Some(cb) = p.camera_cb else {
+            return;
+        };
+        let init = if !p.camera_initialized_called {
+            p.camera_initialized_called = true;
+            cb.initialized
+        } else {
+            None
+        };
+        (init, cb.frame_raw_framebuffer)
+    };
+    if let Some(f) = init_cb {
+        unsafe { f() };
+    }
+    if let Some(f) = frame_cb {
+        let expected = (width as usize).saturating_mul(height as usize);
+        if pixels.len() >= expected && expected > 0 {
+            let pitch = (width as usize) * std::mem::size_of::<u32>();
+            unsafe { f(pixels.as_ptr(), width as c_uint, height as c_uint, pitch) };
+        }
+    }
+}
+
+/// Drena mudança de estado de vibração (`(strong, weak)`) pedida pelo core.
+pub fn take_rumble_update() -> Option<(u16, u16)> {
+    let mut p = PERIPHERALS.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.rumble_dirty {
+        return None;
+    }
+    p.rumble_dirty = false;
+    Some((p.rumble_strong, p.rumble_weak))
+}
+
+/// Drena mudança de habilitação de sensores (`(accel, gyro, illuminance)`).
+pub fn take_sensor_state_update() -> Option<(bool, bool, bool)> {
+    let mut p = PERIPHERALS.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.sensor_state_dirty {
+        return None;
+    }
+    p.sensor_state_dirty = false;
+    Some((p.accel_enabled, p.gyro_enabled, p.illuminance_enabled))
+}
+
+/// Drena pedido do core para iniciar (`true`) ou parar (`false`) a Pocket Camera.
+pub fn take_camera_active_update() -> Option<bool> {
+    let mut p = PERIPHERALS.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.camera_dirty {
+        return None;
+    }
+    p.camera_dirty = false;
+    Some(p.camera_active)
+}
+
+unsafe extern "C" fn set_rumble_state_cb(port: c_uint, effect: c_uint, strength: u16) -> bool {
+    let mut p = PERIPHERALS.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.enabled || port != 0 {
+        return false;
+    }
+    let changed = match effect {
+        sys::RETRO_RUMBLE_STRONG => {
+            let prev = p.rumble_strong;
+            p.rumble_strong = strength;
+            prev != strength
+        }
+        sys::RETRO_RUMBLE_WEAK => {
+            let prev = p.rumble_weak;
+            p.rumble_weak = strength;
+            prev != strength
+        }
+        _ => return false,
+    };
+    if changed {
+        p.rumble_dirty = true;
+    }
+    true
+}
+
+unsafe extern "C" fn set_sensor_state_cb(port: c_uint, action: c_int, _rate: c_uint) -> bool {
+    let mut p = PERIPHERALS.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.enabled || port != 0 {
+        return false;
+    }
+    let base = (action as u32) & 0xFF;
+    match base as c_int {
+        sys::RETRO_SENSOR_ACCELEROMETER_ENABLE => p.accel_enabled = true,
+        sys::RETRO_SENSOR_ACCELEROMETER_DISABLE => p.accel_enabled = false,
+        sys::RETRO_SENSOR_GYROSCOPE_ENABLE => p.gyro_enabled = true,
+        sys::RETRO_SENSOR_GYROSCOPE_DISABLE => p.gyro_enabled = false,
+        sys::RETRO_SENSOR_ILLUMINANCE_ENABLE => p.illuminance_enabled = true,
+        sys::RETRO_SENSOR_ILLUMINANCE_DISABLE => p.illuminance_enabled = false,
+        _ => return false,
+    }
+    p.sensor_state_dirty = true;
+    true
+}
+
+unsafe extern "C" fn get_sensor_input_cb(port: c_uint, id: c_uint) -> f32 {
+    let p = PERIPHERALS.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.enabled || port != 0 {
+        return 0.0;
+    }
+    let base = (id & 0xFF) as usize;
+    p.sensor_values.get(base).copied().unwrap_or(0.0)
+}
+
+unsafe extern "C" fn camera_start_cb() -> bool {
+    let mut p = PERIPHERALS.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.enabled || p.camera_cb.is_none() {
+        return false;
+    }
+    if !p.camera_active {
+        p.camera_active = true;
+        p.camera_dirty = true;
+    }
+    true
+}
+
+unsafe extern "C" fn camera_stop_cb() {
+    let deinit = {
+        let mut p = PERIPHERALS.lock().unwrap_or_else(|e| e.into_inner());
+        if p.camera_active {
+            p.camera_active = false;
+            p.camera_dirty = true;
+        }
+        if p.camera_initialized_called {
+            p.camera_initialized_called = false;
+            p.camera_cb.and_then(|cb| cb.deinitialized)
+        } else {
+            None
+        }
+    };
+    if let Some(f) = deinit {
+        f();
     }
 }
 

@@ -42,6 +42,12 @@ pub const RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: c_uint = 17;
 pub const RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME: c_uint = 18;
 pub const RETRO_ENVIRONMENT_SET_FRAME_TIME_CALLBACK: c_uint = 21;
 pub const RETRO_ENVIRONMENT_SET_AUDIO_CALLBACK: c_uint = 22;
+/// `RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE` (`libretro.h`, 23).
+pub const RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE: c_uint = 23;
+/// `RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE` (`libretro.h`, `25 | RETRO_ENVIRONMENT_EXPERIMENTAL`).
+pub const RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE: c_uint = 25 | RETRO_ENVIRONMENT_EXPERIMENTAL;
+/// `RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE` (`libretro.h`, `26 | RETRO_ENVIRONMENT_EXPERIMENTAL`).
+pub const RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE: c_uint = 26 | RETRO_ENVIRONMENT_EXPERIMENTAL;
 pub const RETRO_ENVIRONMENT_GET_LOG_INTERFACE: c_uint = 27;
 pub const RETRO_ENVIRONMENT_GET_CORE_ASSETS_DIRECTORY: c_uint = 30;
 pub const RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY: c_uint = 31;
@@ -111,6 +117,75 @@ pub struct retro_audio_callback {
 pub struct retro_frame_time_callback {
     pub callback: Option<unsafe extern "C" fn(i64)>,
     pub reference: i64,
+}
+
+// --- Rumble (`libretro.h`, enum retro_rumble_effect / struct retro_rumble_interface) ---
+pub const RETRO_RUMBLE_STRONG: c_uint = 0;
+pub const RETRO_RUMBLE_WEAK: c_uint = 1;
+
+pub type retro_set_rumble_state_t =
+    Option<unsafe extern "C" fn(port: c_uint, effect: c_uint, strength: u16) -> bool>;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct retro_rumble_interface {
+    pub set_rumble_state: retro_set_rumble_state_t,
+}
+
+// --- Sensores (`libretro.h`, enum retro_sensor_action / struct retro_sensor_interface) ---
+pub const RETRO_SENSOR_ACCELEROMETER_ENABLE: c_int = 0;
+pub const RETRO_SENSOR_ACCELEROMETER_DISABLE: c_int = 1;
+pub const RETRO_SENSOR_GYROSCOPE_ENABLE: c_int = 2;
+pub const RETRO_SENSOR_GYROSCOPE_DISABLE: c_int = 3;
+pub const RETRO_SENSOR_ILLUMINANCE_ENABLE: c_int = 4;
+pub const RETRO_SENSOR_ILLUMINANCE_DISABLE: c_int = 5;
+
+pub const RETRO_SENSOR_ACCELEROMETER_X: c_uint = 0;
+pub const RETRO_SENSOR_ACCELEROMETER_Y: c_uint = 1;
+pub const RETRO_SENSOR_ACCELEROMETER_Z: c_uint = 2;
+pub const RETRO_SENSOR_GYROSCOPE_X: c_uint = 3;
+pub const RETRO_SENSOR_GYROSCOPE_Y: c_uint = 4;
+pub const RETRO_SENSOR_GYROSCOPE_Z: c_uint = 5;
+pub const RETRO_SENSOR_ILLUMINANCE: c_uint = 6;
+
+pub type retro_set_sensor_state_t =
+    Option<unsafe extern "C" fn(port: c_uint, action: c_int, rate: c_uint) -> bool>;
+pub type retro_sensor_get_input_t = Option<unsafe extern "C" fn(port: c_uint, id: c_uint) -> f32>;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct retro_sensor_interface {
+    pub set_sensor_state: retro_set_sensor_state_t,
+    pub get_sensor_input: retro_sensor_get_input_t,
+}
+
+// --- Câmera (`libretro.h`, enum retro_camera_buffer / struct retro_camera_callback) ---
+pub const RETRO_CAMERA_BUFFER_OPENGL_TEXTURE: u64 = 0;
+pub const RETRO_CAMERA_BUFFER_RAW_FRAMEBUFFER: u64 = 1;
+
+pub type retro_camera_start_t = Option<unsafe extern "C" fn() -> bool>;
+pub type retro_camera_stop_t = Option<unsafe extern "C" fn()>;
+pub type retro_camera_lifetime_status_t = Option<unsafe extern "C" fn()>;
+pub type retro_camera_frame_raw_framebuffer_t =
+    Option<unsafe extern "C" fn(buffer: *const u32, width: c_uint, height: c_uint, pitch: usize)>;
+pub type retro_camera_frame_opengl_texture_t =
+    Option<unsafe extern "C" fn(texture_id: c_uint, texture_target: c_uint, affine: *const f32)>;
+
+/// Prefixo v1 de `struct retro_camera_callback` (`libretro.h`).
+/// Nota da especificação: `frame_planar` só existe quando `caps` inclui
+/// `1 << RETRO_CAMERA_BUFFER_PLANAR`; nunca ler além de `deinitialized`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct retro_camera_callback {
+    pub caps: u64,
+    pub width: c_uint,
+    pub height: c_uint,
+    pub start: retro_camera_start_t,
+    pub stop: retro_camera_stop_t,
+    pub frame_raw_framebuffer: retro_camera_frame_raw_framebuffer_t,
+    pub frame_opengl_texture: retro_camera_frame_opengl_texture_t,
+    pub initialized: retro_camera_lifetime_status_t,
+    pub deinitialized: retro_camera_lifetime_status_t,
 }
 
 /// `RETRO_HW_FRAME_BUFFER_VALID` = `((void*)-1)` — o `data` que o core passa pro

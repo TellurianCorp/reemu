@@ -4,6 +4,7 @@ import { useLocation, useSearchParams } from "react-router-dom";
 import { listRoms } from "../../lib/tauri";
 
 export const EPHEMERAL_NETPLAY_ROM_ID = "__netplay_ephemeral__";
+export const OPERATOR_CARTRIDGE_ROM_ID = "__operator_cartridge__";
 
 /** `partyId`/`inviteAlvaId`: o host abre uma partida marcada; a sessão
  *  online nasce ligada a ela e o convite vai para quem tem a vaga. */
@@ -19,6 +20,7 @@ export interface LaunchInfo {
   title: string;
   boxart?: string | null;
   system?: string;
+  aspectRatio?: number;
   netplay?: NetplayLaunchIntent;
 }
 
@@ -35,6 +37,7 @@ export function useLaunchInfo(romId: string): { launch: LaunchInfo | null; loadi
   const stateTitle = locState.title;
   const stateBoxart = locState.boxart;
   const stateSystem = locState.system;
+  const stateAspectRatio = locState.aspectRatio;
   const stateNetplayKind = locState.netplay?.kind;
   const stateNetplaySession =
     locState.netplay?.kind === "accept" || locState.netplay?.kind === "ephemeral"
@@ -45,12 +48,13 @@ export function useLaunchInfo(romId: string): { launch: LaunchInfo | null; loadi
   const stateNetplayInviteAlvaId =
     locState.netplay?.kind === "host" ? locState.netplay.inviteAlvaId || undefined : undefined;
   const isEphemeral = romId === EPHEMERAL_NETPLAY_ROM_ID;
+  const isOperatorCart = romId === OPERATOR_CARTRIDGE_ROM_ID;
 
   const roms = useQuery({
     queryKey: ["roms"],
     queryFn: listRoms,
     retry: false,
-    enabled: !statePath && !isEphemeral,
+    enabled: !statePath && !isEphemeral && !isOperatorCart,
   });
   const rom = roms.data?.find((r) => r.id === romId);
   const coreParam = params.get("core");
@@ -69,6 +73,18 @@ export function useLaunchInfo(romId: string): { launch: LaunchInfo | null; loadi
           : isEphemeral || stateNetplayKind === "ephemeral"
             ? { kind: "ephemeral", sessionId: stateNetplaySession ?? "" }
             : undefined;
+    if (isOperatorCart) {
+      const resolvedCore = stateCore ?? coreParam;
+      if (!resolvedCore) return null;
+      return {
+        coreId: resolvedCore,
+        romPath: OPERATOR_CARTRIDGE_ROM_ID,
+        title: stateTitle ?? "Epilogue Operator",
+        boxart: stateBoxart,
+        system: stateSystem,
+        aspectRatio: stateAspectRatio,
+      };
+    }
     if (isEphemeral) {
       const resolvedCore = stateCore ?? coreParam;
       if (!resolvedCore) return null;
@@ -88,6 +104,7 @@ export function useLaunchInfo(romId: string): { launch: LaunchInfo | null; loadi
         title: stateTitle ?? romId,
         boxart: stateBoxart,
         system: stateSystem,
+        aspectRatio: stateAspectRatio,
         netplay,
       };
     }
@@ -108,6 +125,7 @@ export function useLaunchInfo(romId: string): { launch: LaunchInfo | null; loadi
     stateTitle,
     stateBoxart,
     stateSystem,
+    stateAspectRatio,
     stateNetplayKind,
     stateNetplaySession,
     stateNetplayPartyId,
@@ -116,6 +134,7 @@ export function useLaunchInfo(romId: string): { launch: LaunchInfo | null; loadi
     coreParam,
     romId,
     isEphemeral,
+    isOperatorCart,
   ]);
 
   return { launch, loading: !isEphemeral && roms.isLoading };

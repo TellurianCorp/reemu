@@ -20,9 +20,9 @@ pub use core_ipc::{InteropImage, NetplayEvent, RelayCredentials};
 pub use core_ipc::{PathKind, TransferWhat};
 pub use focus::FocusController;
 pub use session::{
-    srm_path, D3d11InteropProvider, D3d11Share, EmuSession, InteropProvider, InteropReply,
-    NetplayPrepareArgs, NetplaySink, RaHostMessage, RaHostSink, SessionConfig, SessionError,
-    SessionState,
+    srm_path, CartridgeLoadOptions, D3d11InteropProvider, D3d11Share, EmuSession, InteropProvider,
+    InteropReply, NetplayPrepareArgs, NetplaySink, PeripheralEvent, PeripheralSink, RaHostMessage,
+    RaHostSink, SessionConfig, SessionError, SessionState,
 };
 
 pub use core_loader_desktop::{gl_interop_wanted, is_ppsspp, AnalogState, RetroPadState};

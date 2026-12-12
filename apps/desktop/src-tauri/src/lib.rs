@@ -30,6 +30,7 @@ mod live;
 mod live_seats;
 mod netplay;
 mod netplay_dev;
+mod operator;
 mod parties;
 mod perf;
 mod play_clock;
@@ -107,6 +108,7 @@ pub fn run() {
         .manage(presence::ActivityCoordinator::new())
         .manage(background::BackgroundRuntime::new())
         .manage(radar::RadarState::default())
+        .manage(operator::OperatorState::new())
         .setup(|app| {
             shader_failure::init(app.handle().clone());
             gpu::set_shader_failure_hook(|source, error| {
@@ -663,6 +665,18 @@ pub fn run() {
             system::enter_tray,
             system::get_rewind_settings,
             system::set_rewind_settings,
+            operator::operator_status,
+            operator::operator_cancel,
+            operator::operator_play_cartridge,
+            operator::operator_write_active_save,
+            operator::operator_backup_cartridge,
+            operator::operator_restore_save_file,
+            operator::operator_read_rtc,
+            operator::operator_sync_rtc,
+            operator::operator_set_led,
+            operator::operator_get_prefs,
+            operator::operator_set_prefs,
+            operator::operator_list_backups,
             system::get_netplay_settings,
             system::set_netplay_settings,
             system::get_run_ahead_settings,
@@ -827,6 +841,7 @@ pub fn run() {
                 presence::on_app_exit(app_handle).await;
             });
             let _ = app_handle.state::<AppState>().session.unload();
+            operator::on_game_unloaded(app_handle);
             netplay::clear_ephemeral_rom(app_handle);
         }
         _ => {}

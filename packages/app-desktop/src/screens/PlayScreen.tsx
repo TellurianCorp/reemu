@@ -29,6 +29,7 @@ import { useCanvasVideo } from "./play/useCanvasVideo";
 import { useGameSession, useQuickStateToasts } from "./play/useGameSession";
 import {
   EPHEMERAL_NETPLAY_ROM_ID,
+  OPERATOR_CARTRIDGE_ROM_ID,
   useLaunchInfo,
 } from "./play/useLaunchInfo";
 import { usePauseBackground } from "./play/usePauseBackground";
@@ -65,11 +66,13 @@ export function PlayScreen() {
     }).data === true;
   const { romId = "" } = useParams();
   const isEphemeral = romId === EPHEMERAL_NETPLAY_ROM_ID;
+  const isOperatorCart = romId === OPERATOR_CARTRIDGE_ROM_ID;
+  const isSpecialLaunch = isEphemeral || isOperatorCart;
   // "Voltar" = tela anterior do histórico. Só cai num destino fixo se não
   // houver histórico (reload direto na URL /play/...).
   const goBack = () => {
     if (window.history.length > 1) navigate(-1);
-    else navigate(romId && !isEphemeral ? `/rom/${romId}` : "/");
+    else navigate(romId && !isSpecialLaunch ? `/rom/${romId}` : isOperatorCart ? "/operator" : "/");
   };
 
   useKeyboardInput();
@@ -249,13 +252,14 @@ export function PlayScreen() {
       )}
       <PauseMenu
         open={menuOpen}
-        romId={isEphemeral ? "" : romId}
+        romId={isSpecialLaunch ? "" : romId}
         coreId={launch?.coreId}
-        onInviteGamer={isEphemeral ? undefined : () => setLobbyOpen(true)}
+        isOperatorCartridge={isOperatorCart}
+        onInviteGamer={isSpecialLaunch ? undefined : () => setLobbyOpen(true)}
         onResume={resume}
         onQuit={quit}
       />
-      {launch && !isEphemeral && (
+      {launch && !isSpecialLaunch && (
         <NetplayLobby
           open={lobbyOpen}
           onClose={() => setLobbyOpen(false)}

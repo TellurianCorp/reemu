@@ -16,6 +16,7 @@ import {
   ArrowExitRegular,
   CameraRegular,
   DeleteRegular,
+  DeveloperBoardRegular,
   FullScreenMaximizeRegular,
   FullScreenMinimizeRegular,
   HistoryRegular,
@@ -37,6 +38,7 @@ import { CloseButton } from "../../components/CloseButton";
 import { GameAchievementsPanel } from "../../components/GameAchievementsPanel";
 import { GameLogPanel } from "../../components/GameLogPanel";
 import { LiveSeatsHostSection } from "../../components/LiveSeatsHostSection";
+import { OperatorPausePanel } from "../../components/OperatorPausePanel";
 import { SaveStateThumb } from "../../components/SaveStateThumb";
 import { SelectBlock } from "../../components/SettingBlock";
 import { isUserPreset, useUserShaderPresets } from "../../components/UserShaderPresets";
@@ -81,6 +83,7 @@ export function PauseMenu({
   open,
   romId,
   coreId,
+  isOperatorCartridge = false,
   onInviteGamer,
   onResume,
   onQuit,
@@ -88,6 +91,7 @@ export function PauseMenu({
   open: boolean;
   romId: string;
   coreId?: string;
+  isOperatorCartridge?: boolean;
   onInviteGamer?: () => void;
   onResume: () => void;
   onQuit: () => void;
@@ -115,6 +119,16 @@ export function PauseMenu({
   // jogo da biblioteca (precisa do id).
   const tabs = useMemo(
     () => [
+      ...(isOperatorCartridge
+        ? [
+            {
+              id: "operator" as const,
+              label: "play.tabOperator" as const,
+              icon: <DeveloperBoardRegular />,
+              locked: false,
+            },
+          ]
+        : []),
       {
         id: "states" as const,
         label: "play.tabStates" as const,
@@ -144,10 +158,10 @@ export function PauseMenu({
         locked: false,
       },
     ],
-    [romId, inMatch],
+    [romId, inMatch, isOperatorCartridge],
   );
   type PauseTab = (typeof tabs)[number]["id"];
-  const [tab, setTab] = useState<PauseTab>("states");
+  const [tab, setTab] = useState<PauseTab>(isOperatorCartridge ? "operator" : "states");
   // vaga numerada esperando a confirmação de "Substituir"
   const [confirmSlot, setConfirmSlot] = useState<number | null>(null);
   // ajuste no render quando o menu abre (react.dev, "Adjusting some state
@@ -156,7 +170,7 @@ export function PauseMenu({
   if (open !== wasOpen) {
     setWasOpen(open);
     if (open) {
-      setTab(inMatch ? "achievements" : "states");
+      setTab(inMatch ? "achievements" : isOperatorCartridge ? "operator" : "states");
       setConfirmSlot(null);
     }
   }
@@ -670,6 +684,8 @@ export function PauseMenu({
               />
             </>
           )}
+
+          {tab === "operator" && isOperatorCartridge && <OperatorPausePanel open={open} />}
 
           {tab === "cheats" && !inMatch && romId && <CheatsPanel romId={romId} />}
 

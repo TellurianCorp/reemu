@@ -2790,3 +2790,189 @@ export const liveSeatGuestLeave = () => invoke<void>('live_seat_guest_leave')
 export function onLiveSeatGuestChanged(cb: (st: GuestLiveSeatStateDto) => void): () => void {
   return listenAppEvent<GuestLiveSeatStateDto>('live-seats-guest-changed', cb)
 }
+
+// ---------------------------------------------------------------------------
+// Epilogue Operator (GB Operator / SN Operator — Wire Protocol v1)
+// ---------------------------------------------------------------------------
+
+export interface OperatorPrefsDto {
+  ledFeedback: boolean
+  autoBackupOnPlay: boolean
+  enablePeripherals: boolean
+  preferredPort: string | null
+}
+
+export interface OperatorPortDto {
+  portName: string
+  deviceHint: string | null
+  serialNumber: string | null
+  product: string | null
+}
+
+export interface OperatorCapabilitiesDto {
+  romRead: boolean
+  saveRead: boolean
+  saveWrite: boolean
+  rtcRead: boolean
+  rtcWrite: boolean
+  led: boolean
+  camera: boolean
+  sensor: boolean
+  rumble: boolean
+}
+
+export interface OperatorCartridgeDto {
+  platform: string
+  systemId: string | null
+  title: string
+  gameCode: string | null
+  headerValid: boolean
+  checksumValid: boolean
+  romSize: number
+  saveSize: number
+  flashcart: boolean
+  counterfeit: boolean
+  writable: boolean
+  hasRtc: boolean
+  hasRumble: boolean
+  hasSensor: boolean
+  isPocketCamera: boolean
+  fingerprint: string
+  recommendedCoreId: string | null
+  availableCores: string[]
+}
+
+export interface OperatorActivePlayDto {
+  title: string
+  systemId: string
+  coreId: string
+  fingerprint: string
+  romCrc32: string
+  hasSave: boolean
+  saveWritable: boolean
+  peripheralsActive: boolean
+  workingSavePath: string
+  backupPath: string | null
+}
+
+export interface OperatorStatusDto {
+  connected: boolean
+  portName: string | null
+  detectedPorts: OperatorPortDto[]
+  deviceKind: string | null
+  deviceName: string | null
+  serial: string | null
+  firmware: string | null
+  sysFirmware: string | null
+  protocolVersion: number | null
+  firmwareOutdated: boolean
+  capabilities: OperatorCapabilitiesDto
+  cartridge: OperatorCartridgeDto | null
+  activePlay: OperatorActivePlayDto | null
+  busy: boolean
+  error: string | null
+}
+
+export interface OperatorProgressDto {
+  phase: 'readingRom' | 'verifyingRom' | 'readingSave' | 'writingSave' | 'verifyingSave' | string
+  done: number
+  total: number
+}
+
+export interface OperatorLaunchResultDto {
+  title: string
+  systemId: string
+  coreId: string
+  baseWidth: number
+  baseHeight: number
+  fps: number
+  sampleRate: number
+  aspectRatio: number
+  romCrc32: string
+  saveLoaded: boolean
+  backupPath: string | null
+}
+
+export interface OperatorBackupResultDto {
+  romPath: string | null
+  savePath: string | null
+  romCrc32: string | null
+  saveCrc32: string | null
+  importedRomId: string | null
+}
+
+export interface OperatorWriteSaveResultDto {
+  bytesWritten: number
+  backupPath: string
+  verified: boolean
+}
+
+export interface OperatorRtc4513Dto {
+  year: number
+  month: number
+  day: number
+  weekday: number
+  hour: number
+  minute: number
+  second: number
+  hour12: boolean
+  stopped: boolean
+  calendar: boolean
+  lostPower: boolean
+  valid: boolean
+}
+
+export interface OperatorRtcInfoDto {
+  supported: boolean
+  kind: string
+  rawHex: string
+  rtc4513: OperatorRtc4513Dto | null
+  canSyncSystemTime: boolean
+  summary: string
+}
+
+export interface OperatorBackupEntryDto {
+  fileName: string
+  path: string
+  sizeBytes: number
+  modifiedUnix: number
+  kind: string
+}
+
+export const operatorStatus = () => invoke<OperatorStatusDto>('operator_status')
+export const operatorCancel = () => invoke<boolean>('operator_cancel')
+export const operatorPlayCartridge = (coreId?: string | null) =>
+  invoke<OperatorLaunchResultDto>('operator_play_cartridge', { coreId: coreId ?? null })
+export const operatorWriteActiveSave = (confirmed: boolean) =>
+  invoke<OperatorWriteSaveResultDto>('operator_write_active_save', { confirmed })
+export const operatorBackupCartridge = (opts: {
+  includeRom: boolean
+  includeSave: boolean
+  importToLibrary: boolean
+  destinationDir?: string | null
+}) =>
+  invoke<OperatorBackupResultDto>('operator_backup_cartridge', {
+    includeRom: opts.includeRom,
+    includeSave: opts.includeSave,
+    importToLibrary: opts.importToLibrary,
+    destinationDir: opts.destinationDir ?? null,
+  })
+export const operatorRestoreSaveFile = (savePath: string, confirmed: boolean) =>
+  invoke<OperatorWriteSaveResultDto>('operator_restore_save_file', { savePath, confirmed })
+export const operatorReadRtc = () => invoke<OperatorRtcInfoDto>('operator_read_rtc')
+export const operatorSyncRtc = (confirmed: boolean) =>
+  invoke<OperatorRtcInfoDto>('operator_sync_rtc', { confirmed })
+export const operatorSetLed = (preset: string, rgb?: [number, number, number] | null) =>
+  invoke<void>('operator_set_led', { preset, rgb: rgb ?? null })
+export const operatorGetPrefs = () => invoke<OperatorPrefsDto>('operator_get_prefs')
+export const operatorSetPrefs = (prefs: OperatorPrefsDto) =>
+  invoke<OperatorPrefsDto>('operator_set_prefs', { prefs })
+export const operatorListBackups = () => invoke<OperatorBackupEntryDto[]>('operator_list_backups')
+
+export function onOperatorProgress(cb: (p: OperatorProgressDto) => void): () => void {
+  return listenAppEvent<OperatorProgressDto>('operator-progress', cb)
+}
+
+export function onOperatorStatusChanged(cb: (s: OperatorStatusDto) => void): () => void {
+  return listenAppEvent<OperatorStatusDto>('operator-status-changed', cb)
+}

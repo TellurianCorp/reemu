@@ -45,6 +45,14 @@ pub enum ToChild {
         /// in-process no pai — ver `DesktopCoreLoader::vulkan_in_child`.
         #[serde(default)]
         vulkan_in_child: bool,
+        /// Registradores RTC iniciais lidos de um cartucho físico (Epilogue Operator)
+        /// para restaurar via `RETRO_MEMORY_RTC` antes do 1º quadro.
+        #[serde(default)]
+        initial_rtc_data: Option<Vec<u8>>,
+        /// Liga a ponte de periféricos físicos (rumble, sensores, Pocket Camera)
+        /// quando o jogo foi carregado de um GB Operator.
+        #[serde(default)]
+        enable_operator_peripherals: bool,
     },
     SetPaused(bool),
     /// Configura o buffer circular de rewind em RAM deste processo (doc 17, fase 3).
@@ -79,6 +87,17 @@ pub enum ToChild {
     /// Save RAM (battery) — lida periodicamente pelo pai pra flush em disco.
     GetSaveRam,
     SetSaveRam(Vec<u8>),
+    /// Lê a região `RETRO_MEMORY_RTC` do core (se existir).
+    GetRtcData,
+    /// Entrega leitura mais recente dos sensores do GB Operator ao core
+    /// (`[acc_x, acc_y, acc_z, gyro_x, gyro_y, gyro_z, illuminance]`).
+    SetSensorValues([f32; 7]),
+    /// Entrega um quadro XRGB8888 da Pocket Camera ao core.
+    CameraFrame {
+        width: u32,
+        height: u32,
+        pixels: Vec<u32>,
+    },
     /// Snapshot completo do RetroPad (todas as portas) — enviado toda vez que
     /// o pai reamostra o input (~60Hz), não diffado (mensagem é minúscula).
     Input {
@@ -229,6 +248,21 @@ pub enum ToParent {
     SaveStateResult(Option<Vec<u8>>),
     RestoreStateResult(bool),
     SaveRamResult(Option<Vec<u8>>),
+    /// Resultado de `GetRtcData`.
+    RtcDataResult(Option<Vec<u8>>),
+    /// Mudança de estado de vibração solicitada pelo core (Epilogue GB Operator).
+    RumbleState {
+        strong: u16,
+        weak: u16,
+    },
+    /// Mudança de sensores habilitados pelo core.
+    SensorStateChanged {
+        accel: bool,
+        gyro: bool,
+        illuminance: bool,
+    },
+    /// Core pediu para iniciar (`true`) ou parar (`false`) a Pocket Camera.
+    CameraStateChanged(bool),
     /// Resultado de restaurar a `.srm` no load (`Some` só se havia arquivo).
     SaveRamRestored(Option<bool>),
     CoreOptionsSnapshot {

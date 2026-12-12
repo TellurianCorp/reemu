@@ -31,6 +31,7 @@ export const SETTINGS_SECTIONS = [
   { key: "controllers", id: "controllers", Icon: XboxControllerRegular },
   { key: "tv", id: "remotePlay", Icon: TvRegular },
   { key: "jogo-online", id: "netplay", Icon: GlobeRegular },
+  { key: "operator", id: "operator", Icon: DeveloperBoardRegular },
   { key: "cores", id: "cores", Icon: DeveloperBoardRegular },
   { key: "bios", id: "bios", Icon: PuzzlePieceRegular },
   { key: "sistema", id: "system", Icon: DesktopRegular },

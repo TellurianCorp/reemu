@@ -374,6 +374,35 @@ impl DesktopCore {
         true
     }
 
+    /// Cópia da memória RTC (`RETRO_MEMORY_RTC`) do core, se existir (ex.: GB MBC3, GBA, SNES).
+    pub fn rtc_data(&self) -> Option<Vec<u8>> {
+        let size = unsafe { (self.raw.get_memory_size)(sys::RETRO_MEMORY_RTC) };
+        if size == 0 {
+            return None;
+        }
+        let ptr = unsafe { (self.raw.get_memory_data)(sys::RETRO_MEMORY_RTC) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) }.to_vec())
+    }
+
+    /// Escreve `data` na região `RETRO_MEMORY_RTC` do core (aceita `data.len() >= size`
+    /// porque o Epilogue Operator sempre devolve 64 bytes enquanto o mGBA/SameBoy expõem
+    /// 8 ou 48 bytes no início do buffer).
+    pub fn restore_rtc_data(&mut self, data: &[u8]) -> bool {
+        let size = unsafe { (self.raw.get_memory_size)(sys::RETRO_MEMORY_RTC) };
+        if size == 0 || data.len() < size {
+            return false;
+        }
+        let ptr = unsafe { (self.raw.get_memory_data)(sys::RETRO_MEMORY_RTC) };
+        if ptr.is_null() {
+            return false;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), size) };
+        true
+    }
+
     /// Aplica a geometria que o core pediu em runtime (ver
     /// `ffi_state::geometry_update`). Chamado depois de cada `retro_run`, que
     /// é onde a libretro permite `SET_GEOMETRY`/`SET_SYSTEM_AV_INFO`.
