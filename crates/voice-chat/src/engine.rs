@@ -83,7 +83,10 @@ pub fn list_devices() -> (Vec<String>, Vec<String>) {
 /// Uma conexao de voz. Uma por vez no app (D385); quem garante e o chamador.
 pub struct VoiceSession {
     room: Option<Room>,
-    publication: LocalTrackPublication,
+    /// A faixa, nao a publicacao: numa reconexao completa o SDK republica a
+    /// mesma faixa numa publicacao nova e liga o mute dela a essa publicacao; a
+    /// publicacao antiga fica sem faixa e sem quem avise a sala.
+    track: LocalAudioTrack,
     mic_on: Arc<AtomicBool>,
     mixer: Arc<Mutex<Mixer>>,
     capture: Option<CaptureHandle>,
@@ -241,12 +244,12 @@ impl VoiceSession {
             dtx: true,
             ..Default::default()
         };
-        let publication = match room
+        match room
             .local_participant()
-            .publish_track(LocalTrack::Audio(track), options)
+            .publish_track(LocalTrack::Audio(track.clone()), options)
             .await
         {
-            Ok(p) => p,
+            Ok(_) => {}
             Err(e) => {
                 let reason = describe(&e);
                 log::warn!("voice.publish_failed {reason}");
@@ -254,7 +257,7 @@ impl VoiceSession {
                 close_audio(audio).await;
                 return Err(VoiceError::Connect(reason));
             }
-        };
+        }
         log::info!("voice.connected");
 
         let readers = Arc::new(Mutex::new(HashMap::new()));
@@ -270,7 +273,7 @@ impl VoiceSession {
 
         Ok(VoiceSession {
             room: Some(room),
-            publication,
+            track,
             mic_on: audio.mic_on,
             mixer: audio.mixer,
             capture: Some(audio.capture),
@@ -284,6 +287,19 @@ impl VoiceSession {
         })
     }
 
+    /// Forca uma reconexao completa da sala (o SDK republica a faixa com outro
+    /// sid), como a que segue uma troca de rede. So para os testes.
+    #[cfg(feature = "test-io")]
+    pub async fn simulate_full_reconnect(&self) -> Result<(), VoiceError> {
+        let room = self
+            .room
+            .as_ref()
+            .ok_or_else(|| VoiceError::Connect("sala ja fechada".into()))?;
+        room.simulate_scenario(livekit::SimulateScenario::FullReconnect)
+            .await
+            .map_err(|_| VoiceError::Connect("simulacao de reconexao recusada".into()))
+    }
+
     /// Liga ou desliga o microfone sem despublicar: o SDK silencia a faixa e
     /// avisa a sala, e a captura passa a mandar silencio. Religar e imediato.
     pub fn set_mic(&self, on: bool) {
@@ -292,9 +308,9 @@ impl VoiceSession {
         // para funcionar chamado de qualquer thread.
         let _guard = self.runtime.enter();
         if on {
-            self.publication.unmute();
+            self.track.unmute();
         } else {
-            self.publication.mute();
+            self.track.mute();
         }
         log::info!("voice.mic on={on}");
     }

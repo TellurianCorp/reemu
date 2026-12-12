@@ -344,6 +344,123 @@ async fn game_audio_fed_as_reference_is_removed_from_the_captured_signal() {
     b.session.leave().await;
 }
 
+/// Espera o observador ver a faixa de microfone de `identity` mudar para
+/// `muted` (evento `TrackMuted` ou `TrackUnmuted` vindo do servidor).
+async fn wait_for_mute(
+    seen: &mut UnboundedReceiver<livekit::RoomEvent>,
+    identity: &str,
+    muted: bool,
+    limit: Duration,
+) -> bool {
+    tokio::time::timeout(limit, async {
+        while let Some(ev) = seen.recv().await {
+            let (participant, is_muted) = match ev {
+                livekit::RoomEvent::TrackMuted { participant, .. } => (participant, true),
+                livekit::RoomEvent::TrackUnmuted { participant, .. } => (participant, false),
+                _ => continue,
+            };
+            if participant.identity().as_str() == identity && is_muted == muted {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Espera o observador ver `identity` publicar uma faixa.
+async fn wait_for_publication(
+    seen: &mut UnboundedReceiver<livekit::RoomEvent>,
+    identity: &str,
+    limit: Duration,
+) -> bool {
+    tokio::time::timeout(limit, async {
+        while let Some(ev) = seen.recv().await {
+            if let livekit::RoomEvent::TrackPublished { participant, .. } = ev {
+                if participant.identity().as_str() == identity {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_mic_mutes_the_published_track_even_after_a_full_reconnect() {
+    let Some(url) = server_url("set_mic_mutes_the_published_track_even_after_a_full_reconnect")
+    else {
+        return;
+    };
+    let room = room_name("republish");
+    // Observador cru do SDK: ve o mute da faixa de A como a sala ve.
+    let (observer, mut seen) = livekit::Room::connect(
+        &url,
+        &token(&room, "observer"),
+        livekit::RoomOptions::default(),
+    )
+    .await
+    .expect("observador conecta");
+    let mut a = join(&url, &room, "gamer-a", false).await;
+    assert!(
+        wait_for_publication(&mut seen, "gamer-a", Duration::from_secs(10)).await,
+        "o observador devia ver a faixa de A"
+    );
+
+    // Antes da reconexao: prova que o observador enxerga o mute.
+    a.session.set_mic(false);
+    assert!(
+        wait_for_mute(&mut seen, "gamer-a", true, Duration::from_secs(5)).await,
+        "antes da reconexao a sala devia ver a faixa silenciada"
+    );
+    a.session.set_mic(true);
+    assert!(
+        wait_for_mute(&mut seen, "gamer-a", false, Duration::from_secs(5)).await,
+        "antes da reconexao a sala devia ver a faixa religada"
+    );
+
+    // Reconexao completa: o SDK republica a mesma faixa com outro sid.
+    a.session
+        .simulate_full_reconnect()
+        .await
+        .expect("simular reconexao completa");
+    let back = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut reconnecting = false;
+        while let Some(ev) = a.events.recv().await {
+            match ev {
+                EngineEvent::Reconnecting => reconnecting = true,
+                EngineEvent::Connected if reconnecting => return true,
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(back, "A devia anunciar Reconnecting e depois Connected");
+    assert!(
+        wait_for_publication(&mut seen, "gamer-a", Duration::from_secs(10)).await,
+        "o observador devia ver a faixa republicada"
+    );
+
+    a.session.set_mic(false);
+    assert!(
+        wait_for_mute(&mut seen, "gamer-a", true, Duration::from_secs(5)).await,
+        "depois da reconexao completa a sala devia ver a faixa silenciada"
+    );
+    a.session.set_mic(true);
+    assert!(
+        wait_for_mute(&mut seen, "gamer-a", false, Duration::from_secs(5)).await,
+        "depois da reconexao completa a sala devia ver a faixa religada"
+    );
+
+    a.session.leave().await;
+    let _ = observer.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn speakers_event_names_the_identity_that_talks() {
     let Some(url) = server_url("speakers_event_names_the_identity_that_talks") else {

@@ -26,5 +26,7 @@ log = "0.4"
 
 [dev-dependencies]
 voice-chat = { path = ".", features = ["test-io"] }
+# Observador cru da sala nos testes ao vivo (ve o mute da faixa como a sala ve).
+livekit = { version = "=0.13.0", default-features = false, features = ["native", "rustls-tls-webpki-roots"] }
 livekit-api = { version = "0.12.1", default-features = false, features = ["access-token"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
