@@ -4,10 +4,14 @@
 //! Jogo e voz chegam aqui com latencias diferentes ate a caixa: o som do jogo
 //! entra pelo gancho antes da fila do sumidouro dele (cerca de 125 ms), a voz
 //! entra na hora da mistura, antes dos ~40 ms que a reproducao guarda a
-//! frente. O AEC3 acha um atraso so para a referencia inteira e o filtro dele
-//! cobre cerca de 52 ms; somar as duas sem alinhar deixa um dos ecos fora. Por
-//! isso cada fila segura o seu componente (`set_hold_ms`) pela diferenca, de
-//! modo que os dois saiam na caixa o mesmo tempo depois de sair daqui.
+//! frente. O AEC3 acha um atraso so para a referencia inteira, entao cada fila
+//! segura o seu componente (`set_hold_ms`) pela diferenca, de modo que os dois
+//! saiam na caixa o mesmo tempo depois de sair daqui.
+//!
+//! Os dois saem em canais separados, intercalados (jogo no canal 0, voz no 1),
+//! e nao somados: o AEC3 tem um filtro linear por canal de referencia, e um
+//! erro de poucos ms na latencia medida custa bem menos assim do que numa soma
+//! (as medidas estao no historico, R-T3c).
 
 use crate::{FRAME, RATE};
 use std::collections::VecDeque;
@@ -30,6 +34,14 @@ const REGULATE_FRAMES: usize = 50;
 const SPARE_TOLERANCE: usize = 20 * PER_MS;
 const SPARE_KEEP: usize = 10 * PER_MS;
 const PER_MS: usize = RATE as usize / 1000;
+
+/// Canais da referencia, intercalados.
+pub const REF_CHANNELS: usize = 2;
+pub const GAME_CHANNEL: usize = 0;
+pub const VOICE_CHANNEL: usize = 1;
+/// Amostras de um quadro de 10 ms da referencia, os dois canais.
+pub const REF_FRAME: usize = FRAME * REF_CHANNELS;
+pub type RefFrame = [i16; REF_FRAME];
 
 struct Queue {
     samples: VecDeque<i16>,
@@ -67,11 +79,13 @@ impl Queue {
         self.spare_min = usize::MAX;
     }
 
-    /// Soma no quadro o que passou da espera; o que faltar e silencio.
-    fn pop_into(&mut self, acc: &mut [i32; FRAME]) {
+    /// Poe no canal `channel` do quadro o que passou da espera; o que faltar
+    /// fica como esta (silencio).
+    fn pop_into(&mut self, out: &mut RefFrame, channel: usize) {
         let n = FRAME.min(self.samples.len().saturating_sub(self.hold));
-        for (a, s) in acc.iter_mut().zip(self.samples.drain(..n)) {
-            *a += i32::from(s);
+        let slots = out.iter_mut().skip(channel).step_by(REF_CHANNELS);
+        for (slot, s) in slots.zip(self.samples.drain(..n)) {
+            *slot = s;
         }
         let spare = self.samples.len().saturating_sub(self.hold);
         self.spare_min = self.spare_min.min(spare);
@@ -110,7 +124,7 @@ impl Reference {
         self.voice.push(mono_48k);
     }
 
-    /// Quanto cada componente espera aqui antes de entrar na soma, em ms (ate
+    /// Quanto cada componente espera aqui antes de sair, em ms (ate
     /// `MAX_HOLD_MS`). Vale de imediato.
     pub fn set_hold_ms(&mut self, game_ms: usize, voice_ms: usize) {
         let game = game_ms.min(MAX_HOLD_MS) * PER_MS;
@@ -123,22 +137,23 @@ impl Reference {
         }
     }
 
-    /// Proximo quadro de 10 ms: soma saturada de jogo e voz, cada um depois da
-    /// propria espera; o que faltar em qualquer das duas filas conta como
-    /// silencio. Jogo e voz chegam em lotes e em relogios diferentes do
+    /// Proximo quadro de 10 ms, intercalado: jogo no `GAME_CHANNEL`, voz no
+    /// `VOICE_CHANNEL`, cada um depois da propria espera e sem mexer no valor
+    /// (nada e somado, nada satura). O que faltar numa fila e silencio so no
+    /// canal dela. Jogo e voz chegam em lotes e em relogios diferentes do
     /// microfone; a cada `REGULATE_FRAMES` a folga que sobrou a janela inteira
     /// sai, para o atraso de cada fila voltar a ser a espera dela.
-    pub fn pop_frame(&mut self) -> [i16; FRAME] {
-        let mut acc = [0i32; FRAME];
-        self.game.pop_into(&mut acc);
-        self.voice.pop_into(&mut acc);
+    pub fn pop_frame(&mut self) -> RefFrame {
+        let mut out = [0i16; REF_FRAME];
+        self.game.pop_into(&mut out, GAME_CHANNEL);
+        self.voice.pop_into(&mut out, VOICE_CHANNEL);
         self.frames += 1;
         if self.frames == REGULATE_FRAMES {
             self.frames = 0;
             self.game.regulate();
             self.voice.regulate();
         }
-        acc.map(|v| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
+        out
     }
 }
 
@@ -212,18 +227,32 @@ impl Default for Aligner {
 mod tests {
     use super::*;
 
+    /// As amostras de um canal do quadro intercalado.
+    fn channel(f: &RefFrame, ch: usize) -> Vec<i16> {
+        f.iter().skip(ch).step_by(REF_CHANNELS).copied().collect()
+    }
+
     #[test]
-    fn reference_mixes_game_and_voice_with_saturation() {
+    fn game_and_voice_keep_their_own_channel_at_full_scale() {
         let mut r = Reference::new();
+        // Nada e somado: dois componentes altos nao estouram um ao outro.
         r.push_game(&[30_000; FRAME]);
         r.push_voice(&[30_000; FRAME]);
-        assert!(r.pop_frame().iter().all(|&s| s == i16::MAX));
-        r.push_game(&[-30_000; FRAME]);
-        r.push_voice(&[-30_000; FRAME]);
-        assert!(r.pop_frame().iter().all(|&s| s == i16::MIN));
+        let f = r.pop_frame();
+        assert!(channel(&f, GAME_CHANNEL).iter().all(|&s| s == 30_000));
+        assert!(channel(&f, VOICE_CHANNEL).iter().all(|&s| s == 30_000));
+        // O fundo de escala de cada canal passa como esta.
+        r.push_game(&[i16::MIN; FRAME]);
+        r.push_voice(&[i16::MAX; FRAME]);
+        let f = r.pop_frame();
+        assert!(channel(&f, GAME_CHANNEL).iter().all(|&s| s == i16::MIN));
+        assert!(channel(&f, VOICE_CHANNEL).iter().all(|&s| s == i16::MAX));
+        // Intercalado: jogo, voz, jogo, voz.
         r.push_game(&[100; FRAME]);
         r.push_voice(&[23; FRAME]);
-        assert!(r.pop_frame().iter().all(|&s| s == 123));
+        let f = r.pop_frame();
+        assert_eq!(f.len(), FRAME * 2);
+        assert_eq!(f[..4], [100, 23, 100, 23]);
     }
 
     #[test]
@@ -234,7 +263,7 @@ mod tests {
         let input: Vec<i16> = (0..cap + 100 * 48).map(|i| (i % 30_000) as i16).collect();
         r.push_game(&input);
         let first = r.pop_frame();
-        assert_eq!(first[0], input[100 * 48]);
+        assert_eq!(channel(&first, GAME_CHANNEL)[0], input[100 * 48]);
         let mut popped = 1;
         while r.pop_frame().iter().any(|&s| s != 0) {
             popped += 1;
@@ -242,10 +271,11 @@ mod tests {
         assert!(popped <= MAX_REF_MS / 10);
     }
 
-    /// Onde a marca `value` saiu, em amostras desde o quadro `pushed_at`.
-    fn lag(frames: &[[i16; FRAME]], pushed_at: usize, value: i16) -> Option<usize> {
+    /// Onde a marca `value` saiu no canal `ch`, em amostras desde o quadro
+    /// `pushed_at`.
+    fn lag(frames: &[RefFrame], pushed_at: usize, ch: usize, value: i16) -> Option<usize> {
         frames.iter().enumerate().find_map(|(k, f)| {
-            let i = f.iter().position(|&s| s == value)?;
+            let i = channel(f, ch).iter().position(|&s| s == value)?;
             Some((k - pushed_at) * FRAME + i)
         })
     }
@@ -258,7 +288,7 @@ mod tests {
         frames: usize,
         mark: usize,
         mut extra: impl FnMut(usize, &mut Reference),
-    ) -> Vec<[i16; FRAME]> {
+    ) -> Vec<RefFrame> {
         let mut out = Vec::new();
         for k in 0..frames {
             let mut g = [0i16; FRAME];
@@ -280,8 +310,8 @@ mod tests {
         let mut r = Reference::new();
         r.set_hold_ms(100, 0);
         let out = lockstep(&mut r, 40, 5, |_, _| {});
-        assert_eq!(lag(&out, 5, 7), Some(1));
-        assert_eq!(lag(&out, 5, 1000), Some(100 * 48));
+        assert_eq!(lag(&out, 5, VOICE_CHANNEL, 7), Some(1));
+        assert_eq!(lag(&out, 5, GAME_CHANNEL, 1000), Some(100 * 48));
     }
 
     #[test]
@@ -295,8 +325,8 @@ mod tests {
                 r.push_game(&[0; 15 * FRAME]);
             }
         });
-        assert_eq!(lag(&out, 150, 7), Some(1));
-        let game = lag(&out, 150, 1000).expect("marca do jogo");
+        assert_eq!(lag(&out, 150, VOICE_CHANNEL, 7), Some(1));
+        let game = lag(&out, 150, GAME_CHANNEL, 1000).expect("marca do jogo");
         assert!(
             (100 * 48..=100 * 48 + SPARE_KEEP).contains(&game),
             "jogo saiu {game} amostras depois; a espera devia voltar a 100 ms"
@@ -311,16 +341,16 @@ mod tests {
         // Espera menor: a diferenca sai de uma vez, nada de esperar a regulagem.
         r.set_hold_ms(40, 0);
         out.extend(lockstep(&mut r, 20, 0, |_, _| {}));
-        assert_eq!(lag(&out, 20, 1000), Some(40 * 48));
+        assert_eq!(lag(&out, 20, GAME_CHANNEL, 1000), Some(40 * 48));
         // Espera maior: a fila segura o jogo e a voz segue igual.
         r.set_hold_ms(150, 0);
         let more = lockstep(&mut r, 30, 0, |_, _| {});
-        assert_eq!(lag(&more, 0, 1000), Some(150 * 48));
-        assert_eq!(lag(&more, 0, 7), Some(1));
+        assert_eq!(lag(&more, 0, GAME_CHANNEL, 1000), Some(150 * 48));
+        assert_eq!(lag(&more, 0, VOICE_CHANNEL, 7), Some(1));
         // A voz tambem pode ser a que espera.
         r.set_hold_ms(0, 30);
         let voice = lockstep(&mut r, 30, 10, |_, _| {});
-        assert_eq!(lag(&voice, 10, 7), Some(30 * 48 + 1));
+        assert_eq!(lag(&voice, 10, VOICE_CHANNEL, 7), Some(30 * 48 + 1));
     }
 
     #[test]
@@ -376,12 +406,23 @@ mod tests {
     }
 
     #[test]
-    fn reference_gives_silence_when_empty() {
+    fn each_channel_is_silent_where_its_queue_ran_out() {
         let mut r = Reference::new();
-        assert_eq!(r.pop_frame(), [0i16; FRAME]);
+        assert_eq!(r.pop_frame(), [0i16; REF_FRAME]);
+        // Jogo curto, voz cheia: so o fim do canal do jogo fica em silencio.
         r.push_game(&[9; 10]);
+        r.push_voice(&[5; FRAME]);
         let f = r.pop_frame();
-        assert_eq!(&f[..10], &[9; 10]);
-        assert!(f[10..].iter().all(|&s| s == 0));
+        let game = channel(&f, GAME_CHANNEL);
+        assert_eq!(&game[..10], &[9; 10]);
+        assert!(game[10..].iter().all(|&s| s == 0));
+        assert!(channel(&f, VOICE_CHANNEL).iter().all(|&s| s == 5));
+        // Sem jogo nenhum, a voz sai no canal dela do mesmo jeito.
+        r.push_voice(&[5; 10]);
+        let f = r.pop_frame();
+        assert!(channel(&f, GAME_CHANNEL).iter().all(|&s| s == 0));
+        let voice = channel(&f, VOICE_CHANNEL);
+        assert_eq!(&voice[..10], &[5; 10]);
+        assert!(voice[10..].iter().all(|&s| s == 0));
     }
 }
