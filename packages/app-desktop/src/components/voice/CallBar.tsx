@@ -1,6 +1,6 @@
 import { Avatar, Button, Caption1, Tooltip, makeStyles, tokens } from '@fluentui/react-components'
 import { CallEndRegular, FlagRegular } from '@fluentui/react-icons'
-import { useState, type JSX } from 'react'
+import { useEffect, type JSX } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useInPlay, useOtherPerson } from '../../hooks/useVoice'
 import { sysToast } from '../../lib/toast'
@@ -8,7 +8,7 @@ import { TOOLTIP_POSITION } from '../../lib/tooltip'
 import { voiceErrorKey } from '../../lib/voiceErrors'
 import { selectInCall, useVoiceStore } from '../../stores/useVoiceStore'
 import { useToastStore } from '../../stores/useToastStore'
-import { CallReportDialog } from './CallReportDialog'
+import { CallReportHost } from './CallReportDialog'
 import { MicButton } from './MicButton'
 
 const useStyles = makeStyles({
@@ -47,9 +47,34 @@ export function CallBar(): JSX.Element | null {
   const status = useVoiceStore((st) => st.status)
   const other = useOtherPerson()
   const push = useToastStore((st) => st.push)
-  const [reporting, setReporting] = useState(false)
+  const lastOther = useVoiceStore((st) => st.lastOther)
 
-  if (inPlay || !inCall || !other) return null
+  useEffect(() => {
+    if (inCall && other) useVoiceStore.getState().setLastOther(other)
+  }, [inCall, other])
+
+  if (inPlay) return null
+  if (!inCall || !other) {
+    // Acabou a ligação: Denunciar segue ao alcance enquanto o estado "acabou" aparece.
+    return (
+      <>
+        {status.phase === 'ended' && lastOther && (
+          <div className={s.bar} role="status" data-testid="call-ended-bar">
+            <span>{t('voice.ended')} @{lastOther.username}</span>
+            <Button
+              appearance="subtle"
+              icon={<FlagRegular />}
+              data-testid="call-ended-report"
+              onClick={() => useVoiceStore.getState().openReport(lastOther.username)}
+            >
+              {t('voice.report')}
+            </Button>
+          </div>
+        )}
+        <CallReportHost />
+      </>
+    )
+  }
   const calling = status.phase === 'outgoing' || status.phase === 'connecting'
   const otherSpeaking = status.speaking.includes(other.alvaId)
 
@@ -78,7 +103,7 @@ export function CallBar(): JSX.Element | null {
             aria-label={t('voice.report')}
             data-testid="call-bar-report"
             icon={<FlagRegular />}
-            onClick={() => setReporting(true)}
+            onClick={() => useVoiceStore.getState().openReport(other.username)}
           />
         </Tooltip>
         <Button
@@ -97,11 +122,7 @@ export function CallBar(): JSX.Element | null {
           {t('voice.hangup')}
         </Button>
       </div>
-      <CallReportDialog
-        open={reporting}
-        username={other.username}
-        onClose={() => setReporting(false)}
-      />
+      <CallReportHost />
     </>
   )
 }

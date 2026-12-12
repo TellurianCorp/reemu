@@ -1,7 +1,9 @@
 import { Avatar, Caption1, makeStyles, tokens } from '@fluentui/react-components'
+import { useQuery } from '@tanstack/react-query'
 import type { JSX } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useOtherPerson } from '../../hooks/useVoice'
+import { getNetplaySettings } from '../../lib/tauri'
 import { selectInMatch, useNetplayStore } from '../../stores/useNetplayStore'
 import { selectInCall, useVoiceStore } from '../../stores/useVoiceStore'
 import { CallButton } from './CallButton'
@@ -43,8 +45,15 @@ export function NetplayVoiceHud(): JSX.Element | null {
   const speaking = useVoiceStore((st) => st.status.speaking)
   const inCall = useVoiceStore(selectInCall)
   const other = useOtherPerson()
+  // Segue a barra do netplay: com ela escondida, F7 e o menu de pausa mandam.
+  const settings = useQuery({
+    queryKey: ['netplay-settings'],
+    queryFn: getNetplaySettings,
+    retry: false,
+  })
 
   if (!inMatch || phase === 'disabled') return null
+  if (settings.isLoading || (settings.data && !settings.data.showHud)) return null
 
   if (inCall && other) {
     const otherSpeaking = speaking.includes(other.alvaId)

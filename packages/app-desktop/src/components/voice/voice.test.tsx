@@ -375,7 +375,7 @@ describe('voice screens', () => {
       expect(q('call-bar')?.querySelector('[data-speaking="true"]')).not.toBeNull()
       await click(q('call-bar-report'))
       const send = q('voice-report-send') as HTMLButtonElement
-      expect(send.disabled).toBe(true)
+      expect(send.disabled).toBe(false)
       const area = document.querySelector('textarea') as HTMLTextAreaElement
       await act(async () => {
         const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
@@ -385,8 +385,94 @@ describe('voice screens', () => {
       await click(q('voice-report-send'))
       expect(mocks.voiceReport).toHaveBeenCalledWith('harassment', 'xingou o tempo todo')
       expect(q('voice-report-done')).not.toBeNull()
+      expect(q('voice-also-block')?.textContent).toContain('site')
       await click(q('voice-also-block'))
       expect(mocks.alvanistaOpenUser).toHaveBeenCalledWith('fulano')
+    })
+
+    const activeStatus = () =>
+      status({
+        phase: 'active',
+        call: { ...call('active'), caller: person('me'), callee: person('fulano') },
+      })
+    const typeDescription = async (text: string) => {
+      const area = document.querySelector('textarea') as HTMLTextAreaElement
+      await act(async () => {
+        const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+        set.call(area, text)
+        area.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+    }
+    const pickReason = async (value: string) => {
+      const sel = document.querySelector(
+        '[data-testid="voice-report-dialog"] select',
+      ) as HTMLSelectElement
+      await act(async () => {
+        sel.value = value
+        sel.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+    }
+
+    it('needs a description only when the reason is "other"', async () => {
+      useVoiceStore.setState({ status: activeStatus() })
+      mocks.voiceReport.mockResolvedValue(undefined)
+      await mount(<CallBar />)
+      await click(q('call-bar-report'))
+      expect((q('voice-report-send') as HTMLButtonElement).disabled).toBe(false)
+      await pickReason('other')
+      expect((q('voice-report-send') as HTMLButtonElement).disabled).toBe(true)
+      await typeDescription('detalhe')
+      expect((q('voice-report-send') as HTMLButtonElement).disabled).toBe(false)
+      await pickReason('spam')
+      await typeDescription('')
+      await click(q('voice-report-send'))
+      expect(mocks.voiceReport).toHaveBeenCalledWith('spam', '')
+    })
+
+    it('shows report-specific text when the report fails', async () => {
+      useVoiceStore.setState({ status: activeStatus() })
+      mocks.voiceReport.mockRejectedValue('report_limit_reached')
+      await mount(<CallBar />)
+      await click(q('call-bar-report'))
+      await click(q('voice-report-send'))
+      const toasts = useToastStore.getState().queue.map((t) => t.message)
+      expect(toasts).toEqual(['Você atingiu o limite de denúncias. Tente de novo mais tarde.'])
+    })
+
+    it('a report opened during the call survives the hang-up and still sends', async () => {
+      useVoiceStore.setState({ status: activeStatus() })
+      mocks.voiceReport.mockResolvedValue(undefined)
+      await mount(<CallBar />)
+      await click(q('call-bar-report'))
+      await pickReason('other')
+      await typeDescription('xingou o tempo todo')
+      await act(async () => {
+        useVoiceStore.getState().setStatus(status({ phase: 'ended', endedReason: 'hangup' }))
+      })
+      expect(q('call-bar')).toBeNull()
+      expect((document.querySelector('textarea') as HTMLTextAreaElement).value).toBe(
+        'xingou o tempo todo',
+      )
+      await click(q('voice-report-send'))
+      expect(mocks.voiceReport).toHaveBeenCalledWith('other', 'xingou o tempo todo')
+      expect(q('voice-report-done')).not.toBeNull()
+    })
+
+    it('after a hang-up Denunciar is still offered while the ended state shows', async () => {
+      useVoiceStore.setState({ status: activeStatus() })
+      mocks.voiceCallHangup.mockResolvedValue(status({ phase: 'ended', endedReason: 'hangup' }))
+      mocks.voiceReport.mockResolvedValue(undefined)
+      await mount(<CallBar />)
+      await click(q('call-bar-hangup'))
+      expect(q('call-bar')).toBeNull()
+      expect(q('call-ended-bar')?.textContent).toContain('@fulano')
+      await click(q('call-ended-report'))
+      await click(q('voice-report-send'))
+      expect(mocks.voiceReport).toHaveBeenCalledWith('harassment', '')
+      await act(async () => {
+        useVoiceStore.getState().setStatus(status({}))
+      })
+      expect(q('call-ended-bar')).toBeNull()
     })
 
     it('mutes from the bar and hangs up', async () => {

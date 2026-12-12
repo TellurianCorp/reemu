@@ -16,9 +16,10 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { alvanistaOpenUser, voiceReport } from '../../lib/tauri'
 import { sysToast } from '../../lib/toast'
-import { voiceErrorKey } from '../../lib/voiceErrors'
+import { voiceReportErrorKey } from '../../lib/voiceErrors'
 import { useModalButtonStyles } from '../../styles/buttons'
 import { useToastStore } from '../../stores/useToastStore'
+import { useVoiceStore } from '../../stores/useVoiceStore'
 
 const REASONS = ['harassment', 'inappropriate', 'spam', 'other'] as const
 
@@ -31,6 +32,18 @@ const useStyles = makeStyles({
  * @fulano também": o app não tem bloqueio próprio, então leva ao perfil no
  * site, onde o bloqueio mora.
  */
+/** A denúncia, aberta pelo estado do store: vive além da ligação. */
+export function CallReportHost() {
+  const report = useVoiceStore((s) => s.report)
+  return (
+    <CallReportDialog
+      open={report.open}
+      username={report.username}
+      onClose={() => useVoiceStore.getState().closeReport()}
+    />
+  )
+}
+
 export function CallReportDialog({
   open,
   username,
@@ -61,7 +74,7 @@ export function CallReportDialog({
       await voiceReport(reason, description.trim())
       setDone(true)
     } catch (e) {
-      push(sysToast(t(voiceErrorKey(e)), 'Error'))
+      push(sysToast(t(voiceReportErrorKey(e)), 'Error'))
     } finally {
       setSending(false)
     }
@@ -89,7 +102,14 @@ export function CallReportDialog({
                     ))}
                   </Select>
                 </Field>
-                <Field label={t('voice.reportDescription')}>
+                <Field
+                  label={t('voice.reportDescription')}
+                  validationMessage={
+                    reason === 'other' && description.trim() === ''
+                      ? t('voice.errors.reportDescriptionRequired')
+                      : undefined
+                  }
+                >
                   <Textarea
                     value={description}
                     maxLength={1000}
@@ -124,7 +144,7 @@ export function CallReportDialog({
                 <Button
                   appearance="primary"
                   data-testid="voice-report-send"
-                  disabled={sending || description.trim() === ''}
+                  disabled={sending || (reason === 'other' && description.trim() === '')}
                   onClick={() => void send()}
                 >
                   {t('voice.reportSend')}

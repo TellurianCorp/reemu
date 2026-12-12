@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { voiceErrorKey } from './voiceErrors'
+import { voiceErrorKey, voiceReportErrorKey } from './voiceErrors'
 
 describe('voiceErrorKey', () => {
   it('maps each code to its text', () => {
@@ -21,5 +21,16 @@ describe('voiceErrorKey', () => {
   it('reports a call that ended meanwhile only when answering', () => {
     expect(voiceErrorKey('not_ringing', { answering: true })).toBe('voice.callEndedMeanwhile')
     expect(voiceErrorKey('not_ringing')).toBe('voice.errors.failed')
+  })
+})
+
+describe('voiceReportErrorKey', () => {
+  it('has its own text for each report failure', () => {
+    expect(voiceReportErrorKey('description_required')).toBe('voice.errors.reportDescriptionRequired')
+    expect(voiceReportErrorKey('report_limit_reached')).toBe('voice.errors.reportLimit')
+    expect(voiceReportErrorKey('reports_unavailable')).toBe('voice.errors.reportUnavailable')
+    expect(voiceReportErrorKey('invalid_reason')).toBe('voice.errors.reportFailed')
+    expect(voiceReportErrorKey('busy')).toBe('voice.errors.reportFailed')
+    expect(voiceReportErrorKey(undefined)).toBe('voice.errors.reportFailed')
   })
 })

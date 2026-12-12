@@ -7,6 +7,7 @@ import {
   voiceCanCall,
   voicePrefsSet,
   voiceSetMic,
+  type VoicePersonDto,
   type VoiceStatusDto,
 } from '../lib/tauri'
 
@@ -29,6 +30,13 @@ export interface VoiceStore {
   /** A preferência da conta (D387); a leitura vem do servidor. */
   autoNetplay: boolean
   setStatus: (s: VoiceStatusDto) => void
+  /** A denúncia aberta: mora aqui para sobreviver ao fim da ligação. */
+  report: { open: boolean; username: string }
+  openReport: (username: string) => void
+  closeReport: () => void
+  /** Quem estava do outro lado na última ligação em curso. */
+  lastOther: VoicePersonDto | null
+  setLastOther: (p: VoicePersonDto | null) => void
   setAutoNetplayLocal: (on: boolean) => void
   /** Cada ação devolve `null` quando deu certo, ou o código curto da falha. */
   start: (alvaId: string) => Promise<string | null>
@@ -53,6 +61,11 @@ export const useVoiceStore = create<VoiceStore>((set) => {
     status: INITIAL_VOICE_STATUS,
     autoNetplay: false,
     setStatus: (status) => set({ status }),
+    report: { open: false, username: '' },
+    openReport: (username) => set({ report: { open: true, username } }),
+    closeReport: () => set((s) => ({ report: { ...s.report, open: false } })),
+    lastOther: null,
+    setLastOther: (lastOther) => set({ lastOther }),
     setAutoNetplayLocal: (autoNetplay) => set({ autoNetplay }),
     start: (alvaId) => run(() => voiceCallStart(alvaId)),
     accept: () => run(voiceCallAccept),

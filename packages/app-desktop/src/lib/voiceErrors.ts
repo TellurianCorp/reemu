@@ -30,3 +30,18 @@ export function voiceErrorKey(
 
 /** `voice_disabled` não é erro para mostrar: a fase "disabled" esconde a voz. */
 export const isSilentVoiceError = (code: unknown) => code === 'voice_disabled'
+
+export type VoiceReportErrorKey =
+  | 'voice.errors.reportDescriptionRequired'
+  | 'voice.errors.reportLimit'
+  | 'voice.errors.reportUnavailable'
+  | 'voice.errors.reportFailed'
+
+/** Falhas do envio da denúncia: texto próprio, não o da ligação. */
+export function voiceReportErrorKey(code: unknown): VoiceReportErrorKey {
+  const c = typeof code === 'string' ? code : code instanceof Error ? code.message : ''
+  if (c === 'description_required') return 'voice.errors.reportDescriptionRequired'
+  if (c === 'report_limit_reached') return 'voice.errors.reportLimit'
+  if (c === 'reports_unavailable') return 'voice.errors.reportUnavailable'
+  return 'voice.errors.reportFailed'
+}

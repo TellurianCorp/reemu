@@ -227,7 +227,17 @@ describe('NetplayHud', () => {
     ).toBe('off')
   })
 
-  it('offers to call the partner when there is no call, even with the HUD hidden', async () => {
+  it('offers to call the partner when there is no call', async () => {
+    useNetplayStore.setState({
+      status: { ...INITIAL_NETPLAY_STATUS, phase: 'running', peer: person('fulano') },
+    })
+    useVoiceStore.setState({ status: { ...INITIAL_VOICE_STATUS, phase: 'idle' } })
+    await mountHud()
+    const voice = host.querySelector<HTMLElement>('[data-testid="netplay-voice-hud"]')
+    expect(voice?.textContent).toContain('Ligar para @fulano')
+  })
+
+  it('shows nothing voice-related in play when show_hud is off', async () => {
     mocks.getNetplaySettings.mockResolvedValue({
       inputDelay: 0,
       relayOnly: false,
@@ -236,10 +246,11 @@ describe('NetplayHud', () => {
     useNetplayStore.setState({
       status: { ...INITIAL_NETPLAY_STATUS, phase: 'running', peer: person('fulano') },
     })
-    useVoiceStore.setState({ status: { ...INITIAL_VOICE_STATUS, phase: 'idle' } })
+    useVoiceStore.setState({
+      status: { ...INITIAL_VOICE_STATUS, phase: 'active', call: activeCall, micOn: true },
+    })
     await mountHud()
-    const voice = host.querySelector<HTMLElement>('[data-testid="netplay-voice-hud"]')
-    expect(voice?.textContent).toContain('Ligar para @fulano')
+    expect(host.querySelector('[data-testid="netplay-voice-hud"]')).toBeNull()
   })
 
   it('draws no voice when the voice is disabled', async () => {
