@@ -39,6 +39,8 @@ struct FakeApi {
     active: Mutex<Active>,
     active_gate: Mutex<Option<Arc<Notify>>>,
     hangup: Mutex<Result<(), String>>,
+    hangup_gate: Mutex<Option<Arc<Notify>>>,
+    hangup_started: Arc<Notify>,
 }
 
 impl FakeApi {
@@ -50,6 +52,8 @@ impl FakeApi {
             active: Mutex::new(Ok((None, None))),
             active_gate: Mutex::new(None),
             hangup: Mutex::new(Ok(())),
+            hangup_gate: Mutex::new(None),
+            hangup_started: Arc::new(Notify::new()),
         })
     }
 
@@ -88,7 +92,15 @@ impl VoiceApi for FakeApi {
     fn hangup<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>> {
         self.record(format!("hangup:{id}"));
         let r = self.hangup.lock().unwrap().clone();
-        Box::pin(async move { r })
+        let gate = self.hangup_gate.lock().unwrap().clone();
+        let started = Arc::clone(&self.hangup_started);
+        Box::pin(async move {
+            started.notify_one();
+            if let Some(g) = gate {
+                g.notified().await;
+            }
+            r
+        })
     }
     fn active(&self) -> BoxFuture<'_, Active> {
         self.record("active".into());
@@ -887,10 +899,6 @@ async fn a_start_or_accept_during_a_slow_leave_is_refused_then_allowed() {
     assert_eq!(r.state.accept().await.unwrap_err(), "busy");
     r.state.decline().await.unwrap();
     assert_eq!(r.state.start("alva_b").await.unwrap_err(), "busy");
-    // Entrar sozinho tambem espera.
-    server_has_active(&r, "auto1");
-    r.state.on_frame(&answered("auto1", "netplay_auto")).await;
-    assert_eq!(r.link.joins.load(Ordering::SeqCst), 1);
     gate.notify_one();
     r.state.settle().await;
     r.state.start("alva_b").await.unwrap();
@@ -1009,4 +1017,109 @@ async fn a_netplay_auto_answered_frame_twice_joins_once() {
     r.drain_events().await;
     assert_eq!(r.link.joins.load(Ordering::SeqCst), 1);
     assert_eq!(r.state.status().phase, "active");
+}
+
+// --- Rodada de correcao 2 -----------------------------------------------------
+
+/// Reclama a vaga de uma ligacao automatica com o `active()` ainda lento.
+async fn claim_auto_with_slow_active(r: &Rig) -> Arc<Notify> {
+    server_has_active(r, "auto1");
+    let gate = Arc::new(Notify::new());
+    *r.api.active_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    r.state.on_frame(&answered("auto1", "netplay_auto")).await;
+    assert_eq!(r.state.status().phase, "connecting");
+    gate
+}
+
+#[tokio::test]
+async fn an_ended_frame_during_the_auto_claim_prevents_the_join() {
+    let r = rig();
+    let gate = claim_auto_with_slow_active(&r).await;
+    r.state.on_frame(&ended("auto1", "muted")).await;
+    gate.notify_one();
+    r.state.settle().await;
+    assert_eq!(r.link.joins.load(Ordering::SeqCst), 0);
+    let s = r.state.status();
+    assert_eq!(s.phase, "ended");
+    assert_eq!(s.ended_reason.as_deref(), Some("muted"));
+}
+
+#[tokio::test]
+async fn a_hangup_during_the_auto_claim_prevents_the_join_and_tells_the_server() {
+    let r = rig();
+    let gate = claim_auto_with_slow_active(&r).await;
+    r.state.hangup().await.unwrap();
+    gate.notify_one();
+    r.state.settle().await;
+    assert_eq!(r.link.joins.load(Ordering::SeqCst), 0);
+    assert!(r
+        .api
+        .log
+        .lock()
+        .unwrap()
+        .contains(&"hangup:auto1".to_owned()));
+    assert_eq!(r.state.status().phase, "ended");
+}
+
+#[tokio::test]
+async fn a_logout_during_the_auto_claim_prevents_the_join() {
+    let r = rig();
+    let gate = claim_auto_with_slow_active(&r).await;
+    r.state.on_account_ended().await;
+    gate.notify_one();
+    r.state.settle().await;
+    assert_eq!(r.link.joins.load(Ordering::SeqCst), 0);
+    assert_eq!(r.api.calls("hangup"), 1);
+    assert_eq!(r.state.status().phase, "ended");
+}
+
+#[tokio::test]
+async fn a_new_ring_during_the_logout_hangup_is_not_finished() {
+    let mut r = rig();
+    be_in_a_call(&mut r).await;
+    let gate = Arc::new(Notify::new());
+    *r.api.hangup_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let logout = {
+        let s = Arc::clone(&r.state);
+        tokio::spawn(async move { s.on_account_ended().await })
+    };
+    r.api.hangup_started.notified().await;
+    r.state.on_frame(&ringing("c2")).await;
+    gate.notify_one();
+    logout.await.unwrap();
+    r.state.settle().await;
+    let s = r.state.status();
+    assert_eq!(s.phase, "incoming");
+    assert_eq!(s.call.unwrap().id, "c2");
+}
+
+#[tokio::test]
+async fn an_auto_answered_frame_during_a_slow_leave_is_held_and_joined_once() {
+    let mut r = rig();
+    be_in_a_call(&mut r).await;
+    let gate = Arc::new(Notify::new());
+    *r.link.leave_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    r.state.on_frame(&ended("c1", "hangup")).await;
+    r.link.leave_started.notified().await;
+    server_has_active(&r, "auto1");
+    r.state.on_frame(&answered("auto1", "netplay_auto")).await;
+    assert_eq!(r.link.joins.load(Ordering::SeqCst), 1, "espera o leave");
+    gate.notify_one();
+    r.state.settle().await;
+    r.drain_events().await;
+    assert_eq!(r.link.joins.load(Ordering::SeqCst), 2);
+    assert_eq!(r.state.status().phase, "active");
+    assert_eq!(r.state.status().call.unwrap().id, "auto1");
+}
+
+#[tokio::test]
+async fn an_ended_frame_with_the_room_linked_but_not_yet_active_leaves() {
+    let mut r = rig();
+    be_in_a_call(&mut r).await;
+    // O vao entre `linked = true` e `mark_connected` nao se abre com os
+    // falsos (nao ha `await` nele): forca-se o estado.
+    r.state.lock().phase = super::Phase::Connecting;
+    r.state.on_frame_settled(&ended("c1", "hangup")).await;
+    assert_eq!(r.link.leaves.load(Ordering::SeqCst), 1);
+    assert_eq!(r.state.status().phase, "ended");
 }

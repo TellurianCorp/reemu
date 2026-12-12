@@ -325,6 +325,12 @@ struct Inner {
     /// Um `leave` roda: a vaga segue ocupada ate ele acabar, para um desmonte
     /// velho nunca soltar o gancho do jogo de uma sala nova.
     leaving: bool,
+    /// Uma ligacao automatica reclamada, ainda sem a `active()` de volta: o
+    /// id ja vale para um fim, um desligar ou a saida da conta.
+    claimed_id: Option<String>,
+    /// Quadro `netplay_auto` que chegou com um `leave` rodando: o ultimo fica
+    /// guardado e entra quando a vaga solta.
+    held_auto: Option<String>,
     pending_end: Option<PendingEnd>,
     /// `Disconnected` que chegou com o `join` ainda no meio.
     early_disconnect: Option<String>,
@@ -351,6 +357,8 @@ impl Inner {
             connecting: false,
             linked: false,
             leaving: false,
+            claimed_id: None,
+            held_auto: None,
             pending_end: None,
             early_disconnect: None,
             joined_cue: false,
@@ -386,6 +394,7 @@ impl Inner {
         self.connecting = false;
         self.linked = false;
         self.busy = false;
+        self.claimed_id = None;
         self.ring_gen += 1;
     }
 
@@ -411,10 +420,14 @@ impl Inner {
         self.early_disconnect = None;
         self.joined_cue = false;
         self.linked = false;
+        self.claimed_id = None;
     }
 
     fn call_id(&self) -> Option<&str> {
-        self.call.as_ref().map(|c| c.id.as_str())
+        self.call
+            .as_ref()
+            .map(|c| c.id.as_str())
+            .or(self.claimed_id.as_deref())
     }
 }
 
@@ -640,7 +653,13 @@ impl VoiceState {
 
     async fn finish_leave(&self) {
         self.link.leave().await;
-        self.update(|i| i.leaving = false);
+        let held = self.update(|i| {
+            i.leaving = false;
+            i.held_auto.take()
+        });
+        if let Some(id) = held {
+            self.on_answered(&id, "netplay_auto");
+        }
     }
 
     async fn teardown(&self, reason: Option<String>, error: Option<String>) {
@@ -821,6 +840,10 @@ impl VoiceState {
         // Quem liga: o outro lado atendeu. Ou a ligacao automatica do netplay,
         // que ja nasce ativa para os dois: nao toca, entra sozinha.
         let claimed = self.update(|i| {
+            if i.leaving && origin == "netplay_auto" && i.phase.is_free() {
+                i.held_auto = Some(call_id.to_owned());
+                return false;
+            }
             if i.busy || i.leaving {
                 return false;
             }
@@ -832,6 +855,7 @@ impl VoiceState {
             if auto {
                 i.last_call_id = Some(call_id.to_owned());
                 i.begin(Phase::Connecting, None);
+                i.claimed_id = Some(call_id.to_owned());
             } else {
                 i.phase = Phase::Connecting;
             }
@@ -885,7 +909,7 @@ impl VoiceState {
                     i.pending_end = Some(PendingEnd::Server(reason.to_owned()));
                     Act::Nothing
                 }
-                Phase::Active if i.linked => Act::Leave,
+                _ if i.linked => Act::Leave,
                 Phase::Outgoing | Phase::Incoming | Phase::Active | Phase::Connecting => {
                     i.finish(Some(reason.to_owned()), None);
                     Act::Done
@@ -1099,30 +1123,49 @@ impl VoiceState {
     /// no ar. Com o token ainda valendo, avisa o servidor primeiro; depois sai
     /// da sala e fecha o microfone.
     pub async fn on_account_ended(&self) {
-        let (id, phase) = self.update(|i| (i.call_id().map(str::to_owned), i.phase));
-        let Some(id) = id else { return };
-        match phase {
-            Phase::Incoming => {
-                self.stop_ring();
-                let _ = self.api.decline(&id).await;
-                self.update(|i| i.go_idle());
-            }
-            Phase::Outgoing | Phase::Connecting | Phase::Active => {
-                let _ = self.api.hangup(&id).await;
-                let deferred = self.update(|i| {
+        enum Act {
+            Nothing,
+            Decline(String),
+            Hangup { id: String, leave: bool },
+        }
+        // O estado muda antes de qualquer `await`: o que chegar durante a
+        // chamada ao servidor ja encontra a ligacao desfeita.
+        let act = self.update(|i| {
+            i.held_auto = None;
+            let Some(id) = i.call_id().map(str::to_owned) else {
+                return Act::Nothing;
+            };
+            match i.phase {
+                Phase::Incoming if !i.busy => {
+                    i.go_idle();
+                    Act::Decline(id)
+                }
+                Phase::Incoming | Phase::Outgoing | Phase::Connecting | Phase::Active => {
                     if i.busy || i.connecting {
                         i.pending_end = Some(PendingEnd::Local);
-                        true
+                        Act::Hangup { id, leave: false }
                     } else {
-                        false
+                        Act::Hangup { id, leave: true }
                     }
-                });
-                if !deferred {
-                    self.teardown(Some("hangup".to_owned()), None).await;
+                }
+                _ => Act::Nothing,
+            }
+        });
+        match act {
+            Act::Nothing => {}
+            Act::Decline(id) => {
+                self.link.stop_ring();
+                let _ = self.api.decline(&id).await;
+                log::info!("voice.account_ended");
+            }
+            Act::Hangup { id, leave } => {
+                let was = leave && self.begin_teardown(Some("hangup".to_owned()), None);
+                let _ = self.api.hangup(&id).await;
+                if was {
+                    self.finish_leave().await;
                 }
                 log::info!("voice.account_ended");
             }
-            _ => {}
         }
     }
 
