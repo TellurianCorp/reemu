@@ -1,7 +1,8 @@
 //! Motor de voz contra um `livekit-server --dev` local.
 //!
 //! Sobe com `REEMU_VOICE_TEST_URL=ws://127.0.0.1:7880` (chave `devkey`, segredo
-//! `secret`, os do modo dev). Sem a variavel, cada teste avisa que pulou e passa.
+//! `secret`, os do modo dev). Sem a variavel, cada teste escreve PULADO no stderr
+//! (fora da captura do libtest, aparece na saida normal do `cargo test`) e passa.
 //! O audio entra e sai pela costura `test_io` (feature `test-io`): uma fonte e
 //! um destino em memoria no lugar do `cpal`, com o mesmo caminho de
 //! processamento do aplicativo.
@@ -21,7 +22,12 @@ fn server_url(test: &str) -> Option<String> {
     match std::env::var("REEMU_VOICE_TEST_URL") {
         Ok(url) if !url.trim().is_empty() => Some(url),
         _ => {
-            eprintln!(
+            // Direto no stderr do processo: o libtest so captura `print!` e
+            // `eprint!`, entao o aviso aparece mesmo com o teste passando (sem
+            // ele, `cargo test` mostraria "ok" sem ter rodado nada).
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
                 "{test}: PULADO, sem REEMU_VOICE_TEST_URL (ex.: ws://127.0.0.1:7880 com livekit-server --dev)"
             );
             None
