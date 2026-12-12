@@ -372,6 +372,9 @@ fn run(mut output: Output, mut parts: PlayoutParts, stop: Receiver<()>) {
             }
             #[cfg(feature = "test-io")]
             Output::Test(test) => {
+                parts
+                    .latency_ms
+                    .store(test.sink.latency_ms, Ordering::Relaxed);
                 // O destino de teste "toca" em tempo real: um quadro a cada 10 ms.
                 let due = test.started.elapsed().as_millis() as u64 / 10;
                 if due > test.played + 50 {

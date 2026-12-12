@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Limite de seguranca: ~30 min em 48 kHz estereo 16-bit (~345 MB).
@@ -23,6 +23,9 @@ static LIVE_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIVE_HOOK: Mutex<Option<StreamAudioHook>> = Mutex::new(None);
 static VOICE_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static VOICE_HOOK: Mutex<Option<StreamAudioHook>> = Mutex::new(None);
+/// `NO_GAME_SINK`: nenhum sumidouro do jogo tocando.
+static GAME_OUTPUT_LATENCY_MS: AtomicU32 = AtomicU32::new(NO_GAME_SINK);
+const NO_GAME_SINK: u32 = u32::MAX;
 
 /// Registra ou remove um consumidor de áudio em tempo real (ex.: transmissão LAN
 /// para TV / Cast). Custo zero (um `AtomicBool::load(Relaxed)`) quando `None`.
@@ -50,6 +53,23 @@ pub fn set_voice_audio_hook(hook: Option<StreamAudioHook>) {
     let active = hook.is_some();
     *VOICE_HOOK.lock().unwrap_or_else(|p| p.into_inner()) = hook;
     VOICE_HOOK_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Quem toca o som do jogo (o `CpalAudioSink`) informa, a cada lote, quanto
+/// falta para as amostras que esta entregando a `push_game_samples` sairem na
+/// caixa de som: o que ja esta na fila dele mais a latencia da placa. `None`
+/// quando ele deixa de existir. Um atomico, sem trava, no caminho do audio.
+pub fn set_game_output_latency_ms(ms: Option<u32>) {
+    let v = ms.map_or(NO_GAME_SINK, |v| v.min(NO_GAME_SINK - 1));
+    GAME_OUTPUT_LATENCY_MS.store(v, Ordering::Relaxed);
+}
+
+/// A ultima latencia informada pelo sumidouro do jogo, em ms (ver
+/// `set_game_output_latency_ms`); `None` sem jogo tocando. A voz usa para
+/// alinhar o som do jogo com a voz recebida na referencia do eco.
+pub fn game_output_latency_ms() -> Option<u32> {
+    let v = GAME_OUTPUT_LATENCY_MS.load(Ordering::Relaxed);
+    (v != NO_GAME_SINK).then_some(v)
 }
 
 struct GameAudioWriter {
@@ -307,6 +327,19 @@ mod tests {
         // Com o mutex trancado por outra thread, o push sem gancho nao o toca.
         let _held = VOICE_HOOK.lock().unwrap();
         push_game_samples(&[1, 2], 48_000);
+    }
+
+    #[test]
+    fn game_output_latency_is_known_only_while_a_sink_reports_it() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_game_output_latency_ms(None);
+        assert_eq!(game_output_latency_ms(), None);
+        set_game_output_latency_ms(Some(130));
+        assert_eq!(game_output_latency_ms(), Some(130));
+        set_game_output_latency_ms(Some(0));
+        assert_eq!(game_output_latency_ms(), Some(0));
+        set_game_output_latency_ms(None);
+        assert_eq!(game_output_latency_ms(), None);
     }
 
     #[test]

@@ -30,6 +30,31 @@ pub(crate) struct TestSource {
 pub(crate) struct TestSink {
     pub(crate) played: Arc<Mutex<Vec<i16>>>,
     pub(crate) open: Arc<AtomicBool>,
+    /// Latencia de saida que o destino declara ao motor (ver
+    /// `TestIo::with_output_latency_ms`).
+    pub(crate) latency_ms: u32,
+}
+
+impl TestIo {
+    /// O destino declara ao motor que cada quadro sai na "caixa" `ms` depois
+    /// de tocado, como a fila e a placa de uma saida de verdade. O teste que
+    /// simula o eco da caixa atrasa o que tocou pelo mesmo tanto.
+    pub fn with_output_latency_ms(mut self, ms: u32) -> Self {
+        self.output.latency_ms = ms;
+        self
+    }
+}
+
+/// Faz o papel do sumidouro do jogo (`audio_desktop::CpalAudioSink`): declara
+/// a latencia ate a caixa e entrega o lote estereo ao gancho, pela mesma API.
+pub fn play_game(stereo: &[i16], core_rate: u32, latency_ms: u32) {
+    audio_desktop::tap::set_game_output_latency_ms(Some(latency_ms));
+    audio_desktop::tap::push_game_samples(stereo, core_rate);
+}
+
+/// O sumidouro do jogo deixou de existir.
+pub fn stop_game() {
+    audio_desktop::tap::set_game_output_latency_ms(None);
 }
 
 /// O "microfone": o teste empurra PCM mono 48 kHz no ritmo que quiser.
@@ -101,6 +126,7 @@ pub fn devices(game_hook: bool) -> (TestIo, TestInput, TestOutput) {
             output: TestSink {
                 played: Arc::clone(&played),
                 open: Arc::clone(&out_open),
+                latency_ms: 0,
             },
             game_hook,
         },
@@ -168,6 +194,49 @@ pub fn song(n: i64) -> f32 {
     0.8 * (bass + pad + lead + kick + snare + hat)
 }
 
+/// Fala sintetica, deterministica e funcao pura da amostra `n` a 48 kHz:
+/// silabas de 180 ms com respiro, voz com altura fixa por silaba (118 a
+/// 165 Hz) e harmonicos ate 4 kHz realcados perto de 700 e 1200 Hz, e chiado
+/// de consoante numa silaba em tres. Pico abaixo de 1. `n < 0` e silencio.
+pub fn talk(n: i64) -> f32 {
+    if n < 0 {
+        return 0.0;
+    }
+    let sr = RATE as f32;
+    let tau = std::f32::consts::TAU;
+    let syllable = i64::from(RATE) * 180 / 1000;
+    let idx = n / syllable;
+    let pos = (n % syllable) as f32 / syllable as f32;
+    let env = if pos < 0.15 {
+        pos / 0.15
+    } else if pos < 0.75 {
+        1.0
+    } else if pos < 0.9 {
+        (0.9 - pos) / 0.15
+    } else {
+        0.0
+    };
+    const PITCH: [f32; 7] = [120.0, 135.0, 150.0, 128.0, 165.0, 142.0, 118.0];
+    let f0 = PITCH[(idx % 7) as usize];
+    let t = (n % syllable) as f32 / sr;
+    let formant = |f: f32| {
+        1.0 + 2.0 * (-((f - 700.0) / 250.0).powi(2)).exp()
+            + 1.5 * (-((f - 1200.0) / 300.0).powi(2)).exp()
+    };
+    let mut voiced = 0.0;
+    let mut h = 1.0;
+    while h * f0 < 4000.0 {
+        voiced += (tau * f0 * h * t).sin() * formant(h * f0) / h;
+        h += 1.0;
+    }
+    let hiss = if idx % 3 == 2 && pos < 0.3 {
+        noise(n as u64) * 0.5
+    } else {
+        0.0
+    };
+    0.22 * env * (voiced * 0.5 + hiss)
+}
+
 /// Musica de chip no estilo do APU do NES, deterministica e funcao pura da
 /// amostra `n` a 48 kHz: melodia em pulso de 25% de ciclo, arpejo em onda
 /// quadrada (50%) e baixo em triangulo de 32 degraus, ondas cruas (com todos os
@@ -233,6 +302,16 @@ mod tests {
         assert!(peak > 0.3 && peak <= 0.8 + 1e-6, "pico {peak}");
         assert_eq!(chiptune(54_321).to_bits(), chiptune(54_321).to_bits());
         assert_eq!(chiptune(-1), 0.0);
+    }
+
+    #[test]
+    fn talk_is_deterministic_and_within_full_scale() {
+        let peak = (0..RATE as i64 * 4)
+            .map(|n| talk(n).abs())
+            .fold(0.0f32, f32::max);
+        assert!(peak > 0.3 && peak < 1.0, "pico {peak}");
+        assert_eq!(talk(23_456).to_bits(), talk(23_456).to_bits());
+        assert_eq!(talk(-1), 0.0);
     }
 
     #[test]

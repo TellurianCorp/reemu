@@ -26,15 +26,11 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 use crate::apm::Apm;
 use crate::engine::VoiceError;
 use crate::frames::Framer;
-use crate::reference::Reference;
+use crate::reference::{Aligner, Reference};
 use crate::resample::ToMono48k;
 use crate::{FRAME, RATE};
 
 const POLL: Duration = Duration::from_millis(5);
-/// Teto de atraso acumulado em cada fila da referencia (`Reference::limit`).
-/// Jogo chega em lotes de ate um quadro de video (~17 ms) e a voz em quadros de
-/// 10 ms; 60 ms cobre a variacao sem deixar a deriva de relogio crescer.
-const MAX_REF_BACKLOG_MS: usize = 60;
 /// Som do jogo, estereo intercalado: ~340 ms a 96 kHz.
 const GAME_RING: usize = 1 << 16;
 
@@ -354,6 +350,7 @@ fn run(mut mic: Mic, mut parts: CaptureParts, stop: Receiver<()>) {
     let mut mic_resampler = (mic.rate != RATE).then(ToMono48k::new);
     let mut game_resampler = ToMono48k::new();
     let mut reference = Reference::new();
+    let mut aligner = Aligner::new();
     let mut apm = Apm::new();
     let mut raw = vec![0i16; 4096];
     let mut stereo: Vec<i16> = Vec::with_capacity(8192);
@@ -398,12 +395,19 @@ fn run(mut mic: Mic, mut parts: CaptureParts, stop: Receiver<()>) {
             }
             reference.push_voice(&voice[..n]);
         }
-        reference.limit(MAX_REF_BACKLOG_MS);
 
-        // Atraso entre a referencia chegar ao APM e o eco dela chegar: o que a
-        // saida ainda vai tocar mais a latencia de entrada. O AEC3 refina.
-        let delay =
-            parts.out_latency_ms.load(Ordering::Relaxed) + mic.latency_ms.load(Ordering::Relaxed);
+        // Jogo e voz levam tempos diferentes ate a caixa: o caminho mais longo
+        // espera a diferenca na referencia, e os dois chegam ao APM com o
+        // mesmo atraso ate o eco (o do caminho mais curto). Sem jogo tocando,
+        // so a voz. Atraso do APM: esse caminho comum mais a latencia de
+        // entrada; o AEC3 refina.
+        let game_ms = parts
+            .game
+            .as_ref()
+            .and_then(|_| audio_desktop::tap::game_output_latency_ms());
+        let align = aligner.update(game_ms, parts.out_latency_ms.load(Ordering::Relaxed));
+        reference.set_hold_ms(align.game_hold_ms as usize, align.voice_hold_ms as usize);
+        let delay = align.common_ms + mic.latency_ms.load(Ordering::Relaxed);
         let mic_on = parts.mic_on.load(Ordering::Relaxed);
         for frame in frames.iter_mut() {
             let mut far = reference.pop_frame();

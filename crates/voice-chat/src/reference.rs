@@ -1,66 +1,208 @@
 //! O que vai sair pela caixa de som (jogo e voz dos outros), para o
 //! cancelamento de eco.
+//!
+//! Jogo e voz chegam aqui com latencias diferentes ate a caixa: o som do jogo
+//! entra pelo gancho antes da fila do sumidouro dele (cerca de 125 ms), a voz
+//! entra na hora da mistura, antes dos ~40 ms que a reproducao guarda a
+//! frente. O AEC3 acha um atraso so para a referencia inteira e o filtro dele
+//! cobre cerca de 52 ms; somar as duas sem alinhar deixa um dos ecos fora. Por
+//! isso cada fila segura o seu componente (`set_hold_ms`) pela diferenca, de
+//! modo que os dois saiam na caixa o mesmo tempo depois de sair daqui.
 
 use crate::{FRAME, RATE};
 use std::collections::VecDeque;
 
+/// Teto do que cada fila guarda acima da propria espera; o excesso mais antigo
+/// sai.
 pub const MAX_REF_MS: usize = 200;
+/// Maior espera aceita para alinhar um componente com o outro.
+pub const MAX_HOLD_MS: usize = 300;
+/// Uma mudanca de latencia menor que isto nao mexe nas esperas: a medida
+/// oscila a cada lote e cada mudanca desloca a referencia que o AEC3 ja achou.
+const ALIGN_STEP_MS: u32 = 10;
+/// A cada tantos quadros a fila descarta a folga que sobrou acima da espera
+/// durante a janela inteira (a menor folga vista), se passar de
+/// `SPARE_TOLERANCE`, deixando `SPARE_KEEP`: a captura acorda a cada 5 ms e os
+/// lotes chegam com essa variacao, entao menos que isso faria a fila secar e
+/// abrir buracos na referencia. As duas filas guardam a mesma folga, o
+/// alinhamento entre elas nao muda.
+const REGULATE_FRAMES: usize = 50;
+const SPARE_TOLERANCE: usize = 20 * PER_MS;
+const SPARE_KEEP: usize = 10 * PER_MS;
+const PER_MS: usize = RATE as usize / 1000;
+
+struct Queue {
+    samples: VecDeque<i16>,
+    /// Amostras que ficam na fila antes de qualquer uma sair.
+    hold: usize,
+    /// Menor folga acima da espera desde a ultima regulagem.
+    spare_min: usize,
+}
+
+impl Queue {
+    fn new() -> Self {
+        Self {
+            samples: VecDeque::new(),
+            hold: 0,
+            spare_min: usize::MAX,
+        }
+    }
+
+    fn push(&mut self, samples: &[i16]) {
+        self.samples.extend(samples);
+        let cap = self.hold + MAX_REF_MS * PER_MS;
+        if self.samples.len() > cap {
+            self.samples.drain(..self.samples.len() - cap);
+        }
+    }
+
+    /// Espera nova: menor, a diferenca mais antiga sai agora; maior, a fila
+    /// segura ate juntar a espera.
+    fn set_hold(&mut self, hold: usize) {
+        if hold < self.hold {
+            let drop = (self.hold - hold).min(self.samples.len());
+            self.samples.drain(..drop);
+        }
+        self.hold = hold;
+        self.spare_min = usize::MAX;
+    }
+
+    /// Soma no quadro o que passou da espera; o que faltar e silencio.
+    fn pop_into(&mut self, acc: &mut [i32; FRAME]) {
+        let n = FRAME.min(self.samples.len().saturating_sub(self.hold));
+        for (a, s) in acc.iter_mut().zip(self.samples.drain(..n)) {
+            *a += i32::from(s);
+        }
+        let spare = self.samples.len().saturating_sub(self.hold);
+        self.spare_min = self.spare_min.min(spare);
+    }
+
+    /// Fim da janela: a folga que nunca foi usada e atraso a mais; sai.
+    fn regulate(&mut self) {
+        if self.spare_min != usize::MAX && self.spare_min > SPARE_TOLERANCE {
+            let drop = self.spare_min - SPARE_KEEP;
+            self.samples.drain(..drop.min(self.samples.len()));
+        }
+        self.spare_min = usize::MAX;
+    }
+}
 
 pub struct Reference {
-    game: VecDeque<i16>,
-    voice: VecDeque<i16>,
+    game: Queue,
+    voice: Queue,
+    frames: usize,
 }
 
 impl Reference {
     pub fn new() -> Self {
         Self {
-            game: VecDeque::new(),
-            voice: VecDeque::new(),
+            game: Queue::new(),
+            voice: Queue::new(),
+            frames: 0,
         }
     }
 
     pub fn push_game(&mut self, mono_48k: &[i16]) {
-        Self::push(&mut self.game, mono_48k);
+        self.game.push(mono_48k);
     }
 
     pub fn push_voice(&mut self, mono_48k: &[i16]) {
-        Self::push(&mut self.voice, mono_48k);
+        self.voice.push(mono_48k);
     }
 
-    /// Proximo quadro de 10 ms: soma saturada de jogo e voz; o que faltar em
-    /// qualquer das duas filas conta como silencio.
+    /// Quanto cada componente espera aqui antes de entrar na soma, em ms (ate
+    /// `MAX_HOLD_MS`). Vale de imediato.
+    pub fn set_hold_ms(&mut self, game_ms: usize, voice_ms: usize) {
+        let game = game_ms.min(MAX_HOLD_MS) * PER_MS;
+        let voice = voice_ms.min(MAX_HOLD_MS) * PER_MS;
+        if game != self.game.hold {
+            self.game.set_hold(game);
+        }
+        if voice != self.voice.hold {
+            self.voice.set_hold(voice);
+        }
+    }
+
+    /// Proximo quadro de 10 ms: soma saturada de jogo e voz, cada um depois da
+    /// propria espera; o que faltar em qualquer das duas filas conta como
+    /// silencio. Jogo e voz chegam em lotes e em relogios diferentes do
+    /// microfone; a cada `REGULATE_FRAMES` a folga que sobrou a janela inteira
+    /// sai, para o atraso de cada fila voltar a ser a espera dela.
     pub fn pop_frame(&mut self) -> [i16; FRAME] {
-        let mut frame = [0i16; FRAME];
-        for slot in frame.iter_mut() {
-            let g = self.game.pop_front().unwrap_or(0);
-            let v = self.voice.pop_front().unwrap_or(0);
-            *slot = g.saturating_add(v);
+        let mut acc = [0i32; FRAME];
+        self.game.pop_into(&mut acc);
+        self.voice.pop_into(&mut acc);
+        self.frames += 1;
+        if self.frames == REGULATE_FRAMES {
+            self.frames = 0;
+            self.game.regulate();
+            self.voice.regulate();
         }
-        frame
-    }
-
-    /// Deixa no maximo `max_ms` em cada fila, descartando o mais antigo. Jogo e
-    /// voz chegam em relogios diferentes do microfone que os consome; sem este
-    /// teto a fila que anda mais rapido acumula atraso ate os 200 ms.
-    pub fn limit(&mut self, max_ms: usize) {
-        let cap = max_ms * (RATE as usize / 1000);
-        for q in [&mut self.game, &mut self.voice] {
-            if q.len() > cap {
-                q.drain(..q.len() - cap);
-            }
-        }
-    }
-
-    fn push(q: &mut VecDeque<i16>, samples: &[i16]) {
-        let cap = MAX_REF_MS * (RATE as usize / 1000);
-        q.extend(samples);
-        if q.len() > cap {
-            q.drain(..q.len() - cap);
-        }
+        acc.map(|v| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
     }
 }
 
 impl Default for Reference {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Esperas de cada componente e o atraso comum ate a caixa, em ms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Alignment {
+    pub game_hold_ms: u32,
+    pub voice_hold_ms: u32,
+    /// Latencia ate a caixa depois da espera, igual para os dois: a do
+    /// caminho mais curto. Somada a latencia de entrada, e o atraso do APM.
+    pub common_ms: u32,
+}
+
+/// Escolhe as esperas a partir das latencias medidas, com histerese.
+pub struct Aligner {
+    game_hold_ms: u32,
+    voice_hold_ms: u32,
+}
+
+impl Aligner {
+    pub fn new() -> Self {
+        Self {
+            game_hold_ms: 0,
+            voice_hold_ms: 0,
+        }
+    }
+
+    /// `game_ms`: do gancho do jogo ate a caixa (`None` sem jogo tocando);
+    /// `voice_ms`: da mistura da voz ate a caixa. O caminho mais longo espera a
+    /// diferenca: um componente que demora mais a tocar entra na referencia
+    /// mais tarde, e os dois chegam ao APM com o mesmo atraso ate o eco.
+    pub fn update(&mut self, game_ms: Option<u32>, voice_ms: u32) -> Alignment {
+        let max = MAX_HOLD_MS as u32;
+        let (game_target, voice_target, common) = match game_ms {
+            None => (0, 0, voice_ms),
+            Some(g) => (
+                g.saturating_sub(voice_ms).min(max),
+                voice_ms.saturating_sub(g).min(max),
+                g.min(voice_ms),
+            ),
+        };
+        let moved = |cur: u32, target: u32| cur.abs_diff(target) >= ALIGN_STEP_MS;
+        if game_ms.is_none()
+            || moved(self.game_hold_ms, game_target)
+            || moved(self.voice_hold_ms, voice_target)
+        {
+            self.game_hold_ms = game_target;
+            self.voice_hold_ms = voice_target;
+        }
+        Alignment {
+            game_hold_ms: self.game_hold_ms,
+            voice_hold_ms: self.voice_hold_ms,
+            common_ms: common,
+        }
+    }
+}
+
+impl Default for Aligner {
     fn default() -> Self {
         Self::new()
     }
@@ -100,20 +242,137 @@ mod tests {
         assert!(popped <= MAX_REF_MS / 10);
     }
 
+    /// Onde a marca `value` saiu, em amostras desde o quadro `pushed_at`.
+    fn lag(frames: &[[i16; FRAME]], pushed_at: usize, value: i16) -> Option<usize> {
+        frames.iter().enumerate().find_map(|(k, f)| {
+            let i = f.iter().position(|&s| s == value)?;
+            Some((k - pushed_at) * FRAME + i)
+        })
+    }
+
+    /// Empurra jogo e voz de 10 em 10 ms, tira um quadro por vez, com as
+    /// marcas 1000 (jogo) e 7 (voz) no quadro `mark`; `extra(k, r)` roda depois
+    /// de cada empurrao.
+    fn lockstep(
+        r: &mut Reference,
+        frames: usize,
+        mark: usize,
+        mut extra: impl FnMut(usize, &mut Reference),
+    ) -> Vec<[i16; FRAME]> {
+        let mut out = Vec::new();
+        for k in 0..frames {
+            let mut g = [0i16; FRAME];
+            let mut v = [0i16; FRAME];
+            if k == mark {
+                g[0] = 1000;
+                v[1] = 7;
+            }
+            r.push_game(&g);
+            r.push_voice(&v);
+            extra(k, r);
+            out.push(r.pop_frame());
+        }
+        out
+    }
+
     #[test]
-    fn limit_keeps_the_newest_of_each_queue() {
+    fn a_held_queue_comes_out_later_by_its_hold() {
         let mut r = Reference::new();
-        let game: Vec<i16> = (0..100 * 48).map(|i| i as i16).collect();
-        r.push_game(&game);
-        r.push_voice(&[7; 5 * 48]);
-        r.limit(30);
-        let first = r.pop_frame();
-        // jogo: sobram os ultimos 30 ms (1440 amostras); voz: 240 < 1440, intacta.
-        assert_eq!(first[0], game[70 * 48] + 7);
-        assert_eq!(first[300], game[70 * 48 + 300]);
-        r.pop_frame();
-        r.pop_frame();
-        assert_eq!(r.pop_frame(), [0i16; FRAME]);
+        r.set_hold_ms(100, 0);
+        let out = lockstep(&mut r, 40, 5, |_, _| {});
+        assert_eq!(lag(&out, 5, 7), Some(1));
+        assert_eq!(lag(&out, 5, 1000), Some(100 * 48));
+    }
+
+    #[test]
+    fn the_backlog_above_the_hold_is_trimmed_without_touching_the_hold() {
+        let mut r = Reference::new();
+        r.set_hold_ms(100, 0);
+        // 150 ms a mais de jogo de uma vez (um lote atrasado): sem a regulagem
+        // o jogo sairia 250 ms depois da voz para sempre.
+        let out = lockstep(&mut r, 200, 150, |k, r| {
+            if k == 3 {
+                r.push_game(&[0; 15 * FRAME]);
+            }
+        });
+        assert_eq!(lag(&out, 150, 7), Some(1));
+        let game = lag(&out, 150, 1000).expect("marca do jogo");
+        assert!(
+            (100 * 48..=100 * 48 + SPARE_KEEP).contains(&game),
+            "jogo saiu {game} amostras depois; a espera devia voltar a 100 ms"
+        );
+    }
+
+    #[test]
+    fn a_new_hold_takes_effect_at_once() {
+        let mut r = Reference::new();
+        r.set_hold_ms(100, 0);
+        let mut out = lockstep(&mut r, 20, usize::MAX, |_, _| {});
+        // Espera menor: a diferenca sai de uma vez, nada de esperar a regulagem.
+        r.set_hold_ms(40, 0);
+        out.extend(lockstep(&mut r, 20, 0, |_, _| {}));
+        assert_eq!(lag(&out, 20, 1000), Some(40 * 48));
+        // Espera maior: a fila segura o jogo e a voz segue igual.
+        r.set_hold_ms(150, 0);
+        let more = lockstep(&mut r, 30, 0, |_, _| {});
+        assert_eq!(lag(&more, 0, 1000), Some(150 * 48));
+        assert_eq!(lag(&more, 0, 7), Some(1));
+        // A voz tambem pode ser a que espera.
+        r.set_hold_ms(0, 30);
+        let voice = lockstep(&mut r, 30, 10, |_, _| {});
+        assert_eq!(lag(&voice, 10, 7), Some(30 * 48 + 1));
+    }
+
+    #[test]
+    fn the_longer_path_is_held_by_the_difference() {
+        let mut a = Aligner::new();
+        assert_eq!(
+            a.update(Some(165), 40),
+            Alignment {
+                game_hold_ms: 125,
+                voice_hold_ms: 0,
+                common_ms: 40
+            }
+        );
+        let mut a = Aligner::new();
+        assert_eq!(
+            a.update(Some(30), 70),
+            Alignment {
+                game_hold_ms: 0,
+                voice_hold_ms: 40,
+                common_ms: 30
+            }
+        );
+    }
+
+    #[test]
+    fn without_a_game_nothing_is_held() {
+        let mut a = Aligner::new();
+        a.update(Some(165), 40);
+        assert_eq!(
+            a.update(None, 40),
+            Alignment {
+                game_hold_ms: 0,
+                voice_hold_ms: 0,
+                common_ms: 40
+            }
+        );
+    }
+
+    #[test]
+    fn small_swings_keep_the_hold() {
+        let mut a = Aligner::new();
+        a.update(Some(165), 40);
+        assert_eq!(a.update(Some(171), 40).game_hold_ms, 125);
+        assert_eq!(a.update(Some(160), 44).game_hold_ms, 125);
+        assert_eq!(a.update(Some(180), 40).game_hold_ms, 140);
+    }
+
+    #[test]
+    fn the_hold_never_passes_the_limit() {
+        let mut a = Aligner::new();
+        assert_eq!(a.update(Some(2_000), 40).game_hold_ms, MAX_HOLD_MS as u32);
+        assert_eq!(a.update(Some(40), 2_000).voice_hold_ms, MAX_HOLD_MS as u32);
     }
 
     #[test]

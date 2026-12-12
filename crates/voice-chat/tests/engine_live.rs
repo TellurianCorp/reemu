@@ -7,12 +7,13 @@
 //! um destino em memoria no lugar do `cpal`, com o mesmo caminho de
 //! processamento do aplicativo.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
-use voice_chat::test_io::{self, song, TestInput, TestOutput};
+use voice_chat::test_io::{self, song, talk, TestInput, TestIo, TestOutput};
 use voice_chat::{EngineEvent, VoiceSession, FRAME, RATE};
 
 const SECRET_KEY: &str = "devkey";
@@ -70,6 +71,17 @@ struct Peer {
 
 async fn join(url: &str, room: &str, identity: &str, game_hook: bool) -> Peer {
     let (io, input, output) = test_io::devices(game_hook);
+    join_io(url, room, identity, io, input, output).await
+}
+
+async fn join_io(
+    url: &str,
+    room: &str,
+    identity: &str,
+    io: TestIo,
+    input: TestInput,
+    output: TestOutput,
+) -> Peer {
     let (tx, events) = unbounded_channel();
     let session = tokio::time::timeout(
         Duration::from_secs(20),
@@ -259,23 +271,69 @@ async fn game_audio_fed_as_reference_is_removed_from_the_captured_signal() {
     else {
         return;
     };
-    const ECHO_DELAY: i64 = 40 * (RATE as i64 / 1000);
+    // Os dois caminhos ate a caixa de A: a voz recebida sai 40 ms depois de
+    // misturada (a fila da reproducao), o jogo 165 ms depois de entregue ao
+    // gancho (a fila do sumidouro do jogo, 125 ms a mais). O microfone de A
+    // ouve os dois ao mesmo tempo, cada um pelo seu caminho, 6 dB abaixo.
+    const VOICE_PATH_MS: u32 = 40;
+    const GAME_PATH_MS: u32 = 165;
     const ECHO_GAIN: f32 = 0.5;
     let room = room_name("echo");
     let b = join(&url, &room, "gamer-b", false).await;
-    let a = join(&url, &room, "gamer-a", true).await;
+    let (io, input, output) = test_io::devices(true);
+    let a = join_io(
+        &url,
+        &room,
+        "gamer-a",
+        io.with_output_latency_ms(VOICE_PATH_MS),
+        input,
+        output,
+    )
+    .await;
 
-    // O jogo so passa pelo gancho quando `game_on`; o microfone ouve a musica
-    // da caixa de som sempre, 40 ms depois e 6 dB abaixo.
-    let game_on = Arc::new(AtomicBool::new(false));
-    let on = Arc::clone(&game_on);
-    let feeder = Feeder::start(
-        a.input,
+    // B fala o tempo todo; A toca a voz de B.
+    let b_feeder = Feeder::start(
+        b.input,
         |k| {
             let mut f = [0i16; FRAME];
             for (i, s) in f.iter_mut().enumerate() {
-                let n = (k * FRAME + i) as i64 - ECHO_DELAY;
-                *s = (song(n) * ECHO_GAIN * 32767.0) as i16;
+                *s = (talk((k * FRAME + i) as i64) * 32767.0) as i16;
+            }
+            f
+        },
+        |_| {},
+    );
+
+    // A nao fala: o microfone so ouve a caixa. O jogo so entra na referencia
+    // (pelo gancho, com a latencia do sumidouro) quando `game_on`; a caixa
+    // toca a musica sempre. O eco de cada componente e medido enquanto
+    // `measuring`, para comparar com o que chega em B.
+    let game_on = Arc::new(AtomicBool::new(false));
+    let measuring = Arc::new(AtomicBool::new(false));
+    let energy = Arc::new(Mutex::new((0.0f64, 0.0f64, 0usize)));
+    let speaker = a.output.clone();
+    let (measure, sums) = (Arc::clone(&measuring), Arc::clone(&energy));
+    let mut voice_line: VecDeque<i16> = vec![0; VOICE_PATH_MS as usize * 48].into();
+    let on = Arc::clone(&game_on);
+    let a_feeder = Feeder::start(
+        a.input,
+        move |k| {
+            voice_line.extend(speaker.take());
+            let mut f = [0i16; FRAME];
+            let (mut eg, mut ev) = (0.0f64, 0.0f64);
+            for (i, s) in f.iter_mut().enumerate() {
+                let n = (k * FRAME + i) as i64 - i64::from(GAME_PATH_MS) * 48;
+                let g = song(n) * ECHO_GAIN * 32767.0;
+                let v = f32::from(voice_line.pop_front().unwrap_or(0)) * ECHO_GAIN;
+                eg += f64::from(g).powi(2);
+                ev += f64::from(v).powi(2);
+                *s = (g + v).clamp(-32768.0, 32767.0) as i16;
+            }
+            if measure.load(Ordering::Relaxed) {
+                let mut e = sums.lock().unwrap();
+                e.0 += eg;
+                e.1 += ev;
+                e.2 += FRAME;
             }
             f
         },
@@ -287,12 +345,13 @@ async fn game_audio_fed_as_reference_is_removed_from_the_captured_signal() {
                     stereo[2 * i] = v;
                     stereo[2 * i + 1] = v;
                 }
-                audio_desktop::tap::push_game_samples(&stereo, RATE);
+                test_io::play_game(&stereo, RATE, GAME_PATH_MS);
             }
         },
     );
 
-    // Controle: sem referencia, o que entra no microfone chega a B.
+    // Controle: sem a referencia do jogo, a musica que entra no microfone
+    // chega a B.
     assert!(
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -307,33 +366,49 @@ async fn game_audio_fed_as_reference_is_removed_from_the_captured_signal() {
     );
     let without = rms(&listen(&b.output, 2000).await);
 
-    // Com a referencia: espera o cancelamento convergir e mede.
+    // Com o jogo na referencia, jogo e voz ecoando juntos: espera o
+    // cancelamento convergir e mede.
     game_on.store(true, Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    measuring.store(true, Ordering::Relaxed);
     let with = rms(&listen(&b.output, 3000).await);
+    measuring.store(false, Ordering::Relaxed);
+    let (game_echo, voice_echo) = {
+        let e = energy.lock().unwrap();
+        let n = e.2.max(1) as f64;
+        ((e.0 / n).sqrt(), (e.1 / n).sqrt())
+    };
 
     // Prova de que foi a referencia: sem ela de novo, a musica volta a passar.
     game_on.store(false, Ordering::Relaxed);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let again = rms(&listen(&b.output, 1500).await);
-    feeder.stop();
+    a_feeder.stop();
+    b_feeder.stop();
+    test_io::stop_game();
 
-    let sent = {
-        let mic: Vec<i16> = (0..RATE as i64 * 3)
-            .map(|n| (song(n) * ECHO_GAIN * 32767.0) as i16)
-            .collect();
-        rms(&mic)
-    };
+    // O residuo em B soma os dois componentes; ficar 15 dB abaixo do eco de
+    // cada um garante pelo menos 15 dB em cada.
     let vs_control = db(without / with.max(1e-9));
-    let vs_mic = db(sent / with.max(1e-9));
+    let game_db = db(game_echo / with.max(1e-9));
+    let voice_db = db(voice_echo / with.max(1e-9));
     eprintln!(
-        "eco: microfone rms {sent:.0}, B sem referencia {without:.0}, B com referencia {with:.1}, \
-         B depois de tirar a referencia {again:.0}; atenuacao {vs_control:.1} dB contra o controle, \
-         {vs_mic:.1} dB contra o microfone"
+        "eco: jogo no microfone rms {game_echo:.0}, voz no microfone rms {voice_echo:.0}; \
+         B sem referencia {without:.0}, B com referencia {with:.1}, B depois de tirar a \
+         referencia {again:.0}; residuo {game_db:.1} dB abaixo do eco do jogo, {voice_db:.1} dB \
+         abaixo do eco da voz, {vs_control:.1} dB contra o controle"
     );
     assert!(
-        vs_control >= 15.0,
-        "a musica devia cair pelo menos 15 dB com a referencia; caiu {vs_control:.1} dB"
+        voice_echo > 500.0,
+        "A devia tocar a voz de B (eco da voz rms {voice_echo:.0})"
+    );
+    assert!(
+        game_db >= 15.0,
+        "com a voz ecoando junto, o eco do jogo devia cair 15 dB; caiu {game_db:.1} dB"
+    );
+    assert!(
+        voice_db >= 15.0,
+        "com o jogo ecoando junto, o eco da voz devia cair 15 dB; caiu {voice_db:.1} dB"
     );
     assert!(
         again > without / 4.0,
