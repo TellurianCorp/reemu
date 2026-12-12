@@ -39,6 +39,18 @@ impl Reference {
         frame
     }
 
+    /// Deixa no maximo `max_ms` em cada fila, descartando o mais antigo. Jogo e
+    /// voz chegam em relogios diferentes do microfone que os consome; sem este
+    /// teto a fila que anda mais rapido acumula atraso ate os 200 ms.
+    pub fn limit(&mut self, max_ms: usize) {
+        let cap = max_ms * (RATE as usize / 1000);
+        for q in [&mut self.game, &mut self.voice] {
+            if q.len() > cap {
+                q.drain(..q.len() - cap);
+            }
+        }
+    }
+
     fn push(q: &mut VecDeque<i16>, samples: &[i16]) {
         let cap = MAX_REF_MS * (RATE as usize / 1000);
         q.extend(samples);
@@ -86,6 +98,22 @@ mod tests {
             popped += 1;
         }
         assert!(popped <= MAX_REF_MS / 10);
+    }
+
+    #[test]
+    fn limit_keeps_the_newest_of_each_queue() {
+        let mut r = Reference::new();
+        let game: Vec<i16> = (0..100 * 48).map(|i| i as i16).collect();
+        r.push_game(&game);
+        r.push_voice(&[7; 5 * 48]);
+        r.limit(30);
+        let first = r.pop_frame();
+        // jogo: sobram os ultimos 30 ms (1440 amostras); voz: 240 < 1440, intacta.
+        assert_eq!(first[0], game[70 * 48] + 7);
+        assert_eq!(first[300], game[70 * 48 + 300]);
+        r.pop_frame();
+        r.pop_frame();
+        assert_eq!(r.pop_frame(), [0i16; FRAME]);
     }
 
     #[test]
