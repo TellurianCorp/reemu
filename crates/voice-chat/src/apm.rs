@@ -57,7 +57,7 @@ impl Default for Apm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reference::{Aligner, Reference, GAME_CHANNEL, REF_CHANNELS, REF_FRAME};
+    use crate::reference::{align_step, Aligner, Reference, GAME_CHANNEL, REF_CHANNELS, REF_FRAME};
     use crate::{test_io, RATE};
     use livekit::webrtc::native::apm::AudioProcessingModule;
 
@@ -174,9 +174,14 @@ mod tests {
             }
             reference.push_game(&game);
             reference.push_voice(&voice);
-            let align = aligner.update(Some(GAME_PATH_MS - game_error_ms), VOICE_PATH_MS);
-            reference.set_hold_ms(align.game_hold_ms as usize, align.voice_hold_ms as usize);
-            let delay = align.common_ms as i32;
+            // O passo da captura, o mesmo codigo: um erro nele aparece aqui.
+            let delay = align_step(
+                &mut aligner,
+                &mut reference,
+                Some(GAME_PATH_MS - game_error_ms),
+                VOICE_PATH_MS,
+                0,
+            ) as i32;
             let mut far = reference.pop_frame();
             match shape {
                 Shape::TwoChannels => engine.process(&mut far, &mut mic, delay).unwrap(),

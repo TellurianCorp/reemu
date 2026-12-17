@@ -223,6 +223,22 @@ impl Default for Aligner {
     }
 }
 
+/// O passo de alinhamento da captura, a cada lote, o mesmo que os testes do
+/// eco usam: escolhe as esperas pelas latencias medidas, aplica-as a
+/// referencia e devolve o atraso do APM em ms, o caminho comum ate a caixa
+/// mais `input_ms` (a latencia de entrada do microfone).
+pub fn align_step(
+    aligner: &mut Aligner,
+    reference: &mut Reference,
+    game_ms: Option<u32>,
+    voice_ms: u32,
+    input_ms: u32,
+) -> u32 {
+    let align = aligner.update(game_ms, voice_ms);
+    reference.set_hold_ms(align.game_hold_ms as usize, align.voice_hold_ms as usize);
+    align.common_ms + input_ms
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,6 +419,25 @@ mod tests {
         let mut a = Aligner::new();
         assert_eq!(a.update(Some(2_000), 40).game_hold_ms, MAX_HOLD_MS as u32);
         assert_eq!(a.update(Some(40), 2_000).voice_hold_ms, MAX_HOLD_MS as u32);
+    }
+
+    /// O passo que a captura roda: o jogo, 125 ms mais longe da caixa que a
+    /// voz, sai da referencia 125 ms depois dela, e o atraso do APM e o caminho
+    /// comum mais a entrada.
+    #[test]
+    fn the_capture_step_holds_the_longer_path_and_reports_the_apm_delay() {
+        let mut r = Reference::new();
+        let mut a = Aligner::new();
+        let mut delays = Vec::new();
+        let out = lockstep(&mut r, 40, 5, |_, r| {
+            delays.push(align_step(&mut a, r, Some(165), 40, 7));
+        });
+        assert!(delays.iter().all(|&d| d == 47), "{delays:?}");
+        assert_eq!(lag(&out, 5, VOICE_CHANNEL, 7), Some(1));
+        assert_eq!(lag(&out, 5, GAME_CHANNEL, 1000), Some(125 * 48));
+        // Sem jogo, nada espera e o atraso e o da voz.
+        assert_eq!(align_step(&mut a, &mut r, None, 40, 7), 47);
+        assert_eq!((r.game.hold, r.voice.hold), (0, 0));
     }
 
     #[test]

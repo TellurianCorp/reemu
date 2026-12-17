@@ -26,7 +26,7 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 use crate::apm::Apm;
 use crate::engine::VoiceError;
 use crate::frames::Framer;
-use crate::reference::{Aligner, Reference};
+use crate::reference::{align_step, Aligner, Reference};
 use crate::resample::ToMono48k;
 use crate::{FRAME, RATE};
 
@@ -401,13 +401,18 @@ fn run(mut mic: Mic, mut parts: CaptureParts, stop: Receiver<()>) {
         // mesmo atraso ate o eco (o do caminho mais curto). Sem jogo tocando,
         // so a voz. Atraso do APM: esse caminho comum mais a latencia de
         // entrada; o AEC3 refina.
+        // O passo e `align_step`, o mesmo dos testes do eco.
         let game_ms = parts
             .game
             .as_ref()
             .and_then(|_| audio_desktop::tap::game_output_latency_ms());
-        let align = aligner.update(game_ms, parts.out_latency_ms.load(Ordering::Relaxed));
-        reference.set_hold_ms(align.game_hold_ms as usize, align.voice_hold_ms as usize);
-        let delay = align.common_ms + mic.latency_ms.load(Ordering::Relaxed);
+        let delay = align_step(
+            &mut aligner,
+            &mut reference,
+            game_ms,
+            parts.out_latency_ms.load(Ordering::Relaxed),
+            mic.latency_ms.load(Ordering::Relaxed),
+        );
         let mic_on = parts.mic_on.load(Ordering::Relaxed);
         for frame in frames.iter_mut() {
             let mut far = reference.pop_frame();
