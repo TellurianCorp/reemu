@@ -879,6 +879,17 @@ pub fn run() {
                 {
                     log::warn!(target: "live", "o encerramento da transmissão passou de 2 s ao fechar o app");
                 }
+                // A ligação de voz: avisa o servidor e fecha o microfone, com o
+                // mesmo teto. Sem isso a outra pessoa ficava sozinha na sala.
+                if tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    crate::voice::on_app_exit(app_handle),
+                )
+                .await
+                .is_err()
+                {
+                    log::warn!(target: "voice", "o encerramento da voz passou de 2 s ao fechar o app");
+                }
                 pc_saves::on_app_exit(app_handle).await;
                 external_games::on_app_exit(app_handle).await;
                 gamelog::on_game_unloaded(app_handle).await;

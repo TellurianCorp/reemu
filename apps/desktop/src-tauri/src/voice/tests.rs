@@ -1,7 +1,7 @@
 //! Testes do estado da voz com uma API falsa e um motor falso: sem rede e sem
 //! audio.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -846,17 +846,26 @@ async fn probe_picks_up_a_call_that_is_ringing() {
 }
 
 #[tokio::test]
-async fn a_report_names_the_last_call() {
+async fn a_report_names_the_call_it_was_opened_for() {
     let mut r = rig();
     assert_eq!(
-        r.state.report("harassment", "x").await.unwrap_err(),
+        r.state.report("", "harassment", "x").await.unwrap_err(),
         "not_found"
     );
     be_in_a_call(&mut r).await;
     r.state.on_frame_settled(&ended("c1", "hangup")).await;
-    r.state.report("harassment", "x").await.unwrap();
-    assert_eq!(r.api.calls("report"), 1);
-    assert!(r.api.log.lock().unwrap().contains(&"report:c1".to_owned()));
+    // Uma terceira pessoa liga com a denuncia ainda aberta, e o toque e lido
+    // de novo depois de uma reconexao do SSE.
+    r.state.on_frame_settled(&ringing("c2")).await;
+    let mut ring = call("c2", "ringing");
+    ring.callee = None;
+    *r.api.active.lock().unwrap() = Ok((Some(ring), None));
+    r.state.probe().await;
+    assert_eq!(r.state.status().call.unwrap().id, "c2");
+    r.state.report("c1", "harassment", "x").await.unwrap();
+    let log = r.api.log.lock().unwrap().clone();
+    assert!(log.contains(&"report:c1".to_owned()), "{log:?}");
+    assert!(!log.contains(&"report:c2".to_owned()), "{log:?}");
 }
 
 #[test]
@@ -921,7 +930,7 @@ async fn on_frame_returns_promptly_while_the_leave_is_slow() {
 }
 
 #[tokio::test]
-async fn a_start_or_accept_during_a_slow_leave_is_refused_then_allowed() {
+async fn a_start_during_a_slow_leave_is_refused_then_allowed() {
     let mut r = rig();
     be_in_a_call(&mut r).await;
     let gate = Arc::new(Notify::new());
@@ -931,7 +940,6 @@ async fn a_start_or_accept_during_a_slow_leave_is_refused_then_allowed() {
     // Outro toque chega enquanto o leave anterior roda.
     r.state.on_frame(&ringing("c2")).await;
     assert_eq!(r.state.status().phase, "incoming");
-    assert_eq!(r.state.accept().await.unwrap_err(), "busy");
     r.state.decline().await.unwrap();
     assert_eq!(r.state.start("alva_b").await.unwrap_err(), "busy");
     gate.notify_one();
@@ -941,9 +949,36 @@ async fn a_start_or_accept_during_a_slow_leave_is_refused_then_allowed() {
 }
 
 #[tokio::test]
-async fn an_accept_after_a_slow_leave_is_allowed() {
+async fn an_accept_during_a_slow_leave_waits_for_it_then_joins() {
     let mut r = rig();
     be_in_a_call(&mut r).await;
+    let gate = Arc::new(Notify::new());
+    *r.link.leave_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    r.state.on_frame(&ended("c1", "hangup")).await;
+    r.link.leave_started.notified().await;
+    r.state.on_frame(&ringing("c2")).await;
+    let accept = {
+        let s = Arc::clone(&r.state);
+        tokio::spawn(async move { s.accept().await })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!accept.is_finished(), "Atender espera a saida anterior");
+    assert_eq!(r.state.status().phase, "incoming");
+    assert_eq!(r.api.calls("accept"), 1, "so o da primeira ligacao");
+    gate.notify_one();
+    accept.await.unwrap().unwrap();
+    r.state.settle().await;
+    r.drain_events().await;
+    let s = r.state.status();
+    assert_eq!(s.phase, "active");
+    assert_eq!(s.call.unwrap().id, "c2");
+}
+
+#[tokio::test]
+async fn an_accept_gives_up_when_the_leave_outlasts_its_wait() {
+    let mut r = rig();
+    be_in_a_call(&mut r).await;
+    r.state.set_leave_wait(Duration::from_millis(50));
     let gate = Arc::new(Notify::new());
     *r.link.leave_gate.lock().unwrap() = Some(Arc::clone(&gate));
     r.state.on_frame(&ended("c1", "hangup")).await;
@@ -953,9 +988,6 @@ async fn an_accept_after_a_slow_leave_is_allowed() {
     assert_eq!(r.state.status().phase, "incoming");
     gate.notify_one();
     r.state.settle().await;
-    r.state.accept().await.unwrap();
-    r.drain_events().await;
-    assert_eq!(r.state.status().phase, "active");
 }
 
 #[tokio::test]
@@ -1157,4 +1189,268 @@ async fn an_ended_frame_with_the_room_linked_but_not_yet_active_leaves() {
     r.state.on_frame_settled(&ended("c1", "hangup")).await;
     assert_eq!(r.link.leaves.load(Ordering::SeqCst), 1);
     assert_eq!(r.state.status().phase, "ended");
+}
+
+// --- Revisao final -------------------------------------------------------------
+
+#[tokio::test]
+async fn every_change_the_interface_sees_carries_a_higher_seq() {
+    let r = rig();
+    r.state.on_frame_settled(&ringing("c1")).await;
+    r.state.on_frame_settled(&ringing("c1")).await;
+    r.state.on_frame_settled(&cancelled("c1", "timeout")).await;
+    r.state.on_frame_settled(&ringing("c2")).await;
+    let seen = r.statuses.lock().unwrap().clone();
+    let seqs: Vec<u64> = seen.iter().map(|s| s.seq).collect();
+    assert_eq!(seqs.len(), 3, "{seqs:?}");
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+    // O que um comando devolve e a ultima foto emitida, com o mesmo seq.
+    assert_eq!(r.state.status(), *seen.last().unwrap());
+}
+
+/// Uma ligacao de saida cujo toque acaba `ring_ms` depois de criada.
+fn outgoing_call(id: &str, ring_ms: u32) -> VoiceCallDto {
+    let mut c = call(id, "ringing");
+    c.expires_at = Some(format!("2026-12-12T10:00:00.{ring_ms:03}Z"));
+    c
+}
+
+#[tokio::test]
+async fn a_probe_that_finds_no_call_ends_the_one_left_here() {
+    // Quem liga perdeu o quadro de fim (sono, troca de rede).
+    let r = rig();
+    r.state.start("alva_b").await.unwrap();
+    assert_eq!(r.state.status().phase, "outgoing");
+    let s = r.state.probe().await;
+    assert_eq!(s.phase, "ended");
+    assert_eq!(s.ended_reason.as_deref(), Some("hangup"));
+    assert_eq!(r.api.calls("hangup"), 0, "o servidor ja nao tem ligacao");
+    r.state.start("alva_b").await.unwrap();
+    assert_eq!(r.state.status().phase, "outgoing");
+}
+
+#[tokio::test]
+async fn a_probe_that_finds_another_call_leaves_the_room_of_the_stale_one() {
+    let mut r = rig();
+    be_in_a_call(&mut r).await;
+    *r.api.active.lock().unwrap() = Ok((Some(call("c9", "active")), None));
+    r.state.probe().await;
+    r.state.settle().await;
+    assert_eq!(r.link.leaves.load(Ordering::SeqCst), 1, "o microfone fecha");
+    let s = r.state.status();
+    assert_eq!(s.phase, "ended");
+    assert!(!s.mic_on);
+}
+
+#[tokio::test]
+async fn a_probe_that_finds_no_call_stops_a_ring_left_here() {
+    // O toque ficou parado depois de um pedido de escopo e o fim se perdeu.
+    let r = rig();
+    *r.api.accept.lock().unwrap() = Err("needs_consent".into());
+    r.state.on_frame_settled(&ringing("c1")).await;
+    let _ = r.state.accept().await;
+    assert_eq!(r.state.status().phase, "incoming");
+    assert_eq!(r.state.probe().await.phase, "idle");
+}
+
+#[tokio::test]
+async fn a_probe_does_not_end_a_call_that_began_while_it_asked() {
+    let r = rig();
+    let gate = Arc::new(Notify::new());
+    *r.api.active_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let probe = {
+        let s = Arc::clone(&r.state);
+        tokio::spawn(async move { s.probe().await })
+    };
+    while r.api.calls("active") == 0 {
+        tokio::task::yield_now().await;
+    }
+    r.state.start("alva_b").await.unwrap();
+    gate.notify_one();
+    probe.await.unwrap();
+    assert_eq!(r.state.status().phase, "outgoing");
+}
+
+#[tokio::test]
+async fn after_a_restart_the_probe_hangs_up_the_call_left_behind_here() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut r = rig_in(Some(dir.path().to_path_buf()));
+        be_in_a_call(&mut r).await;
+        // O app fecha sem desligar: queda, kill, atualizacao.
+    }
+    let r = rig_in(Some(dir.path().to_path_buf()));
+    server_has_active(&r, "c1");
+    assert_eq!(r.state.probe().await.phase, "idle");
+    assert!(r.api.log.lock().unwrap().contains(&"hangup:c1".to_owned()));
+    // Resolvido: a proxima leitura nao desliga de novo.
+    r.state.probe().await;
+    assert_eq!(r.api.calls("hangup"), 1);
+}
+
+#[tokio::test]
+async fn a_probe_leaves_alone_a_call_the_account_holds_on_another_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = rig_in(Some(dir.path().to_path_buf()));
+    // A mesma conta esta numa ligacao pelo site.
+    server_has_active(&r, "c5");
+    assert_eq!(r.state.probe().await.phase, "idle");
+    assert_eq!(r.api.calls("hangup"), 0);
+}
+
+#[tokio::test]
+async fn an_outgoing_call_nobody_answers_ends_here_when_its_ring_expires() {
+    let r = rig();
+    r.state.set_expiry_grace(Duration::ZERO);
+    *r.api.start.lock().unwrap() = Ok((outgoing_call("c1", 80), join()));
+    r.state.start("alva_b").await.unwrap();
+    assert_eq!(r.state.status().phase, "outgoing");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let s = r.state.status();
+    assert_eq!(s.phase, "ended");
+    assert_eq!(s.ended_reason.as_deref(), Some("timeout"));
+    assert!(r.api.log.lock().unwrap().contains(&"hangup:c1".to_owned()));
+}
+
+#[tokio::test]
+async fn an_answered_outgoing_call_does_not_expire() {
+    let mut r = rig();
+    r.state.set_expiry_grace(Duration::ZERO);
+    *r.api.start.lock().unwrap() = Ok((outgoing_call("c1", 80), join()));
+    r.state.start("alva_b").await.unwrap();
+    server_has_active(&r, "c1");
+    r.state.on_frame_settled(&answered("c1", "manual")).await;
+    r.drain_events().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(r.state.status().phase, "active");
+    assert_eq!(r.api.calls("hangup"), 0);
+}
+
+#[tokio::test]
+async fn a_failed_fetch_on_the_automatic_path_still_tells_the_server() {
+    let r = rig();
+    *r.api.active.lock().unwrap() = Err("offline".into());
+    r.state
+        .on_frame_settled(&answered("auto1", "netplay_auto"))
+        .await;
+    let s = r.state.status();
+    assert_eq!(s.phase, "ended");
+    assert_eq!(s.error.as_deref(), Some("offline"));
+    assert!(r
+        .api
+        .log
+        .lock()
+        .unwrap()
+        .contains(&"hangup:auto1".to_owned()));
+}
+
+#[tokio::test]
+async fn quitting_mid_call_mutes_at_once_and_hangs_up_while_it_leaves() {
+    let mut r = rig();
+    be_in_a_call(&mut r).await;
+    let hang = Arc::new(Notify::new());
+    *r.api.hangup_gate.lock().unwrap() = Some(Arc::clone(&hang));
+    let quit = {
+        let s = Arc::clone(&r.state);
+        tokio::spawn(async move { s.on_app_exit().await })
+    };
+    r.api.hangup_started.notified().await;
+    assert_eq!(
+        r.link.leaves.load(Ordering::SeqCst),
+        1,
+        "sai da sala sem esperar o servidor"
+    );
+    assert_eq!(r.link.mics.lock().unwrap().first(), Some(&false));
+    assert!(!r.state.status().mic_on);
+    hang.notify_one();
+    quit.await.unwrap();
+    assert!(r.api.log.lock().unwrap().contains(&"hangup:c1".to_owned()));
+    assert_eq!(r.state.status().phase, "ended");
+}
+
+#[tokio::test]
+async fn quitting_while_a_call_rings_here_stops_the_ring_without_declining() {
+    let r = rig();
+    r.state.on_frame_settled(&ringing("c1")).await;
+    r.state.on_app_exit().await;
+    assert_eq!(r.state.status().phase, "idle");
+    assert_eq!(
+        r.api.calls("decline"),
+        0,
+        "o toque pode seguir em outro aparelho"
+    );
+    assert!(r.link.stop_rings.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn a_logout_mid_call_closes_the_mic_without_waiting_for_the_hangup() {
+    let mut r = rig();
+    be_in_a_call(&mut r).await;
+    let hang = Arc::new(Notify::new());
+    *r.api.hangup_gate.lock().unwrap() = Some(Arc::clone(&hang));
+    let logout = {
+        let s = Arc::clone(&r.state);
+        tokio::spawn(async move { s.on_account_ended().await })
+    };
+    r.api.hangup_started.notified().await;
+    assert_eq!(r.link.leaves.load(Ordering::SeqCst), 1);
+    hang.notify_one();
+    logout.await.unwrap();
+    assert_eq!(r.api.calls("hangup"), 1);
+}
+
+#[tokio::test]
+async fn an_sse_init_probes_and_finds_voice_turned_on() {
+    let r = rig();
+    *r.api.active.lock().unwrap() = Err("voice_disabled".into());
+    assert_eq!(r.state.probe().await.phase, "disabled");
+    // A voz ligou no servidor; este app ainda nao tem o escopo.
+    *r.api.active.lock().unwrap() = Err("needs_consent".into());
+    r.state.on_frame_settled(&frame("init", json!({}))).await;
+    assert_eq!(r.api.calls("active"), 2);
+    let s = r.state.status();
+    assert_eq!(s.phase, "idle");
+    assert!(s.needs_scope);
+}
+
+#[tokio::test]
+async fn a_ringer_stuck_on_close_does_not_hold_the_caller() {
+    struct Stuck(std::sync::mpsc::Receiver<()>, Arc<AtomicBool>);
+    impl Drop for Stuck {
+        fn drop(&mut self) {
+            let _ = self.0.recv_timeout(Duration::from_secs(2));
+            self.1.store(true, Ordering::SeqCst);
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let closed = Arc::new(AtomicBool::new(false));
+    let started = std::time::Instant::now();
+    super::drop_off_loop(Stuck(rx, Arc::clone(&closed)));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "fechar a saida do toque nao pode travar o laco do SSE"
+    );
+    tx.send(()).unwrap();
+    for _ in 0..200 {
+        if closed.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_probe_that_finds_the_outgoing_call_answered_joins_it() {
+    // Quem liga perdeu o quadro `answered`: o SSE reabre e a leitura acha a
+    // ligacao ja ativa no servidor. Entra, em vez de esperar o fim do toque.
+    let mut r = rig();
+    *r.api.start.lock().unwrap() = Ok((outgoing_call("c1", 900), join()));
+    r.state.start("alva_b").await.unwrap();
+    server_has_active(&r, "c1");
+    r.state.probe().await;
+    r.state.settle().await;
+    r.drain_events().await;
+    assert_eq!(r.state.status().phase, "active");
+    assert_eq!(r.api.calls("hangup"), 0);
 }

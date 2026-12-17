@@ -15,7 +15,7 @@ mod ringer;
 pub mod test_io;
 
 pub use cues::Cue;
-pub use engine::{list_devices, Devices, EngineEvent, VoiceError, VoiceSession};
+pub use engine::{list_devices, Devices, EngineEvent, VoiceError, VoiceSession, LEAVE_WAIT};
 pub use ringer::Ringer;
 
 /// Taxa unica do caminho de voz: 48 kHz, mono, 16 bits.

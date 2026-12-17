@@ -28,7 +28,7 @@ use crate::RATE;
 /// Voz enviada a reproducao para a referencia: 200 ms.
 const VOICE_REF_RING: usize = 200 * (RATE as usize / 1000);
 /// Quanto `leave` espera a sala fechar e anunciar o fim antes de seguir.
-const LEAVE_WAIT: Duration = Duration::from_secs(5);
+pub const LEAVE_WAIT: Duration = Duration::from_secs(5);
 
 /// Dispositivos escolhidos, pelo nome que o `cpal` mostra (o de
 /// `list_devices`). `None` e o padrao do sistema.

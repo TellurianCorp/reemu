@@ -61,6 +61,11 @@ impl std::fmt::Debug for VoiceJoinDto {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export, rename = "VoiceStatusDto"))]
 pub struct VoiceStatusDto {
+    /// Versao do estado: sobe a cada mudanca que a tela ve, sob a mesma trava
+    /// que monta a foto. A tela descarta uma foto com `seq` menor que a que
+    /// ja tem, venha do evento, do retorno de um comando ou da leitura ao
+    /// abrir.
+    pub seq: u64,
     /// `disabled`, `idle`, `outgoing`, `incoming`, `connecting`, `active` ou
     /// `ended`.
     pub phase: String,

@@ -65,6 +65,9 @@ pub struct AlvanistaStatus {
     pub save_sync: Option<bool>,
     /// Escopos desta sessão; vazio sem sessão.
     pub scopes: Vec<String>,
+    /// O AlvaID da conta (o `id` do `/me`): a voz o usa para saber qual lado
+    /// da ligação é esta pessoa, mesmo que ela troque de nome.
+    pub alva_id: Option<String>,
 }
 
 impl AlvanistaStatus {
@@ -72,6 +75,7 @@ impl AlvanistaStatus {
         Self {
             save_sync: m.save_sync,
             scopes: Vec::new(),
+            alva_id: Some(m.id).filter(|id| !id.is_empty()),
             connected: true,
             username: Some(m.username),
             avatar_url: m.avatar_url,
@@ -730,6 +734,7 @@ impl Alvanista {
                 }));
                 AlvanistaStatus {
                     connected: true,
+                    alva_id: Some(me.id).filter(|id| !id.is_empty()),
                     username: Some(me.username),
                     avatar_url: me.avatar_url,
                     hero_url: me.hero_url,
@@ -2542,30 +2547,68 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn voice_disabled_from_the_server_reaches_the_disabled_phase() {
-        use crate::voice::api::AlvanistaVoice;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let _serial = SERIAL.lock().await;
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/partner/v1/voice/calls/active"))
-            .respond_with(
-                ResponseTemplate::new(404)
-                    .set_body_raw(r#"{"error":"voice_disabled"}"#, "application/json"),
-            )
-            .mount(&server)
-            .await;
-        let alva = alva_connected_to(&server).await;
-        let state = crate::voice::VoiceState::new(
-            std::sync::Arc::new(AlvanistaVoice::new(alva.client())),
+    /// Uma `VoiceState` real sobre o cliente do servidor falso.
+    fn voice_state_on(alva: &Alvanista) -> std::sync::Arc<crate::voice::VoiceState> {
+        crate::voice::VoiceState::new(
+            std::sync::Arc::new(crate::voice::api::AlvanistaVoice::new(alva.client())),
             std::sync::Arc::new(NullLink),
             std::sync::Arc::new(std::sync::Mutex::new(voice_chat::Devices::default())),
             None,
             std::sync::Arc::new(|_| {}),
-        );
+        )
+    }
+
+    /// Todas as rotas de parceiro da voz respondem `status` com `{"error": code}`.
+    async fn voice_routes_answer(server: &wiremock::MockServer, status: u16, code: &str) {
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(path_regex(r"^/api/partner/v1/voice/.*$"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_raw(format!(r#"{{"error":"{code}"}}"#), "application/json"),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn voice_off_answers_voice_disabled_on_every_route_and_hides_voice() {
+        use crate::voice::api::{AlvanistaVoice, VoiceApi};
+        use wiremock::MockServer;
+        let _serial = SERIAL.lock().await;
+        let server = MockServer::start().await;
+        // Voz desligada: o servidor responde isto antes de olhar o escopo.
+        voice_routes_answer(&server, 404, "voice_disabled").await;
+        let alva = alva_connected_to(&server).await;
+        let api = AlvanistaVoice::new(alva.client());
+        let off = "voice_disabled";
+        assert_eq!(api.start("alva_b").await.unwrap_err(), off);
+        assert_eq!(api.accept("c1").await.unwrap_err(), off);
+        assert_eq!(api.decline("c1").await.unwrap_err(), off);
+        assert_eq!(api.hangup("c1").await.unwrap_err(), off);
+        assert_eq!(api.active().await.unwrap_err(), off);
+        assert_eq!(api.can_call("alva_b").await.unwrap_err(), off);
+        assert_eq!(api.prefs().await.unwrap_err(), off);
+        assert_eq!(api.set_prefs(true).await.unwrap_err(), off);
+        assert_eq!(api.report("c1", "spam", "x").await.unwrap_err(), off);
+        let state = voice_state_on(&alva);
         assert_eq!(state.probe().await.phase, "disabled");
-        assert_eq!(state.start("alva_b").await.unwrap_err(), "voice_disabled");
+        assert_eq!(state.start("alva_b").await.unwrap_err(), off);
+    }
+
+    #[tokio::test]
+    async fn a_token_without_the_voice_scope_keeps_voice_and_asks_for_consent() {
+        use wiremock::MockServer;
+        let _serial = SERIAL.lock().await;
+        let server = MockServer::start().await;
+        // Voz ligada, token sem `voice`: o que o servidor real responde.
+        voice_routes_answer(&server, 403, "insufficient_scope").await;
+        let alva = alva_connected_to(&server).await;
+        let state = voice_state_on(&alva);
+        let s = state.probe().await;
+        assert_eq!(s.phase, "idle", "sem o escopo a voz nao some");
+        assert!(s.needs_scope);
+        assert_eq!(state.start("alva_b").await.unwrap_err(), "needs_consent");
+        assert_eq!(state.status().phase, "idle");
     }
 }

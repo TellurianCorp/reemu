@@ -909,22 +909,16 @@ async fn run_sse_worker(app: AppHandle, rt: Arc<RealtimeState>) {
                                             crate::live_seats::dispatch_sse_frame(&app, &frame)
                                                 .await;
                                         }
-                                        if frame.event_type.starts_with("voice_call_") {
+                                        // `init`: o stream (re)abriu (queda, troca de rede, a voz
+                                        // ligando no servidor). A voz confere a ligacao da conta,
+                                        // com ou sem o escopo, em segundo plano.
+                                        if frame.event_type.starts_with("voice_call_")
+                                            || frame.event_type == "init"
+                                        {
                                             if let Some(vs) =
                                                 app.try_state::<Arc<crate::voice::VoiceState>>()
                                             {
                                                 vs.on_frame(&frame).await;
-                                            }
-                                        }
-                                        if frame.event_type == "init" && alva.has_scope(config::SCOPE_VOICE).await {
-                                            // Reabrir o stream (queda, troca de rede): olha de novo se ha toque.
-                                            if let Some(vs) =
-                                                app.try_state::<Arc<crate::voice::VoiceState>>()
-                                            {
-                                                let vs = Arc::clone(&vs);
-                                                tauri::async_runtime::spawn(async move {
-                                                    vs.probe().await;
-                                                });
                                             }
                                         }
                                         let maybe_ev = rt.apply_frame(&frame);
