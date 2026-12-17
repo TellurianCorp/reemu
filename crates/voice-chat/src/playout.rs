@@ -29,6 +29,8 @@ const MAX_CUE: usize = 2 * RATE as usize;
 /// Audio guardado a frente da placa, no minimo.
 const AHEAD_MS: usize = 40;
 const POLL: Duration = Duration::from_millis(3);
+/// Quanto `stop` espera a thread soltar a saida antes de seguir sem ela.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 
 struct TrackQueue {
     samples: VecDeque<i16>,
@@ -120,15 +122,33 @@ pub(crate) struct PlayoutParts {
 
 pub(crate) struct PlayoutHandle {
     stop: SyncSender<()>,
+    /// Ninguem manda nada por aqui: o canal fecha quando a thread acaba (a
+    /// ponta dela sai junto), e `stop` espera isso com teto.
+    alive: Receiver<()>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl PlayoutHandle {
-    /// Para a thread e espera ela soltar a saida.
-    pub(crate) fn stop(mut self) {
+    /// Para a thread e espera ela soltar a saida, ate `STOP_WAIT`.
+    pub(crate) fn stop(self) {
+        self.stop_within(STOP_WAIT);
+    }
+
+    /// Como `audio_desktop::mic`: espera a thread acabar ate `wait`. Uma saida
+    /// que trava ao fechar (um fone Bluetooth que acabou de sair, por exemplo)
+    /// fica com a thread, solta; quem para segue, e o `leave` termina.
+    fn stop_within(mut self, wait: Duration) {
         let _ = self.stop.try_send(());
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        match self.alive.recv_timeout(wait) {
+            Err(RecvTimeoutError::Timeout) => {
+                log::warn!("voice.playout_stop_timeout");
+            }
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -142,9 +162,12 @@ impl Drop for PlayoutHandle {
 pub(crate) fn start(spec: OutputSpec, parts: PlayoutParts) -> Result<PlayoutHandle, VoiceError> {
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), VoiceError>>(1);
     let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+    let (alive_tx, alive_rx) = mpsc::sync_channel::<()>(0);
     let thread = std::thread::Builder::new()
         .name("reemu-voice-playout".into())
         .spawn(move || {
+            // Sai do escopo so depois de a saida ser solta, no fim da thread.
+            let _alive = alive_tx;
             let output = match open(spec) {
                 Ok(o) => o,
                 Err(e) => {
@@ -159,6 +182,7 @@ pub(crate) fn start(spec: OutputSpec, parts: PlayoutParts) -> Result<PlayoutHand
     match init_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(())) => Ok(PlayoutHandle {
             stop: stop_tx,
+            alive: alive_rx,
             thread: Some(thread),
         }),
         Ok(Err(e)) => {
@@ -358,8 +382,12 @@ fn run(mut output: Output, mut parts: PlayoutParts, stop: Receiver<()>) {
         match &mut output {
             Output::Cpal(speaker) => {
                 let per_ms = speaker.rate as usize * speaker.channels / 1000;
-                let target =
-                    (AHEAD_MS * per_ms).max(2 * speaker.last_request.load(Ordering::Relaxed));
+                let target = top_up_target(
+                    per_ms,
+                    speaker.last_request.load(Ordering::Relaxed),
+                    speaker.ring.capacity().get(),
+                    speaker.max_frame_len(),
+                );
                 while speaker.ring.occupied_len() < target {
                     let frame = next_frame(&mut parts);
                     speaker.push(&frame);
@@ -390,6 +418,20 @@ fn run(mut output: Output, mut parts: PlayoutParts, stop: Receiver<()>) {
     }
 }
 
+/// Quanto a reproducao guarda a frente da placa: `AHEAD_MS`, ou dois pedidos
+/// da placa quando forem maiores, sem passar do anel menos um quadro. Uma
+/// placa que pede mais da metade do anel de uma vez levaria a meta para alem
+/// do que o anel guarda, e o laco de reposicao giraria sem nunca chegar la.
+fn top_up_target(per_ms: usize, last_request: usize, capacity: usize, per_frame: usize) -> usize {
+    (AHEAD_MS * per_ms)
+        .max(2 * last_request)
+        .min(capacity.saturating_sub(per_frame))
+}
+
+fn max_frame_len(rate: u32, channels: usize) -> usize {
+    (rate as usize / 100 + 2) * channels
+}
+
 fn next_frame(parts: &mut PlayoutParts) -> [i16; FRAME] {
     let frame = parts.mixer.lock().unwrap_or_else(|p| p.into_inner()).mix();
     // Sem leitor (captura parada) o anel enche e o resto e descartado.
@@ -398,6 +440,12 @@ fn next_frame(parts: &mut PlayoutParts) -> [i16; FRAME] {
 }
 
 impl Speaker {
+    /// O maximo que `push` poe no anel por quadro de 10 ms: com reamostragem
+    /// o numero de amostras varia uma para cima ou para baixo.
+    fn max_frame_len(&self) -> usize {
+        max_frame_len(self.rate, self.channels)
+    }
+
     fn push(&mut self, frame: &[i16; FRAME]) {
         self.scratch.clear();
         match self.resampler.as_mut() {
@@ -463,6 +511,87 @@ mod tests {
         m.remove_track("a");
         let f = m.mix();
         assert!(f.iter().all(|&s| s == 10_000));
+    }
+
+    /// m2: a placa pede mais que metade do anel por callback (o tamanho padrao
+    /// do `cpal` pode ser grande). Dois pedidos passavam do anel e o laco de
+    /// reposicao girava para sempre; o alvo cabe no anel e o laco para.
+    #[test]
+    fn a_device_request_larger_than_half_the_ring_does_not_spin_the_top_up() {
+        for (rate, channels) in [(48_000u32, 2usize), (44_100, 2), (48_000, 1)] {
+            let per_ms = rate as usize * channels / 1000;
+            let per_frame = max_frame_len(rate, channels);
+            // O anel de `open_cpal`: 200 ms, no minimo 4096 amostras.
+            let capacity = (rate as usize * channels / 5).max(4096);
+            let request = capacity / 2 + per_ms;
+            let target = top_up_target(per_ms, request, capacity, per_frame);
+            assert!(
+                target <= capacity - per_frame,
+                "{rate} Hz x{channels}: alvo {target} com anel de {capacity}"
+            );
+            // O laco do `run`, um quadro de 10 ms por volta: chega ao alvo.
+            let (mut ring, _cons) = HeapRb::<f32>::new(capacity).split();
+            let frame = vec![0.0f32; per_frame];
+            let mut rounds = 0;
+            while ring.occupied_len() < target {
+                ring.push_slice(&frame);
+                rounds += 1;
+                assert!(
+                    rounds <= capacity / per_frame + 1,
+                    "o laco nao chega ao alvo"
+                );
+            }
+        }
+        // Pedido pequeno: o alvo segue o de sempre.
+        assert_eq!(top_up_target(96, 960, 9600, 964), 2 * 960 * 2);
+        assert_eq!(top_up_target(96, 100, 9600, 964), AHEAD_MS * 96);
+    }
+
+    /// Uma saida que trava ao fechar nao prende quem para: `stop` desiste
+    /// depois do teto, como `audio_desktop::mic`.
+    #[test]
+    fn stop_gives_up_on_a_thread_that_never_lets_go() {
+        let (stop_tx, _stop_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (alive_tx, alive_rx) = mpsc::sync_channel::<()>(0);
+        let thread = std::thread::spawn(move || {
+            let _alive = alive_tx;
+            // Ignora o pedido de parada, como um driver preso no fechamento.
+            let _ = release_rx.recv();
+        });
+        let handle = PlayoutHandle {
+            stop: stop_tx,
+            alive: alive_rx,
+            thread: Some(thread),
+        };
+        let started = std::time::Instant::now();
+        handle.stop_within(Duration::from_millis(50));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn stop_waits_for_a_thread_that_ends() {
+        let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+        let (alive_tx, alive_rx) = mpsc::sync_channel::<()>(0);
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&ended);
+        let thread = std::thread::spawn(move || {
+            let _alive = alive_tx;
+            let _ = stop_rx.recv();
+            std::thread::sleep(Duration::from_millis(20));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let handle = PlayoutHandle {
+            stop: stop_tx,
+            alive: alive_rx,
+            thread: Some(thread),
+        };
+        handle.stop_within(Duration::from_secs(5));
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "a saida e solta antes de stop voltar"
+        );
     }
 
     #[test]
