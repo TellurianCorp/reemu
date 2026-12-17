@@ -86,9 +86,52 @@ describe('useVoiceStore', () => {
 
   it('otherPerson picks the side that is not me', () => {
     const s = st({ phase: 'active', call: call(person('me')) })
-    expect(otherPerson(s, 'me')?.username).toBe('ana')
-    expect(otherPerson(s, 'ana')?.username).toBe('me')
-    expect(otherPerson(st({ phase: 'incoming', call: call(null) }), 'me')?.username).toBe('ana')
+    expect(otherPerson(s, 'alva_me')?.username).toBe('ana')
+    expect(otherPerson(s, 'alva_ana')?.username).toBe('me')
+    expect(otherPerson(st({ phase: 'incoming', call: call(null) }), 'alva_me')?.username).toBe(
+      'ana',
+    )
+  })
+
+  it('otherPerson tells the sides apart by alvaId, not by a name that can change', () => {
+    // Eu liguei e troquei de nome no meio da ligação.
+    const renamed = { alvaId: 'alva_me', username: 'novo_nome', avatarUrl: null }
+    const s = st({ phase: 'active', call: { ...call(person('ana')), caller: renamed } })
+    expect(otherPerson(s, 'alva_me')?.username).toBe('ana')
+    expect(otherPerson(s, 'alva_ana')?.username).toBe('novo_nome')
+  })
+
+  it('drops a snapshot older than the one it holds, whatever its source', async () => {
+    const s = useVoiceStore.getState()
+    s.setStatus(st({ seq: 5, phase: 'active', call: call(person('me')) }))
+    // Um evento atrasado.
+    s.setStatus(st({ seq: 4, phase: 'outgoing' }))
+    expect(useVoiceStore.getState().status.phase).toBe('active')
+    // O retorno de um comando que saiu antes da última mudança.
+    api.voiceSetMic.mockResolvedValue(st({ seq: 3, phase: 'idle' }))
+    expect(await s.setMic(false)).toBeNull()
+    expect(useVoiceStore.getState().status.seq).toBe(5)
+    expect(useVoiceStore.getState().status.phase).toBe('active')
+    // O mesmo seq é a mesma foto; um seq maior passa.
+    s.setStatus(st({ seq: 5, phase: 'active', call: call(person('me')) }))
+    s.setStatus(st({ seq: 6, phase: 'ended' }))
+    expect(useVoiceStore.getState().status.phase).toBe('ended')
+  })
+
+  it('a report keeps the call it was opened for', () => {
+    useVoiceStore.getState().openReport('fulano', 'c1')
+    expect(useVoiceStore.getState().report).toEqual({
+      open: true,
+      username: 'fulano',
+      callId: 'c1',
+    })
+  })
+
+  it('without the voice scope the automatic voice is unknown, not off', async () => {
+    useVoiceStore.setState({ autoNetplay: true })
+    api.voicePrefsSet.mockRejectedValue('needs_consent')
+    expect(await useVoiceStore.getState().setAutoNetplay(false)).toBe('needs_consent')
+    expect(useVoiceStore.getState().autoNetplay).toBeNull()
   })
 
   it('keeps endedDismissed across re-reads of the same ended call and resets on a new call', () => {

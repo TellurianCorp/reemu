@@ -56,6 +56,7 @@ describe('NetplayHud', () => {
       connected: true,
       ended: false,
       username: 'me',
+      alva_id: 'alva_me',
       scopes: ['chat', 'voice'],
     })
     mocks.voiceCanCall.mockResolvedValue(true)

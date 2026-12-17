@@ -825,6 +825,8 @@ export interface AlvanistaStatus {
   save_sync: boolean | null
   /** Escopos desta sessão; vazio sem conexão. */
   scopes: string[]
+  /** O AlvaID da conta conectada: identifica a pessoa mesmo se ela trocar de nome. */
+  alva_id?: string | null
 }
 
 /** Confirma com o Alvanista (rede, até ~15 s) e renova o espelho. */
@@ -2823,8 +2825,9 @@ export const voiceCanCall = (alvaId: string) => invoke<boolean>('voice_can_call'
 export const voicePrefsGet = () => invoke<boolean>('voice_prefs_get')
 export const voicePrefsSet = (autoNetplay: boolean) =>
   invoke<boolean>('voice_prefs_set', { autoNetplay })
-export const voiceReport = (reason: string, description: string) =>
-  invoke<void>('voice_report', { reason, description })
+/** Denuncia a ligação `callId`: a que estava na tela quando a denúncia abriu. */
+export const voiceReport = (callId: string, reason: string, description: string) =>
+  invoke<void>('voice_report', { callId, reason, description })
 export const voiceDevices = () => invoke<VoiceDevicesDto>('voice_devices')
 export const voiceSetDevices = (input: string | null, output: string | null) =>
   invoke<VoiceDevicesDto>('voice_set_devices', { input, output })

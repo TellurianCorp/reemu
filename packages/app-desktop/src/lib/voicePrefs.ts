@@ -1,6 +1,10 @@
-/** Avisos que aparecem uma vez por instalação (D384, D387). */
-const SCOPE_PROMPT_KEY = 'reemu.voice.scopePromptShown'
-const AUTO_NETPLAY_ASKED_KEY = 'reemu.voice.autoNetplayAsked'
+/**
+ * Avisos que aparecem uma vez por instalação (D384, D387). `.v2`: as chaves
+ * antigas foram gastas com a voz ainda desligada no servidor, então todo
+ * mundo vê os dois avisos de novo, uma vez, quando a voz ligar.
+ */
+const SCOPE_PROMPT_KEY = 'reemu.voice.scopePromptShown.v2'
+const AUTO_NETPLAY_ASKED_KEY = 'reemu.voice.autoNetplayAsked.v2'
 
 function flag(key: string): boolean {
   try {

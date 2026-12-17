@@ -39,6 +39,7 @@ export function CallReportHost() {
     <CallReportDialog
       open={report.open}
       username={report.username}
+      callId={report.callId}
       onClose={() => useVoiceStore.getState().closeReport()}
     />
   )
@@ -47,10 +48,13 @@ export function CallReportHost() {
 export function CallReportDialog({
   open,
   username,
+  callId,
   onClose,
 }: {
   open: boolean
   username: string
+  /** A ligação denunciada: a de quando a denúncia abriu, não a de agora. */
+  callId: string
   onClose: () => void
 }) {
   const { t } = useTranslation()
@@ -71,7 +75,7 @@ export function CallReportDialog({
   const send = async () => {
     setSending(true)
     try {
-      await voiceReport(reason, description.trim())
+      await voiceReport(callId, reason, description.trim())
       setDone(true)
     } catch (e) {
       push(sysToast(t(voiceReportErrorKey(e)), 'Error'))

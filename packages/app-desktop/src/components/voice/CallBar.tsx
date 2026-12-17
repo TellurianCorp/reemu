@@ -50,12 +50,14 @@ export function CallBar(): JSX.Element | null {
   const other = useOtherPerson()
   const push = useToastStore((st) => st.push)
   const lastOther = useVoiceStore((st) => st.lastOther)
+  const lastCallId = useVoiceStore((st) => st.lastCallId)
   const endedDismissed = useVoiceStore((st) => st.endedDismissed)
   const endedCallId = status.call?.id ?? null
+  const callId = inCall ? (status.call?.id ?? null) : null
 
   useEffect(() => {
-    if (inCall && other) useVoiceStore.getState().setLastOther(other)
-  }, [inCall, other])
+    if (inCall && other && callId) useVoiceStore.getState().setLastOther(other, callId)
+  }, [inCall, other, callId])
 
   useEffect(() => {
     if (status.phase !== 'ended' || endedDismissed) return undefined
@@ -70,7 +72,7 @@ export function CallBar(): JSX.Element | null {
     // Acabou a ligação: Denunciar segue ao alcance por alguns segundos ou até fechar.
     return (
       <>
-        {status.phase === 'ended' && !endedDismissed && lastOther && (
+        {status.phase === 'ended' && !endedDismissed && lastOther && lastCallId && (
           <div className={s.bar} role="status" data-testid="call-ended-bar">
             <span>
               {t('voice.ended')} @{lastOther.username}
@@ -79,7 +81,7 @@ export function CallBar(): JSX.Element | null {
               appearance="subtle"
               icon={<FlagRegular />}
               data-testid="call-ended-report"
-              onClick={() => useVoiceStore.getState().openReport(lastOther.username)}
+              onClick={() => useVoiceStore.getState().openReport(lastOther.username, lastCallId)}
             >
               {t('voice.report')}
             </Button>
@@ -126,7 +128,9 @@ export function CallBar(): JSX.Element | null {
             aria-label={t('voice.report')}
             data-testid="call-bar-report"
             icon={<FlagRegular />}
-            onClick={() => useVoiceStore.getState().openReport(other.username)}
+            onClick={() => {
+              if (status.call) useVoiceStore.getState().openReport(other.username, status.call.id)
+            }}
           />
         </Tooltip>
         <Button

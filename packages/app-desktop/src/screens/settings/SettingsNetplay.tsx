@@ -1,5 +1,6 @@
 import {
   Badge,
+  Body1,
   Body1Strong,
   Button,
   Caption1,
@@ -10,15 +11,17 @@ import {
   tokens,
 } from '@fluentui/react-components'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AlvanistaButton } from '../../components/AlvanistaButton'
 import { LoadingState } from '../../components/EmptyState'
 import {
   BlockGroup,
+  FieldBlock,
   SelectBlock,
   ToggleBlock,
 } from '../../components/SettingBlock'
+import { ConsentFailedNote } from '../../components/voice/ConsentFailedNote'
 import { useAlvanistaCachedStatus } from '../../hooks/useCreatorRadar'
 import {
   isNetplayAuthorized,
@@ -30,8 +33,8 @@ import {
   type NetplaySettings,
 } from '../../lib/tauri'
 import { errorToast, sysToast } from '../../lib/toast'
-import { voiceErrorKey } from '../../lib/voiceErrors'
-import { useHasVoiceScope, useVoiceConsent } from '../../hooks/useVoice'
+import { isSilentVoiceError, voiceErrorKey } from '../../lib/voiceErrors'
+import { refreshAutoNetplay, useHasVoiceScope, useVoiceConsent } from '../../hooks/useVoice'
 import { useVoiceStore } from '../../stores/useVoiceStore'
 import { useToastStore } from '../../stores/useToastStore'
 
@@ -58,6 +61,7 @@ const useStyles = makeStyles({
   hint: {
     color: tokens.colorNeutralForeground3,
   },
+  enableVoice: { alignSelf: 'flex-start' },
 })
 
 export function SettingsNetplay() {
@@ -74,13 +78,20 @@ export function SettingsNetplay() {
   const hasVoiceScope = useHasVoiceScope()
   const voiceConsent = useVoiceConsent()
   const [voiceBusy, setVoiceBusy] = useState(false)
+  // A preferência é da conta: lida de novo ao abrir a tela, porque a voz pode
+  // ter ligado (ou o escopo mudado) depois da leitura do começo.
+  const voiceOn = voicePhase !== 'disabled'
+  useEffect(() => {
+    if (voiceOn) void refreshAutoNetplay()
+  }, [voiceOn])
   // Ligar a voz automática é um clique: pede o escopo se faltar (D381).
   const changeAutoVoice = async (on: boolean) => {
     setVoiceBusy(true)
     try {
       if (on && !hasVoiceScope && !(await voiceConsent.ask())) return
       const err = await useVoiceStore.getState().setAutoNetplay(on)
-      if (err) pushToast(sysToast(t(voiceErrorKey(err)), 'Error'))
+      // Sem o escopo a opção fica desconhecida, com o Ativar: não é falha.
+      if (err && !isSilentVoiceError(err)) pushToast(sysToast(t(voiceErrorKey(err)), 'Error'))
     } finally {
       setVoiceBusy(false)
     }
@@ -195,7 +206,27 @@ export function SettingsNetplay() {
           busy={saveMut.isPending}
           onChange={(showHud) => update({ showHud })}
         />
-        {voicePhase !== 'disabled' && (
+        {voiceOn && autoNetplay === null && (
+          // Sem o escopo `voice` o valor não se lê: nem ligado nem desligado.
+          <FieldBlock>
+            <div className={s.accountBox} data-testid="auto-voice-unknown">
+              <Body1>{t('voice.autoNetplaySetting')}</Body1>
+              <Caption1 className={s.hint}>{t('voice.autoNetplayUnknown')}</Caption1>
+              <Button
+                appearance="secondary"
+                className={s.enableVoice}
+                data-testid="auto-voice-enable"
+                icon={voiceConsent.connecting ? <Spinner size="tiny" /> : undefined}
+                disabledFocusable={voiceConsent.connecting}
+                onClick={() => void voiceConsent.ask()}
+              >
+                {t('voice.enable')}
+              </Button>
+              <ConsentFailedNote show={voiceConsent.failed} />
+            </div>
+          </FieldBlock>
+        )}
+        {voiceOn && autoNetplay !== null && (
           <ToggleBlock
             label={t('voice.autoNetplaySetting')}
             description={t('voice.autoNetplaySettingHint')}
@@ -204,6 +235,7 @@ export function SettingsNetplay() {
             onChange={(on) => void changeAutoVoice(on)}
           />
         )}
+        {voiceOn && autoNetplay !== null && <ConsentFailedNote show={voiceConsent.failed} />}
       </BlockGroup>
     </div>
   )

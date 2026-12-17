@@ -2873,6 +2873,7 @@ const es: Messages = {
     autoNetplayAsk: '¿Conectar la voz automáticamente con @{{name}} cuando empiece la partida?',
     autoNetplaySetting: 'Conectar la voz automáticamente con mi compañero',
     autoNetplaySettingHint: 'Cuando empieza la partida en línea y los dos activaron esta opción, la llamada de voz se conecta sola.',
+    autoNetplayUnknown: 'Activa la voz para ver y cambiar esta opción.',
     callPartner: 'Llamar a @{{name}}',
     inCallWith: 'En llamada con @{{name}}',
     speaking: '@{{name}} está hablando',
@@ -2904,6 +2905,7 @@ const es: Messages = {
       reportLimit: 'Alcanzaste el límite de denuncias. Inténtalo más tarde.',
       reportUnavailable: 'Las denuncias no están disponibles ahora. Inténtalo más tarde.',
       reportFailed: 'No se pudo enviar la denuncia. Inténtalo de nuevo.',
+      consentFailed: 'No se pudo activar la voz. Inténtalo de nuevo.',
     },
   },
   netplay: {

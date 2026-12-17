@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useLocation } from 'react-router-dom'
 import i18n from '../i18n'
-import { voiceErrorKey } from '../lib/voiceErrors'
+import { isSilentVoiceError, voiceErrorKey } from '../lib/voiceErrors'
 import {
   alvanistaCancel,
   alvanistaConnect,
@@ -13,10 +13,22 @@ import {
 } from '../lib/tauri'
 import { sysToast } from '../lib/toast'
 import { useToastStore } from '../stores/useToastStore'
-import { otherPerson, useVoiceStore } from '../stores/useVoiceStore'
+import { codeOf, otherPerson, useVoiceStore } from '../stores/useVoiceStore'
 import { useAlvanistaCachedStatus } from './useCreatorRadar'
 import { ALVANISTA_STATUS_KEY } from './useAlvanistaStatusSync'
 import { ALVANISTA_CACHED_KEY } from './useEffectiveProfile'
+
+/**
+ * Lê de novo a preferência da voz automática. Sem o escopo `voice` ela fica
+ * desconhecida (`null`), nunca "desligada"; outra falha mantém o que havia.
+ */
+export async function refreshAutoNetplay(): Promise<void> {
+  try {
+    useVoiceStore.getState().setAutoNetplayLocal(await voicePrefsGet())
+  } catch (e) {
+    if (codeOf(e) === 'needs_consent') useVoiceStore.getState().setAutoNetplayLocal(null)
+  }
+}
 
 /**
  * Assinante único do estado da voz. Montado uma vez em `RootLayout`: lê o
@@ -34,11 +46,7 @@ export function useVoiceEvents() {
         if (!cancelled) useVoiceStore.getState().setStatus(st)
       })
       .catch(() => {})
-    void voicePrefsGet()
-      .then((on) => {
-        if (!cancelled) useVoiceStore.getState().setAutoNetplayLocal(on)
-      })
-      .catch(() => {})
+    void refreshAutoNetplay()
     return () => {
       cancelled = true
       off()
@@ -57,27 +65,34 @@ export function useHasVoiceScope(): boolean {
 
 /**
  * Pede o escopo `voice`. Só roda quando a pessoa clica (D381): quem chama
- * é um `onClick`, nunca um efeito.
+ * é um `onClick`, nunca um efeito. `failed`: a última tentativa falhou (não
+ * foi cancelada nem recusada pela pessoa); quem chama mostra uma linha curta
+ * no lugar do clique.
  */
 export function useVoiceConsent() {
   const qc = useQueryClient()
   const [connecting, setConnecting] = useState(false)
+  const [failed, setFailed] = useState(false)
   const busy = useRef(false)
 
   const ask = useCallback(async (): Promise<boolean> => {
     if (busy.current) return false
     busy.current = true
     setConnecting(true)
+    setFailed(false)
     try {
       const next = await alvanistaConnect(i18n.language, false, ['voice'])
       qc.setQueryData(ALVANISTA_STATUS_KEY, next)
       qc.setQueryData(ALVANISTA_CACHED_KEY, next)
       void qc.invalidateQueries({ queryKey: ALVANISTA_CACHED_KEY })
       void qc.invalidateQueries({ queryKey: ['alvanista-realtime'] })
-      const st = await voiceState(true).catch(() => null)
+      // Com o escopo, a preferência da voz automática passa a ser legível.
+      const [st] = await Promise.all([voiceState(true).catch(() => null), refreshAutoNetplay()])
       if (st) useVoiceStore.getState().setStatus(st)
       return true
-    } catch {
+    } catch (e) {
+      const code = codeOf(e)
+      if (code !== 'cancelled' && code !== 'denied') setFailed(true)
       return false
     } finally {
       busy.current = false
@@ -89,7 +104,7 @@ export function useVoiceConsent() {
     void alvanistaCancel().catch(() => {})
   }, [])
 
-  return { ask, cancel, connecting }
+  return { ask, cancel, connecting, failed }
 }
 
 /** Atender e recusar, com o pedido de escopo no meio quando falta. */
@@ -100,8 +115,11 @@ export function useAnswerCall() {
   const consent = useVoiceConsent()
   const [ended, setEnded] = useState(false)
 
-  const toast = (code: string) =>
-    push(sysToast(t(voiceErrorKey(code, { answering: true })), 'Error'))
+  const toast = (code: string) => {
+    if (!isSilentVoiceError(code)) {
+      push(sysToast(t(voiceErrorKey(code, { answering: true })), 'Error'))
+    }
+  }
 
   const accept = useCallback(async () => {
     setEnded(false)
@@ -136,6 +154,8 @@ export function useAnswerCall() {
     ended,
     dismissEnded: () => setEnded(false),
     connecting: consent.connecting,
+    /** O consentimento falhou (não foi cancelado): a linha curta do erro. */
+    consentFailed: consent.failed,
     cancelConnect: consent.cancel,
   }
 }
@@ -148,6 +168,6 @@ export function useInPlay(): boolean {
 /** A outra pessoa da ligação em curso (ou de quem está tocando). */
 export function useOtherPerson() {
   const status = useVoiceStore((s) => s.status)
-  const self = useAlvanistaCachedStatus().data?.username ?? null
+  const self = useAlvanistaCachedStatus().data?.alva_id ?? null
   return otherPerson(status, self)
 }

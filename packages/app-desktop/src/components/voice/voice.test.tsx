@@ -6,6 +6,7 @@ import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '../../i18n'
+import { ALVANISTA_CACHED_KEY } from '../../hooks/useEffectiveProfile'
 import { useVoiceEvents } from '../../hooks/useVoice'
 import type { VoiceStatusDto } from '../../lib/tauri'
 import { useToastStore } from '../../stores/useToastStore'
@@ -62,6 +63,7 @@ const alvaStatus = (scopes: string[]) => ({
   ended: false,
   offline: false,
   username: 'me',
+  alva_id: 'alva_me',
   scopes,
 })
 
@@ -122,7 +124,7 @@ describe('voice screens', () => {
       lastOther: null,
       endedDismissed: false,
       dismissedCallId: null,
-      report: { open: false, username: '' },
+      report: { open: false, username: '', callId: '' },
     })
     mocks.alvanistaCachedStatus.mockResolvedValue(alvaStatus(['chat', 'voice']))
     mocks.voiceCanCall.mockResolvedValue(true)
@@ -213,6 +215,43 @@ describe('voice screens', () => {
       await mount(<CallButton alvaId="alva_x" />)
       await click(q('voice-call-button'))
       expect(mocks.voiceCallStart).not.toHaveBeenCalled()
+      expect(q('voice-consent-failed')).toBeNull()
+    })
+
+    it('a consent that fails shows one short line where the person clicked', async () => {
+      mocks.alvanistaCachedStatus.mockResolvedValue(alvaStatus(['chat']))
+      useVoiceStore.setState({ status: status({}) })
+      mocks.alvanistaConnect.mockRejectedValue('offline')
+      await mount(<CallButton alvaId="alva_x" />)
+      // A regiao de alerta ja esta na pagina antes da falha: o leitor de tela
+      // anuncia a mudanca de conteudo, nao um alerta que nasce pronto (MDN,
+      // ARIA alert role).
+      const region = document.querySelector('[role="alert"]')
+      expect(region).not.toBeNull()
+      expect(region?.textContent).toBe('')
+      await click(q('voice-call-button'))
+      expect(mocks.voiceCallStart).not.toHaveBeenCalled()
+      expect(document.querySelector('[role="alert"]')).toBe(region)
+      expect(document.querySelectorAll('[data-testid="voice-consent-failed"]').length).toBe(1)
+      expect(q('voice-consent-failed')?.textContent).toBe(
+        'Não deu para ativar a voz. Tente de novo.',
+      )
+      // Uma nova tentativa que dá certo tira a linha.
+      mocks.alvanistaConnect.mockResolvedValue(alvaStatus(['chat', 'voice']))
+      mocks.voiceCallStart.mockResolvedValue(status({ phase: 'outgoing' }))
+      await click(q('voice-call-button'))
+      expect(q('voice-consent-failed')).toBeNull()
+    })
+
+    it('a voice-off or needs-consent answer never shows as a failure', async () => {
+      useVoiceStore.setState({ status: status({}) })
+      await mount(<CallButton alvaId="alva_x" />)
+      mocks.voiceCallStart.mockRejectedValueOnce('voice_disabled')
+      await click(q('voice-call-button'))
+      mocks.voiceCallStart.mockRejectedValueOnce('needs_consent')
+      await click(q('voice-call-button'))
+      expect(mocks.voiceCallStart).toHaveBeenCalledTimes(2)
+      expect(useToastStore.getState().queue?.length ?? 0).toBe(0)
     })
   })
 
@@ -287,6 +326,19 @@ describe('voice screens', () => {
       expect(mocks.voiceCallAccept).toHaveBeenCalled()
     })
 
+    it('a consent that fails while answering says so in the dialog', async () => {
+      mocks.alvanistaCachedStatus.mockResolvedValue(alvaStatus(['chat']))
+      useVoiceStore.setState({
+        status: status({ phase: 'incoming', call: call(), needsScope: true }),
+      })
+      mocks.alvanistaConnect.mockRejectedValue('timeout')
+      await mount(<IncomingCallDialog />)
+      await click(byText('Ativar a voz para atender'))
+      expect(mocks.voiceCallAccept).not.toHaveBeenCalled()
+      expect(q('incoming-call-dialog')?.querySelector('[data-testid="voice-consent-failed"]'))
+        .not.toBeNull()
+    })
+
     it('a not_ringing answer is the same "call ended" note, not an error', async () => {
       useVoiceStore.setState({ status: status({ phase: 'incoming', call: call() }) })
       mocks.voiceCallAccept.mockRejectedValue('not_ringing')
@@ -329,12 +381,42 @@ describe('voice screens', () => {
       expect(q('voice-scope-prompt')?.textContent).toContain(
         'Ative a voz para ligar e receber ligações',
       )
-      expect(localStorage.getItem('reemu.voice.scopePromptShown')).toBe('1')
+      expect(localStorage.getItem('reemu.voice.scopePromptShown.v2')).toBe('1')
       expect(mocks.alvanistaConnect).not.toHaveBeenCalled()
       await unmount!()
       unmount = null
       await mount(<VoiceScopePrompt />)
       expect(q('voice-scope-prompt')).toBeNull()
+    })
+
+    it('marks itself shown after it renders, never while rendering', async () => {
+      // Um irmão renderizado logo depois, na mesma passada: se o aviso gravasse
+      // durante a renderização, o irmão já veria a marca.
+      const seen: (string | null)[] = []
+      function Spy() {
+        seen.push(localStorage.getItem('reemu.voice.scopePromptShown.v2'))
+        return null
+      }
+      const qc = new QueryClient()
+      qc.setQueryData(ALVANISTA_CACHED_KEY, alvaStatus(['chat']))
+      useVoiceStore.setState({ status: status({ needsScope: true }) })
+      const root = createRoot(host)
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={qc}>
+            <FluentProvider theme={webDarkTheme}>
+              <VoiceScopePrompt />
+              <Spy />
+            </FluentProvider>
+          </QueryClientProvider>,
+        )
+      })
+      unmount = async () => {
+        await act(async () => root.unmount())
+      }
+      expect(q('voice-scope-prompt')).not.toBeNull()
+      expect(seen[0]).toBeNull()
+      expect(localStorage.getItem('reemu.voice.scopePromptShown.v2')).toBe('1')
     })
 
     it('stays away from accounts that already have the scope', async () => {
@@ -390,7 +472,7 @@ describe('voice screens', () => {
         area.dispatchEvent(new Event('input', { bubbles: true }))
       })
       await click(q('voice-report-send'))
-      expect(mocks.voiceReport).toHaveBeenCalledWith('harassment', 'xingou o tempo todo')
+      expect(mocks.voiceReport).toHaveBeenCalledWith('c1', 'harassment', 'xingou o tempo todo')
       expect(q('voice-report-done')).not.toBeNull()
       expect(q('voice-also-block')?.textContent).toContain('site')
       await click(q('voice-also-block'))
@@ -433,7 +515,7 @@ describe('voice screens', () => {
       await pickReason('spam')
       await typeDescription('')
       await click(q('voice-report-send'))
-      expect(mocks.voiceReport).toHaveBeenCalledWith('spam', '')
+      expect(mocks.voiceReport).toHaveBeenCalledWith('c1', 'spam', '')
     })
 
     it('shows report-specific text when the report fails', async () => {
@@ -461,7 +543,7 @@ describe('voice screens', () => {
         'xingou o tempo todo',
       )
       await click(q('voice-report-send'))
-      expect(mocks.voiceReport).toHaveBeenCalledWith('other', 'xingou o tempo todo')
+      expect(mocks.voiceReport).toHaveBeenCalledWith('c1', 'other', 'xingou o tempo todo')
       expect(q('voice-report-done')).not.toBeNull()
     })
 
@@ -475,11 +557,49 @@ describe('voice screens', () => {
       expect(q('call-ended-bar')?.textContent).toContain('@fulano')
       await click(q('call-ended-report'))
       await click(q('voice-report-send'))
-      expect(mocks.voiceReport).toHaveBeenCalledWith('harassment', '')
+      expect(mocks.voiceReport).toHaveBeenCalledWith('c1', 'harassment', '')
       await act(async () => {
         useVoiceStore.getState().setStatus(status({}))
       })
       expect(q('call-ended-bar')).toBeNull()
+    })
+
+    const thirdPersonRings = async () => {
+      await act(async () => {
+        useVoiceStore.getState().setStatus(
+          status({
+            phase: 'incoming',
+            call: { ...call(), id: 'c2', caller: person('beltrano') },
+          }),
+        )
+      })
+    }
+
+    it('a report opened during the call names that call and person when a third person rings', async () => {
+      useVoiceStore.setState({ status: activeStatus() })
+      mocks.voiceReport.mockResolvedValue(undefined)
+      await mount(<CallBar />)
+      await click(q('call-bar-report'))
+      await act(async () => {
+        useVoiceStore.getState().setStatus(status({ phase: 'ended', endedReason: 'hangup' }))
+      })
+      await thirdPersonRings()
+      expect(q('voice-report-dialog')?.textContent).toContain('@fulano')
+      await click(q('voice-report-send'))
+      expect(mocks.voiceReport).toHaveBeenCalledWith('c1', 'harassment', '')
+    })
+
+    it('a report opened after the call names that call and person when a third person rings', async () => {
+      useVoiceStore.setState({ status: activeStatus() })
+      mocks.voiceCallHangup.mockResolvedValue(status({ phase: 'ended', endedReason: 'hangup' }))
+      mocks.voiceReport.mockResolvedValue(undefined)
+      await mount(<CallBar />)
+      await click(q('call-bar-hangup'))
+      await click(q('call-ended-report'))
+      await thirdPersonRings()
+      expect(q('voice-report-dialog')?.textContent).toContain('@fulano')
+      await click(q('voice-report-send'))
+      expect(mocks.voiceReport).toHaveBeenCalledWith('c1', 'harassment', '')
     })
 
     it('mutes from the bar and hangs up', async () => {

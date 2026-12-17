@@ -28,8 +28,13 @@ export function voiceErrorKey(
   return 'voice.errors.failed'
 }
 
-/** `voice_disabled` não é erro para mostrar: a fase "disabled" esconde a voz. */
-export const isSilentVoiceError = (code: unknown) => code === 'voice_disabled'
+/**
+ * Respostas que não são falha para mostrar: `voice_disabled` (a fase
+ * "disabled" esconde a voz) e `needs_consent` (o estado pede o consentimento
+ * pelo `needsScope`, e o próximo clique o abre).
+ */
+export const isSilentVoiceError = (code: unknown) =>
+  code === 'voice_disabled' || code === 'needs_consent'
 
 export type VoiceReportErrorKey =
   | 'voice.errors.reportDescriptionRequired'

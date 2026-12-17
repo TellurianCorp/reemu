@@ -2873,6 +2873,7 @@ const en: Messages = {
     autoNetplayAsk: 'Connect voice automatically with @{{name}} when the match starts?',
     autoNetplaySetting: 'Connect voice automatically with my partner',
     autoNetplaySettingHint: 'When an online match starts and both players turned this on, the voice call connects by itself.',
+    autoNetplayUnknown: 'Turn on voice to see and change this option.',
     callPartner: 'Call @{{name}}',
     inCallWith: 'On a call with @{{name}}',
     speaking: '@{{name}} is speaking',
@@ -2904,6 +2905,7 @@ const en: Messages = {
       reportLimit: 'You reached the report limit. Try again later.',
       reportUnavailable: 'Reports are unavailable right now. Try again later.',
       reportFailed: 'The report could not be sent. Try again.',
+      consentFailed: "Couldn't turn on voice. Try again.",
     },
   },
   netplay: {

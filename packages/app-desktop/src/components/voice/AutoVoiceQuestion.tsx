@@ -3,10 +3,11 @@ import { useState, type JSX } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useHasVoiceScope, useVoiceConsent } from '../../hooks/useVoice'
 import { sysToast } from '../../lib/toast'
-import { voiceErrorKey } from '../../lib/voiceErrors'
+import { isSilentVoiceError, voiceErrorKey } from '../../lib/voiceErrors'
 import { autoNetplayAsked, markAutoNetplayAsked } from '../../lib/voicePrefs'
 import { useToastStore } from '../../stores/useToastStore'
 import { useVoiceStore } from '../../stores/useVoiceStore'
+import { ConsentFailedNote } from './ConsentFailedNote'
 
 /**
  * A pergunta única do lobby (D387): "Conectar a voz sozinha com @parceiro
@@ -22,7 +23,8 @@ export function AutoVoiceQuestion({ partner }: { partner: string }): JSX.Element
   const push = useToastStore((s) => s.push)
   const [asked, setAsked] = useState(autoNetplayAsked)
 
-  if (asked || autoNetplay || phase === 'disabled') return null
+  // Desconhecida (sem o escopo) ainda pergunta: o Sim pede o escopo antes.
+  if (asked || autoNetplay === true || phase === 'disabled') return null
 
   const finish = () => {
     markAutoNetplayAsked()
@@ -36,7 +38,7 @@ export function AutoVoiceQuestion({ partner }: { partner: string }): JSX.Element
     }
     const err = await useVoiceStore.getState().setAutoNetplay(true)
     if (err) {
-      push(sysToast(t(voiceErrorKey(err)), 'Error'))
+      if (!isSilentVoiceError(err)) push(sysToast(t(voiceErrorKey(err)), 'Error'))
       return
     }
     finish()
@@ -44,7 +46,10 @@ export function AutoVoiceQuestion({ partner }: { partner: string }): JSX.Element
 
   return (
     <MessageBar intent="info" data-testid="auto-voice-question">
-      <MessageBarBody>{t('voice.autoNetplayAsk', { name: partner })}</MessageBarBody>
+      <MessageBarBody>
+        {t('voice.autoNetplayAsk', { name: partner })}
+        <ConsentFailedNote show={consent.failed} />
+      </MessageBarBody>
       <MessageBarActions>
         <Button
           appearance="primary"

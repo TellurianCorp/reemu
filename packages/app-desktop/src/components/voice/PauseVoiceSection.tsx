@@ -9,6 +9,7 @@ import { useToastStore } from '../../stores/useToastStore'
 import { selectInCall, selectRingingIn, useVoiceStore } from '../../stores/useVoiceStore'
 import { usePauseStyles } from '../../styles/xbox'
 import { CallButton } from './CallButton'
+import { ConsentFailedNote } from './ConsentFailedNote'
 import { MicButton } from './MicButton'
 
 /**
@@ -47,6 +48,7 @@ export function PauseVoiceSection({
         >
           {answer.hasScope ? t('voice.accept') : t('voice.enableToAnswer')}
         </Button>
+        <ConsentFailedNote show={answer.consentFailed} />
         <Button
           size="large"
           appearance="subtle"

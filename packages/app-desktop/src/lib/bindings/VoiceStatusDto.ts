@@ -7,6 +7,13 @@ import type { VoiceCallDto } from "./VoiceCallDto";
  */
 export type VoiceStatusDto = { 
 /**
+ * Versao do estado: sobe a cada mudanca que a tela ve, sob a mesma trava
+ * que monta a foto. A tela descarta uma foto com `seq` menor que a que
+ * ja tem, venha do evento, do retorno de um comando ou da leitura ao
+ * abrir.
+ */
+seq: number, 
+/**
  * `disabled`, `idle`, `outgoing`, `incoming`, `connecting`, `active` ou
  * `ended`.
  */

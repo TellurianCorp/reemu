@@ -13,6 +13,7 @@ import {
 
 /** Antes da primeira leitura a voz fica escondida: "disabled" não desenha nada. */
 export const INITIAL_VOICE_STATUS: VoiceStatusDto = {
+  seq: 0,
   phase: 'disabled',
   call: null,
   micOn: true,
@@ -22,26 +23,33 @@ export const INITIAL_VOICE_STATUS: VoiceStatusDto = {
   endedReason: null,
 }
 
-const codeOf = (e: unknown): string =>
+export const codeOf = (e: unknown): string =>
   typeof e === 'string' ? e : e instanceof Error ? e.message : 'failed'
 
 export interface VoiceStore {
   status: VoiceStatusDto
-  /** A preferência da conta (D387); a leitura vem do servidor. */
-  autoNetplay: boolean
+  /**
+   * A preferência da conta (D387); a leitura vem do servidor. `null`:
+   * desconhecida, porque este aparelho não tem o escopo `voice` para lê-la.
+   */
+  autoNetplay: boolean | null
   setStatus: (s: VoiceStatusDto) => void
-  /** A denúncia aberta: mora aqui para sobreviver ao fim da ligação. */
-  report: { open: boolean; username: string }
-  openReport: (username: string) => void
+  /**
+   * A denúncia aberta: mora aqui para sobreviver ao fim da ligação. Guarda a
+   * ligação e a pessoa de quando abriu, para um toque novo não trocar o alvo.
+   */
+  report: { open: boolean; username: string; callId: string }
+  openReport: (username: string, callId: string) => void
   closeReport: () => void
-  /** Quem estava do outro lado na última ligação em curso. */
+  /** Quem estava do outro lado na última ligação em curso, e qual ligação. */
   lastOther: VoicePersonDto | null
-  setLastOther: (p: VoicePersonDto | null) => void
+  lastCallId: string | null
+  setLastOther: (p: VoicePersonDto | null, callId?: string | null) => void
   /** Aviso pós-ligação já dispensado (por tempo ou pelo botão Fechar). */
   endedDismissed: boolean
   dismissedCallId: string | null
   dismissEnded: () => void
-  setAutoNetplayLocal: (on: boolean) => void
+  setAutoNetplayLocal: (on: boolean | null) => void
   /** Cada ação devolve `null` quando deu certo, ou o código curto da falha. */
   start: (alvaId: string) => Promise<string | null>
   accept: () => Promise<string | null>
@@ -53,13 +61,16 @@ export interface VoiceStore {
 }
 
 function nextStatusSlice(prev: VoiceStore, status: VoiceStatusDto): Partial<VoiceStore> {
+  // Uma foto mais velha que a que já está na tela (evento atrasado, retorno de
+  // um comando ou a leitura ao abrir) não volta o estado para trás.
+  if (status.seq < prev.status.seq) return {}
   if (status.phase !== 'ended') {
     const clearLast = status.phase === 'idle' || status.phase === 'disabled'
     return {
       status,
       endedDismissed: false,
       dismissedCallId: null,
-      ...(clearLast ? { lastOther: null } : {}),
+      ...(clearLast ? { lastOther: null, lastCallId: null } : {}),
     }
   }
   const nextId = status.call?.id ?? null
@@ -87,11 +98,12 @@ export const useVoiceStore = create<VoiceStore>((set) => {
     status: INITIAL_VOICE_STATUS,
     autoNetplay: false,
     setStatus: (status) => set((prev) => nextStatusSlice(prev, status)),
-    report: { open: false, username: '' },
-    openReport: (username) => set({ report: { open: true, username } }),
+    report: { open: false, username: '', callId: '' },
+    openReport: (username, callId) => set({ report: { open: true, username, callId } }),
     closeReport: () => set((s) => ({ report: { ...s.report, open: false } })),
     lastOther: null,
-    setLastOther: (lastOther) => set({ lastOther }),
+    lastCallId: null,
+    setLastOther: (lastOther, callId = null) => set({ lastOther, lastCallId: callId }),
     endedDismissed: false,
     dismissedCallId: null,
     dismissEnded: () =>
@@ -112,7 +124,10 @@ export const useVoiceStore = create<VoiceStore>((set) => {
         set({ autoNetplay: await voicePrefsSet(on) })
         return null
       } catch (e) {
-        return codeOf(e)
+        const code = codeOf(e)
+        // Sem o escopo a preferência não se lê nem se grava: fica desconhecida.
+        if (code === 'needs_consent') set({ autoNetplay: null })
+        return code
       }
     },
   }
@@ -129,16 +144,15 @@ export const selectRingingIn = (s: VoiceStore) =>
   s.status.phase === 'incoming' && s.status.call !== null
 
 /**
- * O outro lado da ligação. Quem liga e quem atende vêm no quadro; o nome de
- * quem está conectado diz qual dos dois sou eu (o quadro de toque só traz
- * quem liga).
+ * O outro lado da ligação. Quem liga e quem atende vêm no quadro; o AlvaID da
+ * conta conectada diz qual dos dois sou eu (o nome pode mudar no meio da
+ * ligação; o quadro de toque só traz quem liga).
  */
-export function otherPerson(status: VoiceStatusDto, selfUsername: string | null) {
+export function otherPerson(status: VoiceStatusDto, selfAlvaId: string | null) {
   const call = status.call
   if (!call) return null
   if (!call.callee) return call.caller
-  const me = selfUsername?.toLowerCase() ?? null
-  if (me && call.caller.username.toLowerCase() === me) return call.callee
-  if (me && call.callee.username.toLowerCase() === me) return call.caller
+  if (selfAlvaId && call.caller.alvaId === selfAlvaId) return call.callee
+  if (selfAlvaId && call.callee.alvaId === selfAlvaId) return call.caller
   return status.phase === 'outgoing' ? call.callee : call.caller
 }

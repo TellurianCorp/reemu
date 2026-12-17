@@ -501,7 +501,7 @@ describe('NetplayLobby', () => {
       // Faltava o escopo: o consentimento veio do clique, e só depois a preferência.
       expect(mocks.alvanistaConnect.mock.calls[0][2]).toEqual(['voice'])
       expect(mocks.voicePrefsSet).toHaveBeenCalledWith(true)
-      expect(localStorage.getItem('reemu.voice.autoNetplayAsked')).toBe('1')
+      expect(localStorage.getItem('reemu.voice.autoNetplayAsked.v2')).toBe('1')
       expect(document.querySelector('[data-testid="auto-voice-question"]')).toBeNull()
 
       // Reaberto o lobby, não pergunta de novo.
@@ -520,7 +520,7 @@ describe('NetplayLobby', () => {
       })
       expect(mocks.voicePrefsSet).not.toHaveBeenCalled()
       expect(mocks.alvanistaConnect).not.toHaveBeenCalled()
-      expect(localStorage.getItem('reemu.voice.autoNetplayAsked')).toBe('1')
+      expect(localStorage.getItem('reemu.voice.autoNetplayAsked.v2')).toBe('1')
       expect(document.querySelector('[data-testid="auto-voice-question"]')).toBeNull()
     })
 

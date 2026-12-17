@@ -19,6 +19,7 @@ import { useAnswerCall, useInPlay, useOtherPerson } from '../../hooks/useVoice'
 import { DIALOG_FADE_ONLY } from '../../lib/motion'
 import { useModalButtonStyles } from '../../styles/buttons'
 import { selectRingingIn, useVoiceStore } from '../../stores/useVoiceStore'
+import { ConsentFailedNote } from './ConsentFailedNote'
 
 const useStyles = makeStyles({
   surface: { maxWidth: '420px', width: 'calc(100vw - 32px)' },
@@ -78,6 +79,7 @@ export function IncomingCallDialog(): JSX.Element | null {
                 <Spinner size="tiny" /> {t('alvanista.waiting')}
               </Caption1>
             )}
+            <ConsentFailedNote show={ringing && answer.consentFailed} />
           </DialogContent>
           <DialogActions fluid className={s.actions}>
             {ringing ? (

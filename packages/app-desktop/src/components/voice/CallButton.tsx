@@ -6,9 +6,10 @@ import { useHasVoiceScope, useVoiceConsent } from '../../hooks/useVoice'
 import { voiceCanCall } from '../../lib/tauri'
 import { sysToast } from '../../lib/toast'
 import { TOOLTIP_POSITION } from '../../lib/tooltip'
-import { voiceErrorKey } from '../../lib/voiceErrors'
+import { isSilentVoiceError, voiceErrorKey } from '../../lib/voiceErrors'
 import { useToastStore } from '../../stores/useToastStore'
 import { useVoiceStore } from '../../stores/useVoiceStore'
+import { ConsentFailedNote } from './ConsentFailedNote'
 
 /**
  * "Ligar" no cabeçalho da conversa. Some quando a voz está desligada ou a
@@ -49,22 +50,26 @@ export function CallButton({
       if (!ok) return
     }
     const err = await useVoiceStore.getState().start(alvaId)
-    if (err) push(sysToast(t(voiceErrorKey(err)), 'Error'))
+    // Voz desligada ou escopo faltando não são falha: o estado já cuida.
+    if (err && !isSilentVoiceError(err)) push(sysToast(t(voiceErrorKey(err)), 'Error'))
   }
 
   const text = label ?? t('voice.call')
   return (
-    <Tooltip positioning={TOOLTIP_POSITION} content={text} relationship="label">
-      <Button
-        appearance={appearance}
-        aria-label={text}
-        data-testid="voice-call-button"
-        icon={consent.connecting ? <Spinner size="tiny" /> : <CallRegular />}
-        disabledFocusable={busy || consent.connecting}
-        onClick={() => void onClick()}
-      >
-        {label}
-      </Button>
-    </Tooltip>
+    <>
+      <Tooltip positioning={TOOLTIP_POSITION} content={text} relationship="label">
+        <Button
+          appearance={appearance}
+          aria-label={text}
+          data-testid="voice-call-button"
+          icon={consent.connecting ? <Spinner size="tiny" /> : <CallRegular />}
+          disabledFocusable={busy || consent.connecting}
+          onClick={() => void onClick()}
+        >
+          {label}
+        </Button>
+      </Tooltip>
+      <ConsentFailedNote show={consent.failed} />
+    </>
   )
 }

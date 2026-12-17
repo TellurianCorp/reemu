@@ -2876,6 +2876,7 @@ const ptBR = {
     autoNetplayAsk: 'Conectar a voz sozinha com @{{name}} quando a partida começar?',
     autoNetplaySetting: 'Conectar a voz sozinha com o parceiro',
     autoNetplaySettingHint: 'Quando a partida online começa e os dois ligaram esta opção, a conversa de voz conecta sozinha.',
+    autoNetplayUnknown: 'Ative a voz para ver e mudar esta opção.',
     callPartner: 'Ligar para @{{name}}',
     inCallWith: 'Em ligação com @{{name}}',
     speaking: '@{{name}} está falando',
@@ -2907,6 +2908,7 @@ const ptBR = {
       reportLimit: 'Você atingiu o limite de denúncias. Tente de novo mais tarde.',
       reportUnavailable: 'As denúncias estão indisponíveis no momento. Tente de novo mais tarde.',
       reportFailed: 'Não foi possível enviar a denúncia. Tente de novo.',
+      consentFailed: 'Não deu para ativar a voz. Tente de novo.',
     },
   },
   netplay: {

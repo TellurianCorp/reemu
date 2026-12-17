@@ -1,10 +1,11 @@
 import { Button, MessageBar, MessageBarActions, MessageBarBody } from '@fluentui/react-components'
-import { useState, type JSX } from 'react'
+import { useEffect, useState, type JSX } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAlvanistaCachedStatus } from '../../hooks/useCreatorRadar'
 import { useHasVoiceScope, useVoiceConsent } from '../../hooks/useVoice'
 import { markScopePromptShown, scopePromptShown } from '../../lib/voicePrefs'
 import { useVoiceStore } from '../../stores/useVoiceStore'
+import { ConsentFailedNote } from './ConsentFailedNote'
 
 /**
  * "Ative a voz para ligar e receber ligações", uma vez (D384), na conversa e
@@ -20,19 +21,22 @@ export function VoiceScopePrompt(): JSX.Element | null {
   const [hidden, setHidden] = useState(false)
   // Lido uma vez ao montar: marcar como visto não pode apagar o aviso na hora.
   const [alreadyShown] = useState(scopePromptShown)
-  const [marked, setMarked] = useState(false)
 
   const connected = Boolean(alva?.connected && !alva.ended)
   const visible = connected && !hasScope && phase !== 'disabled' && !alreadyShown && !hidden
-  if (visible && !marked) {
-    markScopePromptShown()
-    setMarked(true)
-  }
+  // Gravar é efeito colateral: fica num efeito, depois de o aviso aparecer na
+  // tela, nunca durante a renderização (react.dev, "Keeping Components Pure").
+  useEffect(() => {
+    if (visible) markScopePromptShown()
+  }, [visible])
   if (!visible) return null
 
   return (
     <MessageBar intent="info" data-testid="voice-scope-prompt">
-      <MessageBarBody>{t('voice.scopePrompt')}</MessageBarBody>
+      <MessageBarBody>
+        {t('voice.scopePrompt')}
+        <ConsentFailedNote show={consent.failed} />
+      </MessageBarBody>
       <MessageBarActions>
         <Button
           appearance="primary"
